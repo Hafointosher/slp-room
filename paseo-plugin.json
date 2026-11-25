@@ -1,0 +1,6 @@
+{
+  "id": "slp-room",
+  "name": "SLP Room",
+  "description": "Windows-first Supervisor-Lead-Peer room for Paseo with durable desk state, isolated provider homes, event-driven attention, review evidence, merge queue and gate runner.",
+  "requirements": { "paseo": ">=0.17.4 <0.18" }
+}

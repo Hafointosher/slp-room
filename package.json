@@ -1,0 +1,24 @@
+{
+  "name": "slp-room",
+  "version": "0.1.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --test --experimental-strip-types \"server/**/*.test.ts\" \"shared/**/*.test.ts\" \"tests/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "private": "true",
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "^0.17.4",
+    "@types/node": "^24.10.1",
+    "typescript": "^5.9.3"
+  }
+}
