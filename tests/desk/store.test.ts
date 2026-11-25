@@ -1,0 +1,570 @@
+import assert from "node:assert/strict";
+import { access, appendFile, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import test from "node:test";
+
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { DeskError, DeskErrorCodes, DeskStore } from "../../server/desk/index.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { TEST_COMMIT_SHA, TEST_COMMIT_SHA_2, assignmentInput, deskDirFor, evidence, leadActor, makeClock, makeIdFactory, makeTempRepo, openTestStore, otherPeerActor, peerActor, reviewerActor, supervisorActor } from "./test-helpers.ts";
+
+async function assertDeskRejection(promise: Promise<unknown>, code: string): Promise<void> {
+  await assert.rejects(promise, (error: unknown) => {
+    assert.equal(error instanceof DeskError, true, `expected DeskError, got ${String(error)}`);
+    assert.equal((error as DeskError).code, code);
+    return true;
+  });
+}
+
+async function readJsonLines(path: string): Promise<Array<Record<string, unknown>>> {
+  const text = await readFile(path, "utf8");
+  if (text.length === 0) {
+    return [];
+  }
+  return text
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+test("handoff, candidate, review, verdict and integration enqueue persist through the event log", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+
+  const assignment = await store.createAssignment(leadActor, assignmentInput());
+  assert.equal(assignment.status, "open");
+  assert.equal(assignment.revision, 1);
+
+  const handoff = await store.submitHandoff(peerActor, {
+    assignmentId: assignment.id,
+    type: "ready",
+    summary: "Implementation is ready for independent review",
+    evidenceRefs: [evidence("handoff-summary")],
+    dependencyAssignmentId: null,
+  });
+  assert.equal(handoff.type, "ready");
+
+  const candidate = await store.registerCandidate(peerActor, {
+    assignmentId: assignment.id,
+    worktree: "worktree with spaces",
+    commitSha: TEST_COMMIT_SHA,
+    evidenceRefs: [evidence("candidate-test-output")],
+  });
+  assert.equal(candidate.revision, 1);
+  assert.equal(candidate.assignmentRevision, 1);
+  assert.equal(candidate.status, "active");
+
+  const review = await store.submitReview(reviewerActor, {
+    candidateId: candidate.id,
+    verdict: "approve",
+    findings: [],
+    summary: "Exact candidate inspected",
+  });
+  assert.equal(review.candidateRevision, 1);
+
+  const verdict = await store.recordVerdict(leadActor, {
+    candidateId: candidate.id,
+    candidateRevision: candidate.revision,
+    decision: "accept",
+    inspectionEvidenceRefs: [evidence("git-diff", "diff"), evidence("gate-output", "gate")],
+    unresolvedUncertainty: null,
+    summary: "Accepted after diff and evidence inspection",
+  });
+  assert.equal(verdict.decision, "accept");
+
+  const queueItem = await store.enqueueIntegration(leadActor, {
+    candidateId: candidate.id,
+    lane: "main",
+  });
+  assert.equal(queueItem.position, 1);
+  assert.equal(queueItem.status, "queued");
+
+  const snapshot = await store.getSnapshot();
+  assert.equal(snapshot.assignments[assignment.id]?.status, "accepted");
+  assert.equal(snapshot.assignments[assignment.id]?.candidateRev, 1);
+  assert.equal(snapshot.candidates[candidate.id]?.status, "accepted");
+  assert.equal(snapshot.reviews[review.id]?.verdict, "approve");
+  assert.equal(snapshot.mergeQueue[queueItem.id]?.candidateId, candidate.id);
+  assert.equal(snapshot.lastSequence, 6);
+
+  const eventsPath = join(deskDir, "events.jsonl");
+  const lines = await readJsonLines(eventsPath);
+  assert.deepEqual(lines.map((line) => line.seq), [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(lines.map((line) => line.type), [
+    "assignment_created",
+    "handoff_submitted",
+    "candidate_registered",
+    "review_submitted",
+    "verdict_recorded",
+    "integration_enqueued",
+  ]);
+
+  const ledger = JSON.parse(await readFile(join(deskDir, "ledger.json"), "utf8")) as { lastSequence: number };
+  assert.equal(ledger.lastSequence, 6);
+
+  const entries = await readdir(deskDir);
+  for (const directory of ["assignments", "candidates", "reviews", "handoffs", "incidents", "integrations"]) {
+    assert.equal(entries.includes(directory), true, `missing desk artifact directory ${directory}`);
+  }
+  assert.equal(entries.some((entry) => entry.endsWith(".tmp")), false, "atomic writes must not leak temp files");
+});
+
+test("concurrent mutations are serialized with contiguous deterministic sequence numbers", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+
+  const count = 24;
+  const assignments = await Promise.all(
+    Array.from({ length: count }, (_, index) =>
+      store.createAssignment(
+        leadActor,
+        assignmentInput({
+          title: `Concurrent assignment ${index}`,
+          scope: { paths: [`scope-${index}/**`], worktree: `worktree ${index}` },
+        }),
+      ),
+    ),
+  );
+
+  assert.equal(new Set(assignments.map((assignment) => assignment.id)).size, count);
+  const snapshot = await store.getSnapshot();
+  assert.equal(snapshot.lastSequence, count);
+  assert.equal(Object.keys(snapshot.assignments).length, count);
+
+  const lines = await readJsonLines(join(deskDir, "events.jsonl"));
+  assert.deepEqual(lines.map((line) => line.seq), Array.from({ length: count }, (_, index) => index + 1));
+
+  const hashes = lines.map((line) => line.hash);
+  assert.equal(new Set(hashes).size, count, "event hash chain entries must be unique");
+  for (const [index, line] of lines.entries()) {
+    assert.equal(line.prevHash, index === 0 ? null : hashes[index - 1]);
+  }
+
+  const ledger = JSON.parse(await readFile(join(deskDir, "ledger.json"), "utf8")) as { lastSequence: number };
+  assert.equal(ledger.lastSequence, count);
+});
+
+test("restart recovery replays valid events and rebuilds a missing ledger", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const first = await openTestStore(t, deskDir);
+
+  const assignment = await first.store.createAssignment(leadActor, assignmentInput());
+  const candidate = await first.store.registerCandidate(peerActor, {
+    assignmentId: assignment.id,
+    worktree: "worktree with spaces",
+    commitSha: TEST_COMMIT_SHA,
+    evidenceRefs: [evidence("candidate")],
+  });
+  await first.store.close();
+
+  await rm(join(deskDir, "ledger.json"), { force: true });
+  const second = await openTestStore(t, deskDir);
+  const snapshot = await second.store.getSnapshot();
+
+  assert.equal(snapshot.lastSequence, 2);
+  assert.equal(snapshot.assignments[assignment.id]?.title, assignment.title);
+  assert.equal(snapshot.candidates[candidate.id]?.commitSha, TEST_COMMIT_SHA);
+
+  const rebuiltLedger = JSON.parse(await readFile(join(deskDir, "ledger.json"), "utf8")) as { lastSequence: number };
+  assert.equal(rebuiltLedger.lastSequence, 2);
+});
+
+test("corrupt JSONL fails closed with a quarantined backup and never silently resets", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+  await store.createAssignment(leadActor, assignmentInput());
+  await store.close();
+
+  const eventsPath = join(deskDir, "events.jsonl");
+  await appendFile(eventsPath, "this is not json\n", "utf8");
+
+  await assertDeskRejection(
+    DeskStore.open({ deskDir, clock: makeClock(), idFactory: makeIdFactory() }),
+    DeskErrorCodes.CORRUPT_EVENT_LOG,
+  );
+
+  const original = await readFile(eventsPath, "utf8");
+  assert.equal(original.includes("this is not json"), true, "corrupt source log must be preserved");
+  const quarantineEntries = await readdir(join(deskDir, "quarantine"));
+  assert.equal(quarantineEntries.some((entry) => entry.startsWith("events.jsonl.")), true);
+
+  const backupText = await readFile(
+    join(deskDir, "quarantine", quarantineEntries.find((entry) => entry.startsWith("events.jsonl.")) ?? ""),
+    "utf8",
+  );
+  assert.equal(backupText, original);
+});
+
+test("a schema-valid tampered event fails closed on hash-chain validation", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+  await store.createAssignment(leadActor, assignmentInput());
+  await store.close();
+
+  const eventsPath = join(deskDir, "events.jsonl");
+  const line = (await readFile(eventsPath, "utf8")).trimEnd();
+  const event = JSON.parse(line) as { payload: { assignment: { title: string } } };
+  event.payload.assignment.title = "tampered without rehash authority";
+  await writeFile(eventsPath, `${JSON.stringify(event)}\n`, "utf8");
+
+  await assertDeskRejection(
+    DeskStore.open({ deskDir, clock: makeClock(), idFactory: makeIdFactory() }),
+    DeskErrorCodes.CORRUPT_EVENT_LOG,
+  );
+});
+
+test("truncated JSONL fails closed instead of replaying a partial tail", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+  await store.createAssignment(leadActor, assignmentInput());
+  await store.close();
+
+  const eventsPath = join(deskDir, "events.jsonl");
+  const bytes = await readFile(eventsPath);
+  await writeFile(eventsPath, bytes.subarray(0, bytes.length - 2));
+
+  await assertDeskRejection(
+    DeskStore.open({ deskDir, clock: makeClock(), idFactory: makeIdFactory() }),
+    DeskErrorCodes.CORRUPT_EVENT_LOG,
+  );
+  const preserved = await readFile(eventsPath);
+  assert.equal(preserved.length, bytes.length - 2);
+  const quarantineEntries = await readdir(join(deskDir, "quarantine"));
+  assert.equal(quarantineEntries.some((entry) => entry.startsWith("events.jsonl.")), true);
+});
+
+test("a newline-clean truncation is detected by ledger/event-head mismatch", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+  await store.createAssignment(leadActor, assignmentInput({ title: "first" }));
+  await store.createAssignment(leadActor, assignmentInput({ title: "second" }));
+  await store.close();
+
+  const eventsPath = join(deskDir, "events.jsonl");
+  const text = await readFile(eventsPath, "utf8");
+  const firstLine = text.split("\n")[0];
+  await writeFile(eventsPath, `${firstLine}\n`, "utf8");
+
+  await assertDeskRejection(
+    DeskStore.open({ deskDir, clock: makeClock(), idFactory: makeIdFactory() }),
+    DeskErrorCodes.CORRUPT_EVENT_LOG,
+  );
+});
+
+test("corrupt ledger is quarantined and rebuilt from the valid event source of truth", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const first = await openTestStore(t, deskDir);
+  const assignment = await first.store.createAssignment(leadActor, assignmentInput());
+  await first.store.close();
+
+  await writeFile(join(deskDir, "ledger.json"), "{not valid json", "utf8");
+  const second = await openTestStore(t, deskDir);
+  const snapshot = await second.store.getSnapshot();
+  assert.equal(snapshot.assignments[assignment.id]?.id, assignment.id);
+
+  const quarantineEntries = await readdir(join(deskDir, "quarantine"));
+  assert.equal(quarantineEntries.some((entry) => entry.startsWith("ledger.json.")), true);
+  const rebuilt = JSON.parse(await readFile(join(deskDir, "ledger.json"), "utf8")) as { lastSequence: number };
+  assert.equal(rebuilt.lastSequence, 1);
+});
+
+test("schema-valid ledger content drift is quarantined before rebuild from events", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const first = await openTestStore(t, deskDir);
+  const assignment = await first.store.createAssignment(leadActor, assignmentInput({ title: "event truth" }));
+  await first.store.close();
+
+  const ledgerPath = join(deskDir, "ledger.json");
+  const drifted = JSON.parse(await readFile(ledgerPath, "utf8")) as {
+    assignments: Record<string, { title: string }>;
+  };
+  drifted.assignments[assignment.id]!.title = "tampered ledger";
+  await writeFile(ledgerPath, `${JSON.stringify(drifted)}\n`, "utf8");
+
+  const second = await openTestStore(t, deskDir);
+  const snapshot = await second.store.getSnapshot();
+  assert.equal(snapshot.assignments[assignment.id]?.title, "event truth");
+  const quarantineEntries = await readdir(join(deskDir, "quarantine"));
+  assert.equal(quarantineEntries.some((entry) => entry.startsWith("ledger.json.")), true);
+});
+
+test("explicit undefined optional input properties are canonicalized as absent before hashing", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+  const input = assignmentInput();
+  Object.defineProperty(input.scope, "worktree", { value: undefined, enumerable: true, writable: true });
+
+  const assignment = await store.createAssignment(leadActor, input);
+  assert.equal("worktree" in assignment.scope, false);
+  assert.equal((await store.getSnapshot()).lastSequence, 1);
+  const lines = await readJsonLines(join(deskDir, "events.jsonl"));
+  assert.equal(lines.length, 1);
+});
+
+test("malformed mutation input fails schema validation before any event is appended", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+
+  await assertDeskRejection(
+    store.createAssignment(leadActor, assignmentInput({ acceptance: [] })),
+    DeskErrorCodes.SCHEMA_VALIDATION_FAILED,
+  );
+  assert.equal((await store.getSnapshot()).lastSequence, 0);
+
+  let eventsText = "";
+  try {
+    eventsText = await readFile(join(deskDir, "events.jsonl"), "utf8");
+  } catch {
+    eventsText = "";
+  }
+  assert.equal(eventsText, "");
+});
+
+test("role authority is enforced by mutations: supervisor cannot mutate, peer cannot verdict, self-review is rejected", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+
+  await assertDeskRejection(
+    store.createAssignment(supervisorActor, assignmentInput()),
+    DeskErrorCodes.AUTHORITY_LEAD_REQUIRED,
+  );
+
+  const assignment = await store.createAssignment(leadActor, assignmentInput());
+  const candidate = await store.registerCandidate(peerActor, {
+    assignmentId: assignment.id,
+    worktree: "worktree with spaces",
+    commitSha: TEST_COMMIT_SHA,
+    evidenceRefs: [],
+  });
+  const sequenceBeforeRejections = (await store.getSnapshot()).lastSequence;
+
+  await assertDeskRejection(
+    store.submitReview({ ...peerActor, reviewerFor: [assignment.id] }, {
+      candidateId: candidate.id,
+      verdict: "approve",
+      findings: [],
+      summary: "Attempted self-review",
+    }),
+    DeskErrorCodes.SELF_REVIEW_FORBIDDEN,
+  );
+
+  await assertDeskRejection(
+    store.recordVerdict(peerActor, {
+      candidateId: candidate.id,
+      candidateRevision: candidate.revision,
+      decision: "accept",
+      inspectionEvidenceRefs: [evidence("diff", "diff")],
+      unresolvedUncertainty: null,
+      summary: "Peer cannot accept",
+    }),
+    DeskErrorCodes.AUTHORITY_LEAD_REQUIRED,
+  );
+
+  await assertDeskRejection(
+    store.enqueueIntegration(peerActor, { candidateId: candidate.id, lane: "main" }),
+    DeskErrorCodes.AUTHORITY_LEAD_REQUIRED,
+  );
+
+  assert.equal((await store.getSnapshot()).lastSequence, sequenceBeforeRejections);
+});
+
+test("candidate registration follows the Lead/owner-Peer ownership rule", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+  const assignment = await store.createAssignment(leadActor, assignmentInput());
+
+  await assertDeskRejection(
+    store.registerCandidate(otherPeerActor, {
+      assignmentId: assignment.id,
+      worktree: "other worktree",
+      commitSha: TEST_COMMIT_SHA,
+      evidenceRefs: [],
+    }),
+    DeskErrorCodes.AUTHORITY_OWNER_REQUIRED,
+  );
+
+  const leadCandidate = await store.registerCandidate(leadActor, {
+    assignmentId: assignment.id,
+    worktree: "lead worktree",
+    commitSha: TEST_COMMIT_SHA,
+    evidenceRefs: [],
+  });
+  assert.equal(leadCandidate.createdBy, leadActor.id);
+});
+
+test("material assignment updates invalidate active candidates and stale candidates reject review and verdict", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+  const assignment = await store.createAssignment(leadActor, assignmentInput());
+  const candidate = await store.registerCandidate(peerActor, {
+    assignmentId: assignment.id,
+    worktree: "worktree with spaces",
+    commitSha: TEST_COMMIT_SHA,
+    evidenceRefs: [],
+  });
+
+  const updated = await store.updateAssignment(leadActor, assignment.id, {
+    scope: { paths: ["changed/**"], worktree: "worktree with spaces" },
+  });
+  assert.equal(updated.revision, 2);
+
+  let snapshot = await store.getSnapshot();
+  assert.equal(snapshot.candidates[candidate.id]?.status, "stale");
+  assert.equal(snapshot.candidates[candidate.id]?.invalidationReason, "assignment_revision_changed");
+
+  await assertDeskRejection(
+    store.submitReview(reviewerActor, {
+      candidateId: candidate.id,
+      verdict: "approve",
+      findings: [],
+      summary: "Stale review attempt",
+    }),
+    DeskErrorCodes.CANDIDATE_STALE,
+  );
+
+  await assertDeskRejection(
+    store.recordVerdict(leadActor, {
+      candidateId: candidate.id,
+      candidateRevision: candidate.revision,
+      decision: "accept",
+      inspectionEvidenceRefs: [evidence("diff", "diff")],
+      unresolvedUncertainty: null,
+      summary: "Stale verdict attempt",
+    }),
+    DeskErrorCodes.CANDIDATE_STALE,
+  );
+
+  const replacement = await store.registerCandidate(peerActor, {
+    assignmentId: assignment.id,
+    worktree: "worktree with spaces",
+    commitSha: TEST_COMMIT_SHA_2,
+    evidenceRefs: [evidence("replacement")],
+  });
+  assert.equal(replacement.revision, 2);
+  assert.equal(replacement.assignmentRevision, 2);
+  snapshot = await store.getSnapshot();
+  assert.equal(snapshot.candidates[replacement.id]?.status, "active");
+});
+
+test("manual candidate invalidation returns the committed stale candidate state", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+  const assignment = await store.createAssignment(leadActor, assignmentInput());
+  const candidate = await store.registerCandidate(peerActor, {
+    assignmentId: assignment.id,
+    worktree: "worktree with spaces",
+    commitSha: TEST_COMMIT_SHA,
+    evidenceRefs: [],
+  });
+
+  const invalidated = await store.invalidateCandidate(leadActor, candidate.id, "manual_lead_invalidation");
+  assert.equal(invalidated.status, "stale");
+  assert.equal(invalidated.invalidationReason, "manual_lead_invalidation");
+  assert.notEqual(invalidated.invalidatedAt, null);
+
+  const snapshot = await store.getSnapshot();
+  assert.equal(snapshot.candidates[candidate.id]?.status, "stale");
+});
+
+test("dependency reopen invalidates downstream active candidates", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+
+  const dependency = await store.createAssignment(leadActor, assignmentInput({ title: "dependency" }));
+  const dependent = await store.createAssignment(
+    leadActor,
+    assignmentInput({ title: "dependent", dependencies: [dependency.id] }),
+  );
+  const dependentCandidate = await store.registerCandidate(peerActor, {
+    assignmentId: dependent.id,
+    worktree: "dependent worktree",
+    commitSha: TEST_COMMIT_SHA,
+    evidenceRefs: [],
+  });
+
+  await store.submitHandoff(peerActor, {
+    assignmentId: dependency.id,
+    type: "reopen",
+    summary: "Dependency must be reworked",
+    evidenceRefs: [evidence("reopen")],
+    dependencyAssignmentId: null,
+  });
+
+  const snapshot = await store.getSnapshot();
+  assert.equal(snapshot.candidates[dependentCandidate.id]?.status, "stale");
+  assert.equal(snapshot.candidates[dependentCandidate.id]?.invalidationReason, `dependency_reopened:${dependency.id}`);
+});
+
+test("concurrent integration enqueue is deterministic FIFO per lane", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+
+  const candidates = [];
+  for (let index = 0; index < 6; index += 1) {
+    const assignment = await store.createAssignment(leadActor, assignmentInput({ title: `queue ${index}` }));
+    const candidate = await store.registerCandidate(peerActor, {
+      assignmentId: assignment.id,
+      worktree: `worktree ${index}`,
+      commitSha: TEST_COMMIT_SHA,
+      evidenceRefs: [],
+    });
+    await store.recordVerdict(leadActor, {
+      candidateId: candidate.id,
+      candidateRevision: candidate.revision,
+      decision: "accept",
+      inspectionEvidenceRefs: [evidence(`diff ${index}`, "diff")],
+      unresolvedUncertainty: null,
+      summary: "Accepted",
+    });
+    candidates.push(candidate);
+  }
+
+  const items = await Promise.all(
+    candidates.map((candidate) => store.enqueueIntegration(leadActor, { candidateId: candidate.id, lane: "main" })),
+  );
+  assert.deepEqual(items.map((item) => item.position), [1, 2, 3, 4, 5, 6]);
+
+  const snapshot = await store.getSnapshot();
+  const positions = Object.values(snapshot.mergeQueue)
+    .filter((item) => item.lane === "main")
+    .map((item) => item.position)
+    .sort((a, b) => a - b);
+  assert.deepEqual(positions, [1, 2, 3, 4, 5, 6]);
+});
+
+test("Windows paths with spaces work and a case-variant second writer is rejected", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("Windows case-insensitive path collision check");
+    return;
+  }
+
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+  await store.createAssignment(leadActor, assignmentInput());
+
+  await access(join(deskDir, "events.jsonl"));
+  const caseVariant = deskDir.replace("repo root with spaces", "RePo RoOt WiTh SpAcEs");
+  assert.notEqual(caseVariant, deskDir);
+  await assertDeskRejection(
+    DeskStore.open({ deskDir: caseVariant, clock: makeClock(), idFactory: makeIdFactory() }),
+    DeskErrorCodes.STORE_ALREADY_OPEN,
+  );
+});

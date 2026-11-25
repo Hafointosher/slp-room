@@ -1,0 +1,232 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { AssignmentSchema, CandidateSchema, CapabilityGapSchema, DeskEventSchema, DeskSnapshotSchema, HandoffSchema, IncidentSchema, IntegrationAttemptSchema, MergeQueueItemSchema, ReviewSchema } from "../../shared/desk-schema.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { TEST_COMMIT_SHA, TEST_SNAPSHOT_SHA, evidence, leadActor, peerActor, reviewerActor } from "./test-helpers.ts";
+
+const at = "2026-01-01T00:00:00.000Z";
+
+function validAssignment() {
+  return {
+    schemaVersion: 1,
+    id: "assignment-1",
+    title: "Implement desk",
+    goal: "Persist room state",
+    acceptance: ["Events replay"],
+    scope: { paths: ["server/desk/**"], worktree: "worktree with spaces" },
+    owner: { agentId: peerActor.id, role: "peer" },
+    dependencies: [],
+    status: "open",
+    revision: 1,
+    candidateRev: null,
+    createdBy: leadActor.id,
+    createdAt: at,
+    updatedAt: at,
+  };
+}
+
+function validCandidate() {
+  return {
+    schemaVersion: 1,
+    id: "candidate-1",
+    assignmentId: "assignment-1",
+    revision: 1,
+    assignmentRevision: 1,
+    worktree: "worktree with spaces",
+    commitSha: TEST_COMMIT_SHA,
+    evidenceRefs: [evidence("test-output")],
+    createdBy: peerActor.id,
+    status: "active",
+    createdAt: at,
+    invalidatedAt: null,
+    invalidationReason: null,
+  };
+}
+
+test("entity schemas accept the minimum durable desk entities", () => {
+  assert.equal(AssignmentSchema.safeParse(validAssignment()).success, true);
+  assert.equal(CandidateSchema.safeParse(validCandidate()).success, true);
+
+  const review = {
+    schemaVersion: 1,
+    id: "review-1",
+    candidateId: "candidate-1",
+    candidateRevision: 1,
+    reviewer: { agentId: reviewerActor.id, role: "reviewer" },
+    verdict: "approve",
+    findings: [
+      {
+        id: "finding-1",
+        candidateId: "candidate-1",
+        severity: "minor",
+        summary: "Non-blocking note",
+        evidenceRefs: [],
+        status: "open",
+      },
+    ],
+    summary: "Reviewed exact candidate",
+    createdAt: at,
+  };
+  assert.equal(ReviewSchema.safeParse(review).success, true);
+
+  const handoff = {
+    schemaVersion: 1,
+    id: "handoff-1",
+    assignmentId: "assignment-1",
+    type: "ready",
+    summary: "Ready for review",
+    evidenceRefs: [evidence("handoff")],
+    dependencyAssignmentId: null,
+    createdBy: peerActor.id,
+    createdAt: at,
+  };
+  assert.equal(HandoffSchema.safeParse(handoff).success, true);
+
+  const incident = {
+    schemaVersion: 1,
+    id: "incident-1",
+    fingerprint: "fp-1",
+    severity: "urgent",
+    state: "open",
+    sourceRefs: [evidence("activity", "activity")],
+    quote: "line 1\nline 2",
+    createdBy: "watcher-1",
+    createdAt: at,
+    updatedAt: at,
+  };
+  assert.equal(IncidentSchema.safeParse(incident).success, true);
+
+  const queueItem = {
+    schemaVersion: 1,
+    id: "queue-1",
+    assignmentId: "assignment-1",
+    candidateId: "candidate-1",
+    candidateRevision: 1,
+    lane: "main",
+    position: 1,
+    status: "queued",
+    enqueuedBy: leadActor.id,
+    enqueuedAt: at,
+    updatedAt: at,
+    attemptIds: [],
+  };
+  assert.equal(MergeQueueItemSchema.safeParse(queueItem).success, true);
+
+  const attempt = {
+    schemaVersion: 1,
+    id: "attempt-1",
+    queueItemId: "queue-1",
+    candidateId: "candidate-1",
+    lane: "main",
+    attemptNumber: 1,
+    status: "running",
+    gateEvidenceRefs: [],
+    startedAt: at,
+    finishedAt: null,
+    error: null,
+  };
+  assert.equal(IntegrationAttemptSchema.safeParse(attempt).success, true);
+
+  const gap = {
+    schemaVersion: 1,
+    id: "gap-1",
+    family: "grok",
+    capability: "plugin-tools",
+    missingPrimitive: "ACP tool advertisement proof",
+    neededBy: "slp desk tools",
+    ownerAction: "Probe the provider live and record evidence",
+    status: "open",
+    evidenceRefs: [],
+    firstSeenAt: at,
+    lastSeenAt: at,
+  };
+  assert.equal(CapabilityGapSchema.safeParse(gap).success, true);
+});
+
+test("candidate schema requires an exact commit sha or immutable snapshot sha256", () => {
+  const withoutPin = validCandidate();
+  delete (withoutPin as Partial<typeof withoutPin>).commitSha;
+  assert.equal(CandidateSchema.safeParse(withoutPin).success, false);
+
+  const snapshotOnly = { ...withoutPin, snapshotSha: TEST_SNAPSHOT_SHA };
+  assert.equal(CandidateSchema.safeParse(snapshotOnly).success, true);
+
+  const badCommit = { ...validCandidate(), commitSha: "not-a-sha" };
+  assert.equal(CandidateSchema.safeParse(badCommit).success, false);
+});
+
+test("review findings bind the exact candidate and incident quotes are bounded to ten lines", () => {
+  const review = {
+    schemaVersion: 1,
+    id: "review-1",
+    candidateId: "candidate-1",
+    candidateRevision: 1,
+    reviewer: { agentId: reviewerActor.id, role: "reviewer" },
+    verdict: "request_changes",
+    findings: [
+      {
+        id: "finding-1",
+        candidateId: "candidate-2",
+        severity: "blocking",
+        summary: "Wrong candidate binding",
+        evidenceRefs: [],
+        status: "open",
+      },
+    ],
+    summary: "Bad binding",
+    createdAt: at,
+  };
+  assert.equal(ReviewSchema.safeParse(review).success, false);
+
+  const incident = {
+    schemaVersion: 1,
+    id: "incident-1",
+    fingerprint: "fp-1",
+    severity: "warning",
+    state: "open",
+    sourceRefs: [],
+    quote: Array.from({ length: 11 }, (_, index) => `line ${index + 1}`).join("\n"),
+    createdBy: "watcher-1",
+    createdAt: at,
+    updatedAt: at,
+  };
+  assert.equal(IncidentSchema.safeParse(incident).success, false);
+});
+
+test("desk events are schema-versioned discriminated objects", () => {
+  const event = {
+    schemaVersion: 1,
+    seq: 1,
+    id: `evt-1-${"0".repeat(16)}`,
+    at,
+    actor: leadActor,
+    type: "assignment_created",
+    payload: { assignment: validAssignment() },
+    prevHash: null,
+    hash: "0".repeat(64),
+  };
+  assert.equal(DeskEventSchema.safeParse(event).success, true);
+  assert.equal(DeskEventSchema.safeParse({ ...event, schemaVersion: 2 }).success, false);
+  assert.equal(DeskEventSchema.safeParse({ ...event, type: "unknown_event" }).success, false);
+});
+
+test("desk snapshot schema validates the materialized ledger shape", () => {
+  const snapshot = {
+    schemaVersion: 1,
+    lastSequence: 0,
+    eventLogHeadHash: null,
+    assignments: {},
+    candidates: {},
+    reviews: {},
+    verdicts: {},
+    handoffs: {},
+    incidents: {},
+    integrationAttempts: {},
+    mergeQueue: {},
+    capabilityGaps: {},
+  };
+  assert.equal(DeskSnapshotSchema.safeParse(snapshot).success, true);
+  assert.equal(DeskSnapshotSchema.safeParse({ ...snapshot, schemaVersion: 0 }).success, false);
+});

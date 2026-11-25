@@ -1,0 +1,79 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { TestContext } from "node:test";
+
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import type { AssignmentCreateInput, DeskActor, EvidenceRef } from "../../shared/desk-schema.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { DeskStore } from "../../server/desk/index.ts";
+
+export const TEST_COMMIT_SHA = "a".repeat(40);
+export const TEST_COMMIT_SHA_2 = "c".repeat(40);
+export const TEST_SNAPSHOT_SHA = "b".repeat(64);
+
+export const leadActor: DeskActor = { id: "lead-1", role: "lead" };
+export const peerActor: DeskActor = { id: "peer-1", role: "peer" };
+export const otherPeerActor: DeskActor = { id: "peer-2", role: "peer" };
+export const reviewerActor: DeskActor = { id: "reviewer-1", role: "reviewer" };
+export const supervisorActor: DeskActor = { id: "supervisor-1", role: "supervisor" };
+
+export function evidence(ref: string, kind: EvidenceRef["kind"] = "test"): EvidenceRef {
+  return { kind, ref };
+}
+
+export function makeClock(startIso = "2026-01-01T00:00:00.000Z"): () => string {
+  const start = Date.parse(startIso);
+  let tick = 0;
+  return () => {
+    const value = new Date(start + tick * 1000).toISOString();
+    tick += 1;
+    return value;
+  };
+}
+
+export function makeIdFactory(): (kind: string) => string {
+  const counters = new Map<string, number>();
+  return (kind: string) => {
+    const next = (counters.get(kind) ?? 0) + 1;
+    counters.set(kind, next);
+    return `${kind}-${String(next).padStart(3, "0")}`;
+  };
+}
+
+export async function makeTempRepo(t: TestContext): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), "slp room desk-"));
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+  return root;
+}
+
+export function deskDirFor(repoRoot: string): string {
+  return join(repoRoot, "repo root with spaces", ".paseo-slp", "desk");
+}
+
+export async function openTestStore(
+  t: TestContext,
+  deskDir: string,
+): Promise<{ store: DeskStore; clock: () => string; ids: (kind: string) => string }> {
+  const clock = makeClock();
+  const ids = makeIdFactory();
+  const store = await DeskStore.open({ deskDir, clock, idFactory: ids });
+  t.after(async () => {
+    await store.close().catch(() => undefined);
+  });
+  return { store, clock, ids };
+}
+
+export function assignmentInput(overrides: Partial<AssignmentCreateInput> = {}): AssignmentCreateInput {
+  return {
+    title: "Implement scoped change",
+    goal: "Produce a reviewed implementation candidate",
+    acceptance: ["Tests pass", "Scope is preserved"],
+    scope: { paths: ["src/**"], worktree: "worktree with spaces" },
+    owner: { agentId: peerActor.id, role: "peer" },
+    dependencies: [],
+    ...overrides,
+  };
+}
