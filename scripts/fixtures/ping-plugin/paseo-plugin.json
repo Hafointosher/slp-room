@@ -1,0 +1,6 @@
+{
+  "id": "slp-room-harness-fixture",
+  "name": "SLP Room Harness Fixture",
+  "description": "Minimal isolated-harness probe plugin; not the SLP room implementation.",
+  "requirements": { "paseo": ">=0.17.4 <0.18" }
+}

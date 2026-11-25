@@ -1,0 +1,491 @@
+/**
+ * Room orchestrator. Plans and creates the core seats (supervisor,
+ * lead, watcher) through narrow injected interfaces - never the concrete
+ * Paseo SDK - so the plugin wiring adapts PaseoApi at the edge. Peers
+ * are never launched automatically: decomposition and peer creation are
+ * the Lead's authority, enforced here by a server-side check that the
+ * requesting actor is the room's current lead seat.
+ *
+ * Idempotency: starting or reopening a room never duplicates a seat
+ * whose recorded agent id is still alive per the injected liveness
+ * lookup. A missing or dead seat is recorded as an incident and left
+ * alone - replacement happens only through an explicit replaceSeat call.
+ * Liveness "unknown" is fail-closed: no relaunch, because a duplicate
+ * writer is worse than a missing one.
+ */
+import { randomUUID } from "node:crypto";
+
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { RoomError, RoomErrorCodes } from "./errors.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { buildRolePrompt, seatTitle } from "./prompts.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import type { RoomStore } from "./store.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { CORE_SEAT_ROLES, METADATA_KEYS, ROLE_AUTHORITIES, ROOM_DEFAULTS, ROOM_LIMITS, type LivenessAnswer, type RoomActor, type RoomProviderFamily, type RoomRole, type RoomSeat, type RoomState } from "./types.ts";
+
+export interface LaunchRequest {
+  readonly workspaceId: string;
+  readonly cwd: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly thinkingOption: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly env?: Record<string, string>;
+  readonly metadata: Record<string, string>;
+  readonly labels: string[];
+}
+
+export interface LaunchResult {
+  readonly agentId: string;
+}
+
+/** Narrow launcher interface the plugin wiring implements over Paseo. */
+export interface AgentLauncher {
+  launch(request: LaunchRequest): Promise<LaunchResult>;
+}
+
+/** Tri-state liveness: "unknown" must never be collapsed into "dead". */
+export interface SeatLiveness {
+  check(agentId: string): Promise<LivenessAnswer>;
+}
+
+export interface StartRoomInput {
+  readonly workspaceId: string;
+  readonly cwd: string;
+  readonly roomId?: string;
+  readonly providerFamily?: RoomProviderFamily;
+  readonly model?: string;
+  readonly thinkingOption?: string;
+  readonly env?: Record<string, string>;
+}
+
+export type SeatAction = "launched" | "kept-live" | "dead-recorded" | "liveness-unknown" | "launch-failed";
+
+export interface SeatOutcome {
+  readonly seatId: string;
+  readonly role: RoomRole;
+  readonly action: SeatAction;
+  readonly agentId: string | null;
+}
+
+export interface RoomStartResult {
+  readonly roomId: string;
+  readonly created: boolean;
+  readonly seats: SeatOutcome[];
+}
+
+export interface ReplaceSeatResult {
+  readonly seatId: string;
+  readonly role: RoomRole;
+  readonly action: "replaced";
+  readonly agentId: string;
+}
+
+export interface LaunchPeerResult {
+  readonly seatId: string;
+  readonly role: "peer";
+  readonly action: "launched";
+  readonly agentId: string;
+}
+
+function providerIdFor(family: RoomProviderFamily, role: RoomRole): string {
+  return `slp-${family}-${role}`;
+}
+
+function labelsFor(roomId: string, role: RoomRole, family: RoomProviderFamily): string[] {
+  return ["slp", `slp-room-${roomId}`, `slp-role-${role}`, `slp-family-${family}`];
+}
+
+function metadataFor(roomId: string, seatId: string, role: RoomRole, family: RoomProviderFamily, parentLeadAgentId: string | null): Record<string, string> {
+  const metadata: Record<string, string> = {
+    [METADATA_KEYS.role]: role,
+    [METADATA_KEYS.providerFamily]: family,
+    [METADATA_KEYS.seatId]: seatId,
+    [METADATA_KEYS.roomId]: roomId,
+    [METADATA_KEYS.authorities]: ROLE_AUTHORITIES[role].join(","),
+  };
+  if (parentLeadAgentId !== null) {
+    metadata[METADATA_KEYS.parentLeadId] = parentLeadAgentId;
+  }
+  return metadata;
+}
+
+function hasIncident(room: RoomState, kind: string, seatId: string | null, detail: string): boolean {
+  return room.incidents.some((incident) => incident.kind === kind && incident.seatId === seatId && incident.detail === detail);
+}
+
+/**
+ * The only correct way to resolve a seat for message routing: dead
+ * seats keep their agent id for forensics, but sending to it would
+ * black-hole the message. Wiring must resolve through this helper.
+ */
+export function liveSeatAgentId(room: RoomState | null, seatId: string): string | null {
+  const seat = room?.seats[seatId];
+  if (seat === undefined || seat.status !== "live") {
+    return null;
+  }
+  return seat.agentId;
+}
+
+export class RoomOrchestrator {
+  private readonly store: RoomStore;
+  private readonly launcher: AgentLauncher;
+  private readonly liveness: SeatLiveness;
+  private readonly clock: () => string;
+  private readonly idFactory: (kind: string) => string;
+  private tail: Promise<void> = Promise.resolve();
+
+  constructor(options: {
+    store: RoomStore;
+    launcher: AgentLauncher;
+    liveness: SeatLiveness;
+    clock?: () => string;
+    idFactory?: (kind: string) => string;
+  }) {
+    this.store = options.store;
+    this.launcher = options.launcher;
+    this.liveness = options.liveness;
+    this.clock = options.clock ?? (() => new Date().toISOString());
+    this.idFactory = options.idFactory ?? ((kind: string) => `${kind}-${randomUUID()}`);
+  }
+
+  /** Serialize all mutating operations so concurrent calls cannot race. */
+  private serialized<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.tail.then(operation);
+    this.tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  async getRoom(roomId: string): Promise<RoomState | null> {
+    return this.store.getRoom(roomId);
+  }
+
+  private buildLaunchRequest(room: RoomState, seatId: string, role: RoomRole, parentLeadAgentId: string | null, env: Record<string, string> | undefined, briefTitle?: string): LaunchRequest {
+    const request: LaunchRequest = {
+      workspaceId: room.workspaceId,
+      cwd: room.cwd,
+      provider: providerIdFor(room.providerFamily, role),
+      model: room.model,
+      thinkingOption: room.thinkingOption,
+      title: seatTitle(role, room.roomId, briefTitle),
+      prompt: buildRolePrompt({
+        role,
+        roomId: room.roomId,
+        workspaceId: room.workspaceId,
+        cwd: room.cwd,
+        providerFamily: room.providerFamily,
+      }),
+      metadata: metadataFor(room.roomId, seatId, role, room.providerFamily, parentLeadAgentId),
+      labels: labelsFor(room.roomId, role, room.providerFamily),
+    };
+    if (env !== undefined) {
+      return { ...request, env };
+    }
+    return request;
+  }
+
+  private async recordIncident(roomId: string, kind: "seat-dead" | "launch-failed" | "liveness-check-failed" | "capability-gap", seatId: string | null, detail: string): Promise<void> {
+    await this.store.mutateRoom(roomId, (room) => {
+      if (hasIncident(room, kind, seatId, detail)) {
+        return room;
+      }
+      const incidents = [
+        ...room.incidents,
+        { id: this.idFactory("incident"), kind, seatId, detail, at: this.clock() },
+      ];
+      while (incidents.length > ROOM_LIMITS.incidents) {
+        incidents.shift();
+      }
+      return {
+        ...room,
+        incidents,
+        updatedAt: this.clock(),
+      };
+    });
+  }
+
+  private newCoreSeat(seatId: string, role: RoomRole, family: RoomProviderFamily, model: string, thinkingOption: string): RoomSeat {
+    return {
+      seatId,
+      role,
+      providerFamily: family,
+      providerId: providerIdFor(family, role),
+      model,
+      thinkingOption,
+      agentId: null,
+      status: "planned",
+      incarnation: 1,
+      priorAgentIds: [],
+      parentLeadAgentId: null,
+      launchedAt: null,
+      updatedAt: this.clock(),
+    };
+  }
+
+  /**
+   * Start or reopen a room. Creates the room state on first use, then
+   * ensures the three core seats. Never launches peers.
+   */
+  async startRoom(input: StartRoomInput): Promise<RoomStartResult> {
+    return this.serialized(async () => {
+      const existing = await this.findRoomForWorkspace(input.workspaceId);
+      let roomId: string;
+      let created = false;
+      if (existing !== null) {
+        roomId = existing.roomId;
+      } else {
+        roomId = input.roomId ?? this.idFactory("room");
+        const family = input.providerFamily ?? ROOM_DEFAULTS.providerFamily;
+        const model = input.model ?? ROOM_DEFAULTS.model;
+        const thinkingOption = input.thinkingOption ?? ROOM_DEFAULTS.thinkingOption;
+        const now = this.clock();
+        const seats: Record<string, RoomSeat> = {};
+        for (const role of CORE_SEAT_ROLES) {
+          seats[role] = this.newCoreSeat(role, role, family, model, thinkingOption);
+        }
+        await this.store.upsertRoom({
+          schemaVersion: 1,
+          roomId,
+          workspaceId: input.workspaceId,
+          cwd: input.cwd,
+          providerFamily: family,
+          model,
+          thinkingOption,
+          seats,
+          incidents: [],
+          createdAt: now,
+          updatedAt: now,
+        });
+        created = true;
+      }
+      const seats: SeatOutcome[] = [];
+      for (const role of CORE_SEAT_ROLES) {
+        seats.push(await this.ensureCoreSeat(roomId, role, input.env));
+      }
+      return { roomId, created, seats };
+    });
+  }
+
+  private async findRoomForWorkspace(workspaceId: string): Promise<RoomState | null> {
+    const rooms = await this.store.listRooms();
+    return rooms.find((room) => room.workspaceId === workspaceId) ?? null;
+  }
+
+  private async ensureCoreSeat(roomId: string, role: RoomRole, env: Record<string, string> | undefined): Promise<SeatOutcome> {
+    const room = await this.store.getRoom(roomId);
+    if (room === null) {
+      throw new RoomError(RoomErrorCodes.ROOM_NOT_FOUND, "room does not exist", { roomId });
+    }
+    const seat = room.seats[role];
+    if (seat === undefined) {
+      throw new RoomError(RoomErrorCodes.SEAT_NOT_FOUND, "core seat missing from room state", { roomId, role });
+    }
+
+    if (seat.agentId !== null && seat.status === "live") {
+      const answer = await this.checkLiveness(seat.agentId);
+      if (answer === "alive") {
+        return { seatId: seat.seatId, role, action: "kept-live", agentId: seat.agentId };
+      }
+      if (answer === "unknown") {
+        await this.recordIncident(roomId, "liveness-check-failed", seat.seatId, `liveness check for seat ${seat.seatId} returned unknown; refusing to risk a duplicate`);
+        return { seatId: seat.seatId, role, action: "liveness-unknown", agentId: seat.agentId };
+      }
+      await this.store.mutateRoom(roomId, (current) => {
+        const target = current.seats[seat.seatId];
+        if (target === undefined) {
+          return current;
+        }
+        return {
+          ...current,
+          seats: { ...current.seats, [seat.seatId]: { ...target, status: "dead" as const, updatedAt: this.clock() } },
+          updatedAt: this.clock(),
+        };
+      });
+      await this.recordIncident(
+        roomId,
+        "seat-dead",
+        seat.seatId,
+        `seat ${seat.seatId} agent ${seat.agentId} is dead or missing; replacement requires an explicit request`,
+      );
+      return { seatId: seat.seatId, role, action: "dead-recorded", agentId: seat.agentId };
+    }
+
+    if (seat.status === "dead") {
+      // The death incident was recorded when the death was first
+      // detected; replacement is only ever an explicit request.
+      return { seatId: seat.seatId, role, action: "dead-recorded", agentId: seat.agentId };
+    }
+
+    return this.launchIntoSeat(roomId, seat, null, env, role);
+  }
+
+  private async checkLiveness(agentId: string): Promise<LivenessAnswer> {
+    try {
+      return await this.liveness.check(agentId);
+    } catch {
+      return "unknown";
+    }
+  }
+
+  private async launchIntoSeat(
+    roomId: string,
+    seat: RoomSeat,
+    parentLeadAgentId: string | null,
+    env: Record<string, string> | undefined,
+    role: RoomRole,
+    briefTitle?: string,
+  ): Promise<SeatOutcome & { agentId: string | null }> {
+    const room = await this.store.getRoom(roomId);
+    if (room === null) {
+      throw new RoomError(RoomErrorCodes.ROOM_NOT_FOUND, "room does not exist", { roomId });
+    }
+    const request = this.buildLaunchRequest(room, seat.seatId, role, parentLeadAgentId, env, briefTitle);
+    let agentId: string;
+    try {
+      const result = await this.launcher.launch(request);
+      agentId = result.agentId;
+    } catch (error) {
+      await this.recordIncident(
+        roomId,
+        "launch-failed",
+        seat.seatId,
+        `launch of seat ${seat.seatId} failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return { seatId: seat.seatId, role, action: "launch-failed", agentId: null };
+    }
+    const now = this.clock();
+    await this.store.mutateRoom(roomId, (current) => {
+      const target = current.seats[seat.seatId];
+      if (target === undefined) {
+        return current;
+      }
+      return {
+        ...current,
+        seats: {
+          ...current.seats,
+          [seat.seatId]: { ...target, agentId, status: "live" as const, launchedAt: now, updatedAt: now },
+        },
+        updatedAt: now,
+      };
+    });
+    return { seatId: seat.seatId, role, action: "launched", agentId };
+  }
+
+  /**
+   * Explicitly replace a dead or unreachable seat. Refused while the
+   * current agent still checks out alive - replacement is a recovery
+   * action, never a casual one.
+   */
+  async replaceSeat(roomId: string, seatId: string, options: { env?: Record<string, string> } = {}): Promise<ReplaceSeatResult> {
+    return this.serialized(async () => {
+      const room = await this.store.getRoom(roomId);
+      if (room === null) {
+        throw new RoomError(RoomErrorCodes.ROOM_NOT_FOUND, "room does not exist", { roomId });
+      }
+      const seat = room.seats[seatId];
+      if (seat === undefined) {
+        throw new RoomError(RoomErrorCodes.SEAT_NOT_FOUND, "seat does not exist in this room", { roomId, seatId });
+      }
+      if (seat.agentId !== null && seat.status === "live") {
+        const answer = await this.checkLiveness(seat.agentId);
+        if (answer === "alive") {
+          throw new RoomError(RoomErrorCodes.SEAT_STILL_LIVE, "refusing to replace a seat whose agent is still alive", {
+            roomId,
+            seatId,
+            agentId: seat.agentId,
+          });
+        }
+      }
+      const priorAgentIds = seat.agentId !== null ? [...seat.priorAgentIds, seat.agentId] : [...seat.priorAgentIds];
+      const now = this.clock();
+      await this.store.mutateRoom(roomId, (current) => {
+        const target = current.seats[seatId];
+        if (target === undefined) {
+          return current;
+        }
+        return {
+          ...current,
+          seats: {
+            ...current.seats,
+            [seatId]: {
+              ...target,
+              agentId: null,
+              status: "planned" as const,
+              incarnation: target.incarnation + 1,
+              priorAgentIds,
+              updatedAt: now,
+            },
+          },
+          updatedAt: now,
+        };
+      });
+      const reloaded = await this.store.getRoom(roomId);
+      const planned = reloaded?.seats[seatId];
+      if (planned === undefined) {
+        throw new RoomError(RoomErrorCodes.SEAT_NOT_FOUND, "seat disappeared during replacement", { roomId, seatId });
+      }
+      const outcome = await this.launchIntoSeat(roomId, planned, planned.parentLeadAgentId, options.env, seat.role);
+      if (outcome.action !== "launched" || outcome.agentId === null) {
+        throw new RoomError(RoomErrorCodes.WRITE_FAILED, "replacement launch failed; incident recorded", { roomId, seatId });
+      }
+      return { seatId, role: seat.role, action: "replaced", agentId: outcome.agentId };
+    });
+  }
+
+  /**
+   * The only path peers ever enter a room: an explicit request whose
+   * actor IS the room's current lead seat. Both the role and the seat
+   * binding are checked server-side - authority never comes from a
+   * prompt or a caller claim alone.
+   */
+  async launchPeer(roomId: string, actor: RoomActor, input: { title: string; env?: Record<string, string> }): Promise<LaunchPeerResult> {
+    return this.serialized(async () => {
+      const room = await this.store.getRoom(roomId);
+      if (room === null) {
+        throw new RoomError(RoomErrorCodes.ROOM_NOT_FOUND, "room does not exist", { roomId });
+      }
+      const leadSeat = room.seats.lead;
+      const isRoomLead =
+        actor.role === "lead" && leadSeat !== undefined && leadSeat.agentId !== null && leadSeat.agentId === actor.id;
+      if (!isRoomLead) {
+        throw new RoomError(RoomErrorCodes.AUTHORITY_LEAD_REQUIRED, "only the room Lead may create peers", {
+          actorId: actor.id,
+          actorRole: actor.role,
+          roomId,
+        });
+      }
+      const seatId = this.idFactory("peer-seat");
+      const now = this.clock();
+      const peerSeat: RoomSeat = {
+        seatId,
+        role: "peer",
+        providerFamily: room.providerFamily,
+        providerId: providerIdFor(room.providerFamily, "peer"),
+        model: room.model,
+        thinkingOption: room.thinkingOption,
+        agentId: null,
+        status: "planned",
+        incarnation: 1,
+        priorAgentIds: [],
+        parentLeadAgentId: leadSeat.agentId,
+        launchedAt: null,
+        updatedAt: now,
+      };
+      await this.store.mutateRoom(roomId, (current) => ({
+        ...current,
+        seats: { ...current.seats, [seatId]: peerSeat },
+        updatedAt: this.clock(),
+      }));
+      const outcome = await this.launchIntoSeat(roomId, peerSeat, leadSeat.agentId, input.env, "peer", input.title);
+      if (outcome.action !== "launched" || outcome.agentId === null) {
+        throw new RoomError(RoomErrorCodes.WRITE_FAILED, "peer launch failed; incident recorded", { roomId, seatId });
+      }
+      return { seatId, role: "peer", action: "launched", agentId: outcome.agentId };
+    });
+  }
+}

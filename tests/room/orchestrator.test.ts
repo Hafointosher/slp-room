@@ -1,0 +1,418 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import test from "node:test";
+
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { RoomError, RoomErrorCodes } from "../../server/room/errors.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { RoomOrchestrator } from "../../server/room/orchestrator.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { RoomStore } from "../../server/room/store.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { METADATA_KEYS, ROOM_DEFAULTS } from "../../server/room/types.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { FakeLauncher, FakeLiveness, assertAsciiOnly, makeIdFactory, makeIsoClock, makeTempDir } from "./test-helpers.ts";
+
+async function setup(t: test.TestContext) {
+  const root = await makeTempDir(t);
+  const clock = makeIsoClock();
+  const ids = makeIdFactory();
+  const store = await RoomStore.open({ deskDir: join(root, "desk dir with spaces"), clock });
+  t.after(async () => {
+    await store.close().catch(() => undefined);
+  });
+  const launcher = new FakeLauncher();
+  const liveness = new FakeLiveness();
+  const orchestrator = new RoomOrchestrator({ store, launcher, liveness, clock, idFactory: ids });
+  return { root, store, launcher, liveness, orchestrator, clock, ids };
+}
+
+const startInput = {
+  workspaceId: "ws-1",
+  cwd: "C:/Users/Hafo Creative/demo repo",
+};
+
+test("first start launches exactly the core seats: supervisor, lead, watcher - never peers", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  const result = await orchestrator.startRoom(startInput);
+  assert.equal(result.created, true);
+  assert.equal(launcher.requests.length, 3);
+  const roles = launcher.requests.map((request) => request.metadata["slp/role"]).sort();
+  assert.deepEqual(roles, ["lead", "supervisor", "watcher"]);
+  assert.equal(launcher.launchesForRole("peer").length, 0, "peers must never be launched automatically");
+  const outcomes = result.seats.map((seat) => seat.action).sort();
+  assert.deepEqual(outcomes, ["launched", "launched", "launched"]);
+});
+
+test("room defaults: provider family devin, model swe-2-1-medium, thinking option max", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  await orchestrator.startRoom(startInput);
+  for (const request of launcher.requests) {
+    assert.equal(request.model, "swe-2-1-medium");
+    assert.equal(request.thinkingOption, "max");
+    assert.equal(request.metadata[METADATA_KEYS.providerFamily], "devin");
+  }
+  assert.deepEqual(ROOM_DEFAULTS, { providerFamily: "devin", model: "swe-2-1-medium", thinkingOption: "max" });
+});
+
+test("launch requests carry workspace, cwd, role provider id and pass-through env", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  await orchestrator.startRoom({ ...startInput, env: { CODEX_HOME: "C:/isolated/home" } });
+  for (const request of launcher.requests) {
+    assert.equal(request.workspaceId, "ws-1");
+    assert.equal(request.cwd, "C:/Users/Hafo Creative/demo repo");
+    const role = request.metadata["slp/role"];
+    assert.equal(request.provider, `slp-devin-${role}`);
+    assert.equal(request.env?.CODEX_HOME, "C:/isolated/home");
+  }
+});
+
+test("seat metadata uses the plugin convention keys on every launch", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  const result = await orchestrator.startRoom(startInput);
+  for (const request of launcher.requests) {
+    assert.ok(request.metadata[METADATA_KEYS.role], "slp/role present");
+    assert.ok(request.metadata[METADATA_KEYS.seatId], "slp/seatId present");
+    assert.equal(request.metadata[METADATA_KEYS.roomId], result.roomId, "slp/roomId matches the room");
+    assert.equal(request.metadata[METADATA_KEYS.providerFamily], "devin");
+    assert.ok(request.metadata[METADATA_KEYS.authorities], "slp/authorities present");
+  }
+  assert.equal(METADATA_KEYS.role, "slp/role");
+  assert.equal(METADATA_KEYS.providerFamily, "slp/providerFamily");
+  assert.equal(METADATA_KEYS.seatId, "slp/seatId");
+  assert.equal(METADATA_KEYS.roomId, "slp/roomId");
+});
+
+test("labels identify the room, role and family for discovery", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  const result = await orchestrator.startRoom(startInput);
+  for (const request of launcher.requests) {
+    assert.ok(request.labels.includes("slp"), "slp label present");
+    assert.ok(
+      request.labels.some((label) => label.includes(result.roomId)),
+      "room label present",
+    );
+    const role = request.metadata["slp/role"];
+    assert.ok(
+      request.labels.some((label) => label.includes(role as string)),
+      "role label present",
+    );
+  }
+});
+
+test("idempotent restart: live seats are not duplicated", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  const first = await orchestrator.startRoom(startInput);
+  assert.equal(launcher.requests.length, 3);
+  const second = await orchestrator.startRoom(startInput);
+  assert.equal(second.created, false);
+  assert.equal(launcher.requests.length, 3, "no additional launches while seats are live");
+  assert.ok(second.seats.every((seat) => seat.action === "kept-live"));
+  assert.equal(second.roomId, first.roomId);
+});
+
+test("a dead seat is recorded as an incident and NOT replaced automatically", async (t) => {
+  const { launcher, liveness, orchestrator } = await setup(t);
+  await orchestrator.startRoom(startInput);
+  const leadLaunch = launcher.launchesForRole("lead")[0];
+  assert.ok(leadLaunch);
+  liveness.answers.set(leadLaunch.resultAgentId, "dead");
+  const second = await orchestrator.startRoom(startInput);
+  assert.equal(launcher.launchesForRole("lead").length, 1, "no automatic replacement launch");
+  const leadOutcome = second.seats.find((seat) => seat.role === "lead");
+  assert.equal(leadOutcome?.action, "dead-recorded");
+  const room = await orchestrator.getRoom(second.roomId);
+  assert.ok(room);
+  const incident = room.incidents.find((entry) => entry.kind === "seat-dead");
+  assert.ok(incident, "seat-dead incident recorded");
+  assert.equal(incident.seatId, leadOutcome?.seatId);
+  const leadSeat = room.seats[leadOutcome?.seatId as string];
+  assert.equal(leadSeat?.status, "dead");
+});
+
+test("liveness unknown is fail-closed: no duplicate launch, incident recorded", async (t) => {
+  const { launcher, liveness, orchestrator } = await setup(t);
+  await orchestrator.startRoom(startInput);
+  const leadLaunch = launcher.launchesForRole("lead")[0];
+  assert.ok(leadLaunch);
+  liveness.answers.set(leadLaunch.resultAgentId, "unknown");
+  const second = await orchestrator.startRoom(startInput);
+  assert.equal(launcher.launchesForRole("lead").length, 1, "unknown liveness must not duplicate the seat");
+  const leadOutcome = second.seats.find((seat) => seat.role === "lead");
+  assert.equal(leadOutcome?.action, "liveness-unknown");
+  const room = await orchestrator.getRoom(second.roomId);
+  assert.ok(room?.incidents.some((entry) => entry.kind === "liveness-check-failed"));
+});
+
+test("repeated restarts with a dead seat do not spam duplicate incidents", async (t) => {
+  const { launcher, liveness, orchestrator } = await setup(t);
+  const started = await orchestrator.startRoom(startInput);
+  const leadLaunch = launcher.launchesForRole("lead")[0];
+  assert.ok(leadLaunch);
+  liveness.answers.set(leadLaunch.resultAgentId, "dead");
+  await orchestrator.startRoom(startInput);
+  await orchestrator.startRoom(startInput);
+  await orchestrator.startRoom(startInput);
+  const room = await orchestrator.getRoom(started.roomId);
+  const deadIncidents = room?.incidents.filter((entry) => entry.kind === "seat-dead") ?? [];
+  assert.equal(deadIncidents.length, 1, "one incident per death, not per restart");
+});
+
+test("a seat dying again after replacement records a fresh incident", async (t) => {
+  const { launcher, liveness, orchestrator } = await setup(t);
+  const started = await orchestrator.startRoom(startInput);
+  const firstLead = launcher.launchesForRole("lead")[0]?.resultAgentId as string;
+  liveness.answers.set(firstLead, "dead");
+  await orchestrator.startRoom(startInput);
+  await orchestrator.replaceSeat(started.roomId, "lead");
+  const secondLead = launcher.launchesForRole("lead")[1]?.resultAgentId as string;
+  assert.ok(secondLead);
+  liveness.answers.set(secondLead, "dead");
+  await orchestrator.startRoom(startInput);
+  const room = await orchestrator.getRoom(started.roomId);
+  const deadIncidents = room?.incidents.filter((entry) => entry.kind === "seat-dead") ?? [];
+  assert.equal(deadIncidents.length, 2, "each distinct death is recorded");
+});
+
+test("explicit replacement launches a new incarnation and preserves history", async (t) => {
+  const { launcher, liveness, orchestrator } = await setup(t);
+  const started = await orchestrator.startRoom(startInput);
+  const leadLaunch = launcher.launchesForRole("lead")[0];
+  assert.ok(leadLaunch);
+  liveness.answers.set(leadLaunch.resultAgentId, "dead");
+  await orchestrator.startRoom(startInput);
+  const replacement = await orchestrator.replaceSeat(started.roomId, "lead");
+  assert.equal(replacement.action, "replaced");
+  assert.equal(launcher.launchesForRole("lead").length, 2, "replacement launches exactly one new seat");
+  const room = await orchestrator.getRoom(started.roomId);
+  assert.ok(room);
+  const leadSeat = room.seats[replacement.seatId];
+  assert.equal(leadSeat?.status, "live");
+  assert.equal(leadSeat?.incarnation, 2);
+  assert.deepEqual(leadSeat?.priorAgentIds, [leadLaunch.resultAgentId]);
+  assert.notEqual(leadSeat?.agentId, leadLaunch.resultAgentId);
+});
+
+test("replacement of a live seat is refused unless forced", async (t) => {
+  const { orchestrator } = await setup(t);
+  const started = await orchestrator.startRoom(startInput);
+  await assert.rejects(orchestrator.replaceSeat(started.roomId, "lead"), (error: unknown) => {
+    assert.equal(error instanceof RoomError, true);
+    assert.equal((error as RoomError).code, RoomErrorCodes.SEAT_STILL_LIVE);
+    return true;
+  });
+});
+
+test("peer creation requests from non-Lead actors produce typed authority errors", async (t) => {
+  const { orchestrator } = await setup(t);
+  const started = await orchestrator.startRoom(startInput);
+  for (const role of ["supervisor", "watcher", "peer", "human"] as const) {
+    await assert.rejects(
+      orchestrator.launchPeer(started.roomId, { id: `${role}-actor`, role }, { title: "implement bounded outcome" }),
+      (error: unknown) => {
+        assert.equal(error instanceof RoomError, true);
+        assert.equal((error as RoomError).code, RoomErrorCodes.AUTHORITY_LEAD_REQUIRED);
+        return true;
+      },
+      `${role} must not create peers`,
+    );
+  }
+});
+
+test("a lead-role actor who is not the room's actual lead seat is rejected", async (t) => {
+  const { orchestrator } = await setup(t);
+  const started = await orchestrator.startRoom(startInput);
+  await assert.rejects(
+    orchestrator.launchPeer(started.roomId, { id: "impostor-lead", role: "lead" }, { title: "implement bounded outcome" }),
+    (error: unknown) => {
+      assert.equal(error instanceof RoomError, true);
+      assert.equal((error as RoomError).code, RoomErrorCodes.AUTHORITY_LEAD_REQUIRED);
+      return true;
+    },
+    "authority is bound to the seat, not the claimed role",
+  );
+});
+
+test("Lead can explicitly create a peer bound to the lead parentage", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  const started = await orchestrator.startRoom(startInput);
+  const leadAgentId = launcher.launchesForRole("lead")[0]?.resultAgentId;
+  assert.ok(leadAgentId);
+  const before = launcher.requests.length;
+  const result = await orchestrator.launchPeer(
+    started.roomId,
+    { id: leadAgentId, role: "lead" },
+    { title: "implement bounded outcome" },
+  );
+  assert.equal(launcher.requests.length, before + 1, "exactly one peer launched");
+  assert.equal(result.role, "peer");
+  const peerLaunch = launcher.launchesForRole("peer")[0];
+  assert.ok(peerLaunch);
+  assert.equal(peerLaunch.metadata["slp/role"], "peer");
+  assert.equal(peerLaunch.metadata["slp/roomId"], started.roomId);
+  assert.ok(peerLaunch.metadata["slp/parentLeadId"], "peer carries parent lead reference");
+  assert.equal(peerLaunch.provider, "slp-devin-peer");
+  const room = await orchestrator.getRoom(started.roomId);
+  assert.ok(room);
+  assert.ok(room.seats[result.seatId], "peer seat recorded in room state");
+  assert.equal(room.seats[result.seatId]?.role, "peer");
+});
+
+test("peer seat title carries the brief title in ASCII machine text", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  const started = await orchestrator.startRoom(startInput);
+  const leadAgentId = launcher.launchesForRole("lead")[0]?.resultAgentId as string;
+  await orchestrator.launchPeer(started.roomId, { id: leadAgentId, role: "lead" }, { title: "implement schema migration" });
+  const peerLaunch = launcher.launchesForRole("peer")[0];
+  assert.match(peerLaunch?.title ?? "", /implement schema migration/);
+  assertAsciiOnly(peerLaunch?.title ?? "", "peer title");
+});
+
+test("non-ASCII brief titles are ASCII-rendered in seat titles", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  const started = await orchestrator.startRoom(startInput);
+  const leadAgentId = launcher.launchesForRole("lead")[0]?.resultAgentId as string;
+  await orchestrator.launchPeer(started.roomId, { id: leadAgentId, role: "lead" }, { title: "xây dựng tính năng" });
+  const peerLaunch = launcher.launchesForRole("peer")[0];
+  assertAsciiOnly(peerLaunch?.title ?? "", "peer title with vietnamese input");
+});
+
+test("supervisor prompt forbids implementing and accepting; enforces evidence-seeking", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  await orchestrator.startRoom(startInput);
+  const prompt = launcher.launchesForRole("supervisor")[0]?.prompt ?? "";
+  assertAsciiOnly(prompt, "supervisor prompt");
+  assert.match(prompt, /do not implement/i);
+  assert.match(prompt, /never (accept|write a verdict|integrate)/i);
+  assert.match(prompt, /evidence/i);
+});
+
+test("lead prompt owns decomposition and peer creation; human final acceptance is explicit", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  await orchestrator.startRoom(startInput);
+  const prompt = launcher.launchesForRole("lead")[0]?.prompt ?? "";
+  assertAsciiOnly(prompt, "lead prompt");
+  assert.match(prompt, /only you may create peers|only the lead may create peers/i);
+  assert.match(prompt, /decomposition/i);
+  assert.match(prompt, /human (retains|reserves|owns) final acceptance/i);
+});
+
+test("watcher prompt is read-only observe-and-report with exact JSON output", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  await orchestrator.startRoom(startInput);
+  const prompt = launcher.launchesForRole("watcher")[0]?.prompt ?? "";
+  assertAsciiOnly(prompt, "watcher prompt");
+  assert.match(prompt, /never implement|observe and report only/i);
+  assert.match(prompt, /read-only|do not edit|never edit/i);
+  assert.match(prompt, /exactly one JSON object/i);
+});
+
+test("peer prompt forbids orchestration and self-acceptance", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  const started = await orchestrator.startRoom(startInput);
+  const leadAgentId = launcher.launchesForRole("lead")[0]?.resultAgentId as string;
+  await orchestrator.launchPeer(started.roomId, { id: leadAgentId, role: "lead" }, { title: "bounded outcome" });
+  const prompt = launcher.launchesForRole("peer")[0]?.prompt ?? "";
+  assertAsciiOnly(prompt, "peer prompt");
+  assert.match(prompt, /do not spawn or manage agents/i);
+  assert.match(prompt, /accept your own work/i);
+  assert.match(prompt, /human (retains|reserves|owns) final acceptance/i);
+});
+
+test("no prompt contains Vietnamese or other non-ASCII runtime-contract violations", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  const started = await orchestrator.startRoom(startInput);
+  const leadAgentId = launcher.launchesForRole("lead")[0]?.resultAgentId as string;
+  await orchestrator.launchPeer(started.roomId, { id: leadAgentId, role: "lead" }, { title: "bounded outcome" });
+  assert.equal(launcher.requests.length, 4);
+  for (const request of launcher.requests) {
+    assertAsciiOnly(request.prompt, `prompt for ${request.metadata["slp/role"]}`);
+    assertAsciiOnly(request.title, `title for ${request.metadata["slp/role"]}`);
+  }
+});
+
+test("launch failure records an incident and does not brick the other seats", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  launcher.failForRoles.add("watcher");
+  const result = await orchestrator.startRoom(startInput);
+  assert.equal(launcher.requests.length, 2, "watcher launch never recorded a success");
+  const watcherOutcome = result.seats.find((seat) => seat.role === "watcher");
+  assert.equal(watcherOutcome?.action, "launch-failed");
+  assert.equal(result.seats.filter((seat) => seat.action === "launched").length, 2);
+  const room = await orchestrator.getRoom(result.roomId);
+  assert.ok(room?.incidents.some((entry) => entry.kind === "launch-failed"));
+});
+
+test("a seat that never launched is retried on restart - no duplicate is possible", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  launcher.failForRoles.add("watcher");
+  const first = await orchestrator.startRoom(startInput);
+  assert.equal(first.seats.find((seat) => seat.role === "watcher")?.action, "launch-failed");
+  launcher.failForRoles.clear();
+  const second = await orchestrator.startRoom(startInput);
+  assert.equal(second.seats.find((seat) => seat.role === "watcher")?.action, "launched");
+  assert.equal(launcher.launchesForRole("supervisor").length, 1, "live seats untouched");
+  assert.equal(launcher.launchesForRole("watcher").length, 1);
+});
+
+test("launch env is never persisted into room.json - no credential material at rest", async (t) => {
+  const { root, launcher, orchestrator } = await setup(t);
+  await orchestrator.startRoom({
+    ...startInput,
+    env: { SLP_TEST_SECRET: "sk-test-credential-material-0000" },
+  });
+  assert.equal(launcher.requests[0]?.env?.SLP_TEST_SECRET, "sk-test-credential-material-0000", "env reaches the launcher");
+  const raw = await readFile(join(root, "desk dir with spaces", "room.json"), "utf8");
+  assert.equal(raw.includes("sk-test-credential-material-0000"), false, "secret value must never persist");
+  assert.equal(raw.includes("SLP_TEST_SECRET"), false, "secret key must never persist");
+});
+
+test("seat state survives store close and reopen", async (t) => {
+  const root = await makeTempDir(t);
+  const clock = makeIsoClock();
+  const ids = makeIdFactory();
+  const deskDir = join(root, "desk");
+  const store1 = await RoomStore.open({ deskDir, clock });
+  const launcher = new FakeLauncher();
+  const liveness = new FakeLiveness();
+  const orch1 = new RoomOrchestrator({ store: store1, launcher, liveness, clock, idFactory: ids });
+  const started = await orch1.startRoom(startInput);
+  await store1.close();
+
+  const store2 = await RoomStore.open({ deskDir, clock });
+  t.after(async () => {
+    await store2.close().catch(() => undefined);
+  });
+  const orch2 = new RoomOrchestrator({ store: store2, launcher, liveness, clock, idFactory: ids });
+  const room = await orch2.getRoom(started.roomId);
+  assert.ok(room, "room recovered after reopen");
+  assert.equal(room.workspaceId, "ws-1");
+  assert.equal(Object.keys(room.seats).length, 3);
+  assert.equal(room.seats["lead"]?.status, "live");
+  assert.ok(room.seats["lead"]?.agentId);
+});
+
+test("core seat ids are stable role names so restarts find the same seats", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  await orchestrator.startRoom(startInput);
+  for (const request of launcher.requests) {
+    const role = request.metadata["slp/role"];
+    assert.equal(request.metadata["slp/seatId"], role);
+  }
+});
+
+test("selected provider family override propagates to provider id and metadata", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  await orchestrator.startRoom({
+    ...startInput,
+    providerFamily: "claude",
+    model: "claude-test-model",
+    thinkingOption: "low",
+  });
+  const leadLaunch = launcher.launchesForRole("lead")[0];
+  assert.equal(leadLaunch?.provider, "slp-claude-lead");
+  assert.equal(leadLaunch?.model, "claude-test-model");
+  assert.equal(leadLaunch?.thinkingOption, "low");
+  assert.equal(leadLaunch?.metadata["slp/providerFamily"], "claude");
+});

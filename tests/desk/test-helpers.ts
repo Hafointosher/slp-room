@@ -41,10 +41,26 @@ export function makeIdFactory(): (kind: string) => string {
   };
 }
 
+async function rmWindowsRetry(root: string): Promise<void> {
+  const retryable = new Set(["EBUSY", "EPERM", "ENOTEMPTY"]);
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      await rm(root, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      lastError = error;
+      if (!retryable.has((error as NodeJS.ErrnoException).code ?? "")) break;
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+  }
+  throw lastError;
+}
+
 export async function makeTempRepo(t: TestContext): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "slp room desk-"));
   t.after(async () => {
-    await rm(root, { recursive: true, force: true });
+    await rmWindowsRetry(root);
   });
   return root;
 }

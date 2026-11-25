@@ -1,0 +1,301 @@
+import { defineAgentTool, type AgentToolContext, type AgentToolDefinition, type AgentToolResult } from "@getpaseo/plugin/server";
+import { z } from "zod";
+
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import {
+  AssignmentCreateInputSchema,
+  AssignmentUpdateInputSchema,
+  CandidateRegisterInputSchema,
+  CapabilityGapInputSchema,
+  HandoffInputSchema,
+  IncidentRecordInputSchema,
+  IntegrationEnqueueInputSchema,
+  ReviewSubmitInputSchema,
+  VerdictRecordInputSchema,
+} from "../../shared/desk-schema.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { isDeskError } from "../desk/index.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { deriveDeskActor, type TrustedSlpActor } from "./actors.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import type { DeskRuntime } from "./desk-runtime.ts";
+
+export interface SlpDeskToolsOptions {
+  readonly deskRuntime: DeskRuntime;
+  readonly workspaceCwdForAgent?: (agent: AgentToolContext["agent"]) => Promise<string | null> | string | null;
+}
+
+const EmptyInputSchema = z.strictObject({});
+const ProbeEchoInputSchema = z.strictObject({ message: z.string().min(1).max(4096) });
+const AssignmentUpdateToolInputSchema = z.strictObject({
+  assignmentId: z.string().min(1).max(128),
+  update: AssignmentUpdateInputSchema,
+});
+
+function errorShape(error: unknown): Record<string, unknown> {
+  if (isDeskError(error)) {
+    const shaped: Record<string, unknown> = { code: error.code, message: error.message };
+    if (error.details !== undefined) shaped.details = error.details;
+    return shaped;
+  }
+  const candidate = error as { code?: unknown; message?: unknown };
+  return {
+    code: typeof candidate.code === "string" ? candidate.code : "SLP_PLUGIN_TOOL_ERROR",
+    message: error instanceof Error ? error.message : String(error),
+  };
+}
+
+function ok(content: Record<string, unknown>, text: string): AgentToolResult {
+  return { text, structuredContent: { ok: true, ...content }, isError: false };
+}
+
+function fail(error: unknown): AgentToolResult {
+  const shaped = errorShape(error);
+  return {
+    text: `${String(shaped.code)}: ${String(shaped.message)}`,
+    structuredContent: { ok: false, error: shaped },
+    isError: true,
+  };
+}
+
+class ToolAuthorizationError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+function requireTrustedRole(trusted: TrustedSlpActor, role: "lead" | "peer" | "reviewer", code: string): void {
+  if (trusted.trust !== "slp-metadata" || trusted.actor.role !== role) {
+    throw new ToolAuthorizationError(code, `only a trusted ${role} actor may perform this mutation`);
+  }
+}
+
+function requirePeerOrReviewAuthority(trusted: TrustedSlpActor): void {
+  if (trusted.trust !== "slp-metadata" || (trusted.actor.role !== "peer" && trusted.actor.role !== "reviewer")) {
+    throw new ToolAuthorizationError("SLP_DESK_AUTHORITY_REVIEWER_REQUIRED", "only a trusted reviewer-capable actor may perform this mutation");
+  }
+}
+
+export function createSlpDeskTools(options: SlpDeskToolsOptions): AgentToolDefinition[] {
+  const workspaceCwdForAgent = options.workspaceCwdForAgent ?? ((agent: AgentToolContext["agent"]) => agent.cwd);
+
+  async function prepare(context: AgentToolContext) {
+    const cwd = await workspaceCwdForAgent(context.agent);
+    if (cwd === null || cwd.trim().length === 0) {
+      throw new ToolAuthorizationError("SLP_PLUGIN_WORKSPACE_UNRESOLVED", "the agent workspace could not be resolved");
+    }
+    return { cwd, trusted: deriveDeskActor(context.agent) };
+  }
+
+  async function mutation<T>(
+    context: AgentToolContext,
+    run: (prepared: { cwd: string; trusted: TrustedSlpActor }) => Promise<T>,
+    successText: (result: T) => string,
+    contentKey: string,
+  ): Promise<AgentToolResult> {
+    try {
+      const prepared = await prepare(context);
+      const result = await run(prepared);
+      return ok({ [contentKey]: result, actor: prepared.trusted.actor, actorTrust: prepared.trusted.trust }, successText(result));
+    } catch (error) {
+      return fail(error);
+    }
+  }
+
+  async function store(cwd: string) {
+    return await options.deskRuntime.open(cwd);
+  }
+
+  return [
+    defineAgentTool({
+      name: "slp_desk_status",
+      title: "SLP desk status",
+      description: "Read the durable SLP desk status for the current workspace.",
+      input: EmptyInputSchema,
+      async execute(_input, context) {
+        try {
+          const prepared = await prepare(context);
+          const status = await options.deskRuntime.status(prepared.cwd);
+          return ok({ status, actor: prepared.trusted.actor, actorTrust: prepared.trusted.trust }, "SLP desk status read.");
+        } catch (error) {
+          return fail(error);
+        }
+      },
+    }),
+    defineAgentTool({
+      name: "slp_assignment_create",
+      title: "Create SLP assignment",
+      description: "Create one bounded assignment in the SLP desk. Lead authority is required.",
+      input: AssignmentCreateInputSchema,
+      async execute(input, context) {
+        return await mutation(
+          context,
+          async ({ cwd, trusted }) => {
+            requireTrustedRole(trusted, "lead", "SLP_DESK_AUTHORITY_LEAD_REQUIRED");
+            return await (await store(cwd)).createAssignment(trusted.actor, input);
+          },
+          (assignment) => `Assignment ${assignment.id} created.`,
+          "assignment",
+        );
+      },
+    }),
+    defineAgentTool({
+      name: "slp_assignment_update",
+      title: "Update SLP assignment",
+      description: "Update assignment framing or lifecycle state in the SLP desk. Lead authority is required.",
+      input: AssignmentUpdateToolInputSchema,
+      async execute(input, context) {
+        return await mutation(
+          context,
+          async ({ cwd, trusted }) => {
+            requireTrustedRole(trusted, "lead", "SLP_DESK_AUTHORITY_LEAD_REQUIRED");
+            return await (await store(cwd)).updateAssignment(trusted.actor, input.assignmentId, input.update);
+          },
+          (assignment) => `Assignment ${assignment.id} updated.`,
+          "assignment",
+        );
+      },
+    }),
+    defineAgentTool({
+      name: "slp_handoff_submit",
+      title: "Submit SLP handoff",
+      description: "Submit an evidence-backed handoff for an owned assignment.",
+      input: HandoffInputSchema,
+      async execute(input, context) {
+        return await mutation(
+          context,
+          async ({ cwd, trusted }) => {
+            requireTrustedRole(trusted, "peer", "SLP_DESK_AUTHORITY_PEER_REQUIRED");
+            return await (await store(cwd)).submitHandoff(trusted.actor, input);
+          },
+          (handoff) => `Handoff ${handoff.id} submitted.`,
+          "handoff",
+        );
+      },
+    }),
+    defineAgentTool({
+      name: "slp_candidate_register",
+      title: "Register SLP candidate",
+      description: "Register a stable candidate revision with inspectable evidence.",
+      input: CandidateRegisterInputSchema,
+      async execute(input, context) {
+        return await mutation(
+          context,
+          async ({ cwd, trusted }) => {
+            if (trusted.trust !== "slp-metadata" || (trusted.actor.role !== "peer" && trusted.actor.role !== "lead")) {
+              throw new ToolAuthorizationError("SLP_DESK_AUTHORITY_OWNER_REQUIRED", "only a trusted Lead or owning Peer may register a candidate");
+            }
+            return await (await store(cwd)).registerCandidate(trusted.actor, input);
+          },
+          (candidate) => `Candidate ${candidate.id} registered.`,
+          "candidate",
+        );
+      },
+    }),
+    defineAgentTool({
+      name: "slp_review_submit",
+      title: "Submit SLP review",
+      description: "Submit an independent exact-candidate review with evidence-bound findings.",
+      input: ReviewSubmitInputSchema,
+      async execute(input, context) {
+        return await mutation(
+          context,
+          async ({ cwd, trusted }) => {
+            requirePeerOrReviewAuthority(trusted);
+            return await (await store(cwd)).submitReview(trusted.actor, input);
+          },
+          (review) => `Review ${review.id} submitted.`,
+          "review",
+        );
+      },
+    }),
+    defineAgentTool({
+      name: "slp_verdict_record",
+      title: "Record SLP verdict",
+      description: "Record the Lead's evidence-bound candidate verdict. This never merges or pushes.",
+      input: VerdictRecordInputSchema,
+      async execute(input, context) {
+        return await mutation(
+          context,
+          async ({ cwd, trusted }) => {
+            requireTrustedRole(trusted, "lead", "SLP_DESK_AUTHORITY_LEAD_REQUIRED");
+            return await (await store(cwd)).recordVerdict(trusted.actor, input);
+          },
+          (verdict) => `Verdict ${verdict.id} recorded.`,
+          "verdict",
+        );
+      },
+    }),
+    defineAgentTool({
+      name: "slp_integration_enqueue",
+      title: "Enqueue SLP integration",
+      description: "Enqueue an accepted candidate for explicit gated integration. This never auto-merges or pushes.",
+      input: IntegrationEnqueueInputSchema,
+      async execute(input, context) {
+        return await mutation(
+          context,
+          async ({ cwd, trusted }) => {
+            requireTrustedRole(trusted, "lead", "SLP_DESK_AUTHORITY_LEAD_REQUIRED");
+            return await (await store(cwd)).enqueueIntegration(trusted.actor, input);
+          },
+          (queueItem) => `Integration ${queueItem.id} queued.`,
+          "queueItem",
+        );
+      },
+    }),
+    defineAgentTool({
+      name: "slp_incident_record",
+      title: "Record SLP incident",
+      description: "Record a bounded evidence-backed incident in the SLP desk.",
+      input: IncidentRecordInputSchema,
+      async execute(input, context) {
+        return await mutation(
+          context,
+          async ({ cwd, trusted }) => await (await store(cwd)).recordIncident(trusted.actor, input),
+          (incident) => `Incident ${incident.id} recorded.`,
+          "incident",
+        );
+      },
+    }),
+    defineAgentTool({
+      name: "slp_capability_gap_record",
+      title: "Record SLP capability gap",
+      description: "Record a missing host or provider capability with evidence and required owner action.",
+      input: CapabilityGapInputSchema,
+      async execute(input, context) {
+        return await mutation(
+          context,
+          async ({ cwd, trusted }) => await (await store(cwd)).recordCapabilityGap(trusted.actor, input),
+          (capabilityGap) => `Capability gap ${capabilityGap.id} recorded.`,
+          "capabilityGap",
+        );
+      },
+    }),
+    defineAgentTool({
+      name: "slp_probe_echo",
+      title: "Probe SLP identity",
+      description: "Echo probe input and trusted SLP actor facts without mutating desk state.",
+      input: ProbeEchoInputSchema,
+      async execute(input, context) {
+        try {
+          const prepared = await prepare(context);
+          const identity = options.deskRuntime.identityFor(prepared.cwd);
+          return ok(
+            {
+              input,
+              actor: prepared.trusted.actor,
+              actorTrust: prepared.trusted.trust,
+              actorWarnings: prepared.trusted.warnings,
+              workspaceKey: identity.key,
+            },
+            "SLP probe echo complete.",
+          );
+        } catch (error) {
+          return fail(error);
+        }
+      },
+    }),
+  ];
+}

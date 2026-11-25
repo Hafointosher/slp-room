@@ -1,0 +1,439 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { IncidentSchema, MergeQueueItemSchema as DeskMergeQueueItemSchema } from "./desk-schema.ts";
+
+const workspaceId = z.string().min(1).max(256);
+const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
+
+export const SlpWorkspaceSelectorSchema = z
+  .strictObject({
+    workspaceId: workspaceId.optional(),
+    workspaceCwd: z.string().min(1).max(2048).optional(),
+  })
+  .strict()
+  .refine((input) => input.workspaceId !== undefined || input.workspaceCwd !== undefined, {
+    message: "workspaceId or workspaceCwd is required",
+  });
+
+const OptionalWorkspaceSelectorSchema = z
+  .strictObject({
+    workspaceId: workspaceId.optional(),
+    workspaceCwd: z.string().min(1).max(2048).optional(),
+  })
+  .strict();
+
+const WorkspaceIdentitySchema = z.strictObject({
+  workspaceId: workspaceId.nullable(),
+  cwd: z.string().min(1).max(2048),
+  key: z.string().min(1).max(256),
+});
+
+const CountsSchema = z.strictObject({
+  assignments: z.number().int().nonnegative(),
+  candidates: z.number().int().nonnegative(),
+  reviews: z.number().int().nonnegative(),
+  verdicts: z.number().int().nonnegative(),
+  handoffs: z.number().int().nonnegative(),
+  incidents: z.number().int().nonnegative(),
+  integrationAttempts: z.number().int().nonnegative(),
+  mergeQueue: z.number().int().nonnegative(),
+  capabilityGaps: z.number().int().nonnegative(),
+});
+
+const ErrorShapeSchema = z.strictObject({
+  code: z.string().min(1).max(256),
+  message: z.string().min(1).max(8192),
+});
+
+export const SlpCapabilityGapSchema = z.strictObject({
+  code: z.literal("CAPABILITY_GAP"),
+  family: z.enum(["codex", "claude", "devin", "grok", "host"]),
+  capability: z.string().min(1).max(512),
+  missingPrimitive: z.string().min(1).max(4096),
+  neededBy: z.string().min(1).max(4096),
+  ownerAction: z.string().min(1).max(4096),
+});
+
+const DeskStatusSchema = z.strictObject({
+  workspaceCwd: z.string().min(1),
+  workspaceKey: z.string().min(1),
+  deskDir: z.string().min(1),
+  protocolPath: z.string().min(1),
+  deskExists: z.boolean(),
+  protocolExists: z.boolean(),
+  open: z.boolean(),
+  lastSequence: z.number().int().nonnegative(),
+  counts: CountsSchema,
+  error: ErrorShapeSchema.nullable(),
+});
+
+const ActivationInfoSchema = z.strictObject({
+  available: z.boolean(),
+  reason: z.string().max(4096).optional(),
+});
+
+const WorkspaceStatusSchema = z.strictObject({
+  workspace: WorkspaceIdentitySchema,
+  enabled: z.boolean(),
+  desk: DeskStatusSchema,
+});
+
+const GateCommandSchema = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("argv"), argv: z.array(z.string().min(1).max(2048)).min(1).max(64) }),
+  z.strictObject({
+    type: z.literal("shell"),
+    command: z.string().min(1).max(4096),
+    shell: z.enum(["powershell", "cmd", "sh"]).optional(),
+  }),
+]);
+
+const GateErrorShapeSchema = ErrorShapeSchema.extend({
+  command: GateCommandSchema.optional(),
+}).strict();
+
+const GateOutputRefSchema = z.strictObject({
+  artifactRef: z.string().max(1024).optional(),
+  artifactError: z.string().max(4096).optional(),
+  sha256,
+  bytes: z.number().int().nonnegative(),
+  truncated: z.boolean(),
+  redactions: z.number().int().nonnegative(),
+  excerpt: z.string().max(8192),
+  excerptBytes: z.number().int().nonnegative(),
+  excerptTruncated: z.boolean(),
+});
+
+const GateInvocationSchema = z.discriminatedUnion("mode", [
+  z.strictObject({ mode: z.literal("argv"), argv: z.array(z.string()).min(1).max(64), commandHash: sha256 }),
+  z.strictObject({ mode: z.literal("shell"), shell: z.enum(["powershell", "cmd", "sh"]), commandHash: sha256 }),
+]);
+
+const GateEvidenceSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  outcome: z.enum(["green", "red", "timeout", "error", "cancelled"]),
+  invocation: GateInvocationSchema,
+  cwd: z.string().min(1),
+  exitCode: z.number().int().nullable(),
+  durationMs: z.number().nonnegative(),
+  stdout: GateOutputRefSchema,
+  stderr: GateOutputRefSchema,
+  timedOut: z.boolean(),
+  killed: z.boolean(),
+  signal: z.string().optional(),
+  error: z.string().optional(),
+  startedAt: z.string().min(1),
+  completedAt: z.string().min(1),
+});
+
+const DirectDispatchSchema = z.strictObject({
+  kind: z.literal("direct-doorbell"),
+  disposition: z.literal("dispatch-now"),
+  mode: z.literal("direct-unverified"),
+  verified: z.literal(false),
+  verificationMark: z.string().min(1),
+  recipients: z.array(z.string()),
+  doorbell: z.strictObject({
+    workspaceId: z.string(),
+    agentId: z.string().nullable(),
+    count: z.number().int().positive(),
+    events: z.record(z.string(), z.number().int().positive()),
+    firstAt: z.number(),
+    lastAt: z.number(),
+  }),
+  evidenceRefs: z.array(z.string()),
+  details: z.array(z.string()),
+  reason: z.string().nullable(),
+  at: z.number(),
+});
+
+const AttentionWatcherSchema = z.strictObject({
+  status: z.literal("capability_gap"),
+  mode: z.literal("direct-unverified"),
+  missingPrimitive: z.string().min(1),
+});
+
+const AttentionPendingSchema = z.strictObject({
+  keys: z.number().int().nonnegative(),
+  doorbells: z.number().int().nonnegative(),
+  reportItems: z.number().int().nonnegative(),
+});
+
+const AttentionJournalSchema = z.strictObject({
+  kind: z.string().min(1),
+  at: z.number(),
+  summary: z.string(),
+});
+
+const ActivationConsentSchema = z
+  .strictObject({
+    enableProviders: z.boolean().optional(),
+    createHomes: z.boolean().optional(),
+    writeRoutingConfig: z.boolean().optional(),
+    copyAuth: z.boolean().optional(),
+  })
+  .strict();
+
+const ActivationPlanInputSchema = SlpWorkspaceSelectorSchema.extend({
+  options: z
+    .strictObject({
+      probeHomes: z.boolean().optional(),
+      includeInstalledProviders: z.boolean().optional(),
+    })
+    .strict()
+    .optional(),
+  consent: ActivationConsentSchema.optional(),
+}).strict();
+
+const ActivationResultSchema = z.discriminatedUnion("status", [
+  z.strictObject({ status: z.literal("ok"), plan: z.record(z.string(), z.unknown()) }),
+  z.strictObject({ status: z.literal("capability_gap"), capabilityGap: SlpCapabilityGapSchema }),
+  z.strictObject({ status: z.literal("error"), error: ErrorShapeSchema }),
+]);
+
+const ActivationApplyResultSchema = z.discriminatedUnion("status", [
+  z.strictObject({ status: z.literal("ok"), result: z.record(z.string(), z.unknown()) }),
+  z.strictObject({ status: z.literal("capability_gap"), capabilityGap: SlpCapabilityGapSchema }),
+  z.strictObject({ status: z.literal("error"), error: ErrorShapeSchema }),
+]);
+
+export const slpPingRpc = defineRpc({
+  name: "slp_ping",
+  input: z.strictObject({}),
+  output: z.strictObject({
+    ok: z.boolean(),
+    pluginId: z.literal("slp-room"),
+    schemaVersion: z.literal(1),
+    runtime: z.literal("server"),
+    capabilities: z.strictObject({
+      desk: z.boolean(),
+      attention: z.boolean(),
+      activation: z.boolean(),
+      mergeGate: z.boolean(),
+      mergeExecution: z.literal(false),
+    }),
+    message: z.string().min(1).max(1024),
+  }),
+});
+
+export const slpStatusRpc = defineRpc({
+  name: "slp_status",
+  input: OptionalWorkspaceSelectorSchema,
+  output: z.strictObject({
+    ok: z.boolean(),
+    plugin: z.strictObject({
+      id: z.literal("slp-room"),
+      deskSchemaVersion: z.literal(1),
+      deskEventSchemaVersion: z.literal(1),
+    }),
+    activation: ActivationInfoSchema,
+    selectedWorkspace: WorkspaceStatusSchema.nullable(),
+    workspaces: z.array(WorkspaceStatusSchema).max(256),
+  }),
+});
+
+export const slpWorkspaceEnableRpc = defineRpc({
+  name: "slp_workspace_enable",
+  input: SlpWorkspaceSelectorSchema,
+  output: z.strictObject({
+    status: z.enum(["enabled", "enabled_without_metadata", "error"]),
+    workspace: WorkspaceIdentitySchema,
+    metadataWritten: z.boolean(),
+    warnings: z.array(z.string().max(4096)).max(64),
+    created: z.strictObject({ protocolTemplate: z.boolean(), desk: z.boolean() }),
+    paths: z.strictObject({ deskDir: z.string(), protocolPath: z.string() }),
+    desk: DeskStatusSchema,
+  }),
+});
+
+export const slpWorkspaceDisableRpc = defineRpc({
+  name: "slp_workspace_disable",
+  input: SlpWorkspaceSelectorSchema,
+  output: z.strictObject({
+    status: z.enum(["disabled", "error"]),
+    workspace: WorkspaceIdentitySchema,
+    metadataWritten: z.boolean(),
+    warnings: z.array(z.string().max(4096)).max(64),
+    deskOpen: z.boolean(),
+  }),
+});
+
+export const slpActivationPlanRpc = defineRpc({
+  name: "slp_activation_plan",
+  input: ActivationPlanInputSchema,
+  output: ActivationResultSchema,
+});
+
+export const slpActivationApplyRpc = defineRpc({
+  name: "slp_activation_apply",
+  input: ActivationPlanInputSchema,
+  output: ActivationApplyResultSchema,
+});
+
+export const slpAttentionListRpc = defineRpc({
+  name: "slp_attention_list",
+  input: SlpWorkspaceSelectorSchema.extend({ limit: z.number().int().min(1).max(100).optional() }).strict(),
+  output: z.strictObject({
+    ok: z.boolean(),
+    workspaceId: z.string().nullable(),
+    watcher: AttentionWatcherSchema,
+    pending: AttentionPendingSchema,
+    droppedDirectDispatches: z.number().int().nonnegative(),
+    directDispatches: z.array(DirectDispatchSchema).max(256),
+    journal: z.array(AttentionJournalSchema).max(500),
+    incidents: z.array(IncidentSchema).max(100),
+  }),
+});
+
+const IntegrationAdmissionSchema = z.strictObject({
+  kind: z.enum(["lead", "human"]),
+  actorId: z.string().min(1).max(256),
+  verdictId: z.string().min(1).max(256),
+  admittedAt: z.string().min(1).optional(),
+});
+
+const IntegrationIncidentSchema = z.strictObject({
+  id: z.string().min(1).max(256),
+  kind: z.enum(["merge_conflict", "merge_failed", "integration_interrupted"]),
+  itemId: z.string().min(1).max(256),
+  repoId: z.string().min(1).max(256),
+  lane: z.string().min(1).max(256),
+  at: z.string().min(1),
+  message: z.string().max(8192),
+});
+
+const IntegrationMergeRecordSchema = z.strictObject({
+  outcome: z.enum(["merged", "conflict", "failed", "cancelled"]),
+  startedAt: z.string().min(1),
+  completedAt: z.string().min(1),
+  durationMs: z.number().nonnegative(),
+  sourceBranch: z.string().min(1).max(512),
+  targetBranch: z.string().min(1).max(512),
+  beforeRevision: z.string().max(256).optional(),
+  afterRevision: z.string().max(256).optional(),
+  conflicts: z.array(z.string().max(2048)).max(512).optional(),
+  message: z.string().max(8192).optional(),
+  localOnly: z.literal(true),
+});
+
+const IntegrationStoreItemSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  id: z.string().min(1).max(256),
+  repoId: z.string().min(1).max(256),
+  lane: z.string().min(1).max(256),
+  candidateId: z.string().min(1).max(256),
+  candidateRevision: z.string().min(1).max(256),
+  sourceBranch: z.string().min(1).max(512),
+  targetBranch: z.string().min(1).max(512),
+  integrationCwd: z.string().min(1).max(2048),
+  gate: z.strictObject({
+    command: GateCommandSchema,
+    timeoutMs: z.number().int().positive().max(3_600_000),
+    cwd: z.string().min(1).max(2048).optional(),
+  }),
+  admission: IntegrationAdmissionSchema,
+  mergeMessage: z.string().max(4096),
+  sequence: z.number().int().nonnegative(),
+  status: z.enum([
+    "queued",
+    "gate_running",
+    "merge_running",
+    "merged",
+    "gate_red",
+    "gate_error",
+    "gate_timeout",
+    "merge_conflict",
+    "merge_failed",
+    "cancelled",
+    "interrupted",
+  ]),
+  enqueuedAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+  gateEvidence: GateEvidenceSchema.optional(),
+  mergeRecord: IntegrationMergeRecordSchema.optional(),
+  cancellation: z.strictObject({
+    authority: z.strictObject({ kind: z.enum(["lead", "human"]), actorId: z.string().min(1).max(256) }),
+    reason: z.string().max(4096).optional(),
+    at: z.string().min(1),
+  }).optional(),
+  interruption: z.strictObject({
+    at: z.string().min(1),
+    reason: z.string().max(4096),
+    previousStatus: z.string().min(1).max(64),
+  }).optional(),
+  incidents: z.array(IntegrationIncidentSchema).max(512).optional(),
+  history: z.array(z.strictObject({
+    at: z.string().min(1),
+    from: z.string().min(1).max(64),
+    to: z.string().min(1).max(64),
+    reason: z.string().max(4096).optional(),
+  })).max(1024).optional(),
+});
+
+export const slpMergeQueueStatusRpc = defineRpc({
+  name: "slp_merge_queue_status",
+  input: SlpWorkspaceSelectorSchema,
+  output: z.strictObject({
+    ok: z.boolean(),
+    workspace: WorkspaceIdentitySchema,
+    integrationStore: z.strictObject({
+      exists: z.boolean(),
+      root: z.string(),
+      queueFile: z.string(),
+      items: z.array(IntegrationStoreItemSchema).max(256),
+      error: ErrorShapeSchema.nullable(),
+    }),
+    deskItems: z.array(DeskMergeQueueItemSchema).max(256),
+    declaredGateCommand: z
+      .strictObject({ source: z.enum(["workspace-protocol", "none"]), command: z.string().nullable() })
+      .nullable(),
+    mergeExecution: z.strictObject({ autoMerge: z.literal(false), push: z.literal(false) }),
+  }),
+});
+
+export const slpMergeGateRunRpc = defineRpc({
+  name: "slp_merge_gate_run",
+  input: SlpWorkspaceSelectorSchema.extend({
+    command: GateCommandSchema.optional(),
+    timeoutMs: z.number().int().min(1).max(3_600_000),
+  }).strict(),
+  output: z.discriminatedUnion("status", [
+    z.strictObject({
+      status: z.literal("completed"),
+      workspace: WorkspaceIdentitySchema,
+      commandSource: z.enum(["explicit-input", "workspace-protocol"]),
+      evidencePath: z.string().min(1),
+      evidence: GateEvidenceSchema,
+      mergeExecuted: z.literal(false),
+      pushed: z.literal(false),
+      integrationAttemptRecorded: z.literal(false),
+    }),
+    z.strictObject({
+      status: z.literal("capability_gap"),
+      workspace: WorkspaceIdentitySchema,
+      capabilityGap: SlpCapabilityGapSchema,
+      mergeExecuted: z.literal(false),
+      pushed: z.literal(false),
+    }),
+    z.strictObject({
+      status: z.literal("error"),
+      workspace: WorkspaceIdentitySchema,
+      error: GateErrorShapeSchema,
+      mergeExecuted: z.literal(false),
+      pushed: z.literal(false),
+    }),
+  ]),
+});
+
+export const slpRpcContracts = [
+  slpPingRpc,
+  slpStatusRpc,
+  slpWorkspaceEnableRpc,
+  slpWorkspaceDisableRpc,
+  slpActivationPlanRpc,
+  slpActivationApplyRpc,
+  slpAttentionListRpc,
+  slpMergeQueueStatusRpc,
+  slpMergeGateRunRpc,
+] as const;
