@@ -35,6 +35,7 @@ export interface LaunchRequest {
   readonly env?: Record<string, string>;
   readonly metadata: Record<string, string>;
   readonly labels: string[];
+  readonly parentAgentId?: string;
 }
 
 export interface LaunchResult {
@@ -182,6 +183,7 @@ export class RoomOrchestrator {
       }),
       metadata: metadataFor(room.roomId, seatId, role, room.providerFamily, parentLeadAgentId),
       labels: labelsFor(room.roomId, role, room.providerFamily),
+      ...(parentLeadAgentId !== null ? { parentAgentId: parentLeadAgentId } : {}),
     };
     if (env !== undefined) {
       return { ...request, env };

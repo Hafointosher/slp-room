@@ -54,6 +54,8 @@ test("index.server.ts is a directory-plugin server contribution registering hook
     "slp_activation_plan",
     "slp_activation_apply",
     "slp_attention_list",
+    "slp_room_start",
+    "slp_room_status",
     "slp_merge_queue_status",
     "slp_merge_gate_run",
   ]);

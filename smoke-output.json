@@ -1,0 +1,423 @@
+{
+  "ok": true,
+  "code": "SMOKE_OK",
+  "message": "SMOKE_OK",
+  "tempRoot": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-room-paseo-kHPgen",
+  "home": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-room-paseo-kHPgen\\paseo-home",
+  "listen": "127.0.0.1:56299",
+  "keep": false,
+  "plugin": {
+    "id": "slp-room",
+    "path": "C:\\Users\\Hafo Creative\\slp-room",
+    "enabled": true,
+    "status": "running",
+    "name": "SLP Room",
+    "description": "Windows-first Supervisor-Lead-Peer room for Paseo with durable desk state, isolated provider homes, event-driven attention, review evidence, merge queue and gate runner.",
+    "installation": {
+      "identity": {
+        "kind": "directory",
+        "path": "C:\\Users\\Hafo Creative\\slp-room"
+      }
+    }
+  },
+  "ping": {
+    "status": "ok",
+    "method": "slp_ping",
+    "result": {
+      "ok": true,
+      "pluginId": "slp-room",
+      "schemaVersion": 1,
+      "runtime": "server",
+      "capabilities": {
+        "desk": true,
+        "attention": true,
+        "activation": true,
+        "mergeGate": true,
+        "mergeExecution": false
+      },
+      "message": "slp-room plugin server is alive"
+    }
+  },
+  "limitations": [],
+  "logs": [
+    {
+      "sequence": 1,
+      "timestamp": "2026-11-25T21:03:39.802Z",
+      "stream": "stdout",
+      "message": "[paseo] Loading plugin"
+    },
+    {
+      "sequence": 2,
+      "timestamp": "2026-11-25T21:03:42.787Z",
+      "stream": "stdout",
+      "message": "[paseo] Plugin ready"
+    },
+    {
+      "sequence": 3,
+      "timestamp": "2026-11-25T21:03:44.362Z",
+      "stream": "stdout",
+      "message": "[paseo] Stopping plugin"
+    },
+    {
+      "sequence": 4,
+      "timestamp": "2026-11-25T21:03:44.386Z",
+      "stream": "stdout",
+      "message": "[paseo] Plugin stopped"
+    },
+    {
+      "sequence": 5,
+      "timestamp": "2026-11-25T21:03:44.386Z",
+      "stream": "stdout",
+      "message": "[paseo] Loading plugin"
+    },
+    {
+      "sequence": 6,
+      "timestamp": "2026-11-25T21:03:47.026Z",
+      "stream": "stdout",
+      "message": "[paseo] Plugin ready"
+    }
+  ],
+  "cleanup": {
+    "stopped": true,
+    "cleaned": true,
+    "cleanupError": null
+  },
+  "steps": [
+    {
+      "name": "config:daemon.listen",
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 685,
+      "stdout": "{\n  \"action\": \"saved\",\n  \"applied\": false,\n  \"message\": \"Saved; not applied to a running daemon\",\n  \"nextCommand\": \"paseo daemon start --home \\\"C:\\\\\\\\Users\\\\\\\\HAFOCR~1\\\\\\\\AppData\\\\\\\\Local\\\\\\\\Temp\\\\\\\\slp-room-paseo-kHPgen\\\\\\\\paseo-home\\\"\"\n}\n",
+      "stderr": "",
+      "json": {
+        "action": "saved",
+        "applied": false,
+        "message": "Saved; not applied to a running daemon",
+        "nextCommand": "paseo daemon start --home \"C:\\\\Users\\\\HAFOCR~1\\\\AppData\\\\Local\\\\Temp\\\\slp-room-paseo-kHPgen\\\\paseo-home\""
+      }
+    },
+    {
+      "name": "config:daemon.relay.enabled",
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 681,
+      "stdout": "{\n  \"action\": \"saved\",\n  \"applied\": false,\n  \"message\": \"Saved; not applied to a running daemon\",\n  \"nextCommand\": \"paseo daemon start --home \\\"C:\\\\\\\\Users\\\\\\\\HAFOCR~1\\\\\\\\AppData\\\\\\\\Local\\\\\\\\Temp\\\\\\\\slp-room-paseo-kHPgen\\\\\\\\paseo-home\\\"\"\n}\n",
+      "stderr": "",
+      "json": {
+        "action": "saved",
+        "applied": false,
+        "message": "Saved; not applied to a running daemon",
+        "nextCommand": "paseo daemon start --home \"C:\\\\Users\\\\HAFOCR~1\\\\AppData\\\\Local\\\\Temp\\\\slp-room-paseo-kHPgen\\\\paseo-home\""
+      }
+    },
+    {
+      "name": "config:pluginsEnabled",
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 624,
+      "stdout": "{\n  \"action\": \"saved\",\n  \"applied\": false,\n  \"message\": \"Saved; not applied to a running daemon\",\n  \"nextCommand\": \"paseo daemon start --home \\\"C:\\\\\\\\Users\\\\\\\\HAFOCR~1\\\\\\\\AppData\\\\\\\\Local\\\\\\\\Temp\\\\\\\\slp-room-paseo-kHPgen\\\\\\\\paseo-home\\\"\"\n}\n",
+      "stderr": "",
+      "json": {
+        "action": "saved",
+        "applied": false,
+        "message": "Saved; not applied to a running daemon",
+        "nextCommand": "paseo daemon start --home \"C:\\\\Users\\\\HAFOCR~1\\\\AppData\\\\Local\\\\Temp\\\\slp-room-paseo-kHPgen\\\\paseo-home\""
+      }
+    },
+    {
+      "name": "config:features.webUi.enabled",
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 621,
+      "stdout": "{\n  \"action\": \"saved\",\n  \"applied\": false,\n  \"message\": \"Saved; not applied to a running daemon\",\n  \"nextCommand\": \"paseo daemon start --home \\\"C:\\\\\\\\Users\\\\\\\\HAFOCR~1\\\\\\\\AppData\\\\\\\\Local\\\\\\\\Temp\\\\\\\\slp-room-paseo-kHPgen\\\\\\\\paseo-home\\\"\"\n}\n",
+      "stderr": "",
+      "json": {
+        "action": "saved",
+        "applied": false,
+        "message": "Saved; not applied to a running daemon",
+        "nextCommand": "paseo daemon start --home \"C:\\\\Users\\\\HAFOCR~1\\\\AppData\\\\Local\\\\Temp\\\\slp-room-paseo-kHPgen\\\\paseo-home\""
+      }
+    },
+    {
+      "name": "config:features.dictation.enabled",
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 611,
+      "stdout": "{\n  \"action\": \"saved\",\n  \"applied\": false,\n  \"message\": \"Saved; not applied to a running daemon\",\n  \"nextCommand\": \"paseo daemon start --home \\\"C:\\\\\\\\Users\\\\\\\\HAFOCR~1\\\\\\\\AppData\\\\\\\\Local\\\\\\\\Temp\\\\\\\\slp-room-paseo-kHPgen\\\\\\\\paseo-home\\\"\"\n}\n",
+      "stderr": "",
+      "json": {
+        "action": "saved",
+        "applied": false,
+        "message": "Saved; not applied to a running daemon",
+        "nextCommand": "paseo daemon start --home \"C:\\\\Users\\\\HAFOCR~1\\\\AppData\\\\Local\\\\Temp\\\\slp-room-paseo-kHPgen\\\\paseo-home\""
+      }
+    },
+    {
+      "name": "config:features.voiceMode.enabled",
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 754,
+      "stdout": "{\n  \"action\": \"saved\",\n  \"applied\": false,\n  \"message\": \"Saved; not applied to a running daemon\",\n  \"nextCommand\": \"paseo daemon start --home \\\"C:\\\\\\\\Users\\\\\\\\HAFOCR~1\\\\\\\\AppData\\\\\\\\Local\\\\\\\\Temp\\\\\\\\slp-room-paseo-kHPgen\\\\\\\\paseo-home\\\"\"\n}\n",
+      "stderr": "",
+      "json": {
+        "action": "saved",
+        "applied": false,
+        "message": "Saved; not applied to a running daemon",
+        "nextCommand": "paseo daemon start --home \"C:\\\\Users\\\\HAFOCR~1\\\\AppData\\\\Local\\\\Temp\\\\slp-room-paseo-kHPgen\\\\paseo-home\""
+      }
+    },
+    {
+      "name": "daemon-start",
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 5129,
+      "stdout": "{\n  \"action\": \"started\",\n  \"home\": \"C:\\\\Users\\\\HAFOCR~1\\\\AppData\\\\Local\\\\Temp\\\\slp-room-paseo-kHPgen\\\\paseo-home\",\n  \"pid\": 23936,\n  \"listen\": \"127.0.0.1:56299\",\n  \"logPath\": \"C:\\\\Users\\\\HAFOCR~1\\\\AppData\\\\Local\\\\Temp\\\\slp-room-paseo-kHPgen\\\\paseo-home\\\\daemon.log\"\n}\n",
+      "stderr": "",
+      "json": {
+        "action": "started",
+        "home": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-room-paseo-kHPgen\\paseo-home",
+        "pid": 23936,
+        "listen": "127.0.0.1:56299",
+        "logPath": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-room-paseo-kHPgen\\paseo-home\\daemon.log"
+      }
+    },
+    {
+      "name": "status",
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 1544,
+      "stdout": "{\n  \"home\": \"C:\\\\Users\\\\HAFOCR~1\\\\AppData\\\\Local\\\\Temp\\\\slp-room-paseo-kHPgen\\\\paseo-home\",\n  \"pid\": 23936,\n  \"startedAt\": \"2026-11-25T21:03:33.275Z\",\n  \"listen\": \"127.0.0.1:56299\",\n  \"serverId\": \"srv_KP1F-fjhV_Ok\",\n  \"hostname\": \"HafoDesk\",\n  \"configuredListen\": \"127.0.0.1:56299\",\n  \"localDaemon\": \"running\",\n  \"desktopManaged\": false,\n  \"logPath\": \"C:\\\\Users\\\\HAFOCR~1\\\\AppData\\\\Local\\\\Temp\\\\slp-room-paseo-kHPgen\\\\paseo-home\\\\daemon.log\",\n  \"daemonVersion\": \"0.17.4\",\n  \"workerPid\": 34204,\n  \"daemonNode\": \"C:\\\\Users\\\\Hafo Creative\\\\AppData\\\\Local\\\\Programs\\\\Paseo\\\\Paseo.exe\",\n  \"providers\": [\n    {\n      \"provider\": \"claude\",\n      \"available\": true,\n      \"error\": null\n    },\n    {\n      \"provider\": \"codex\",\n      \"available\": true,\n      \"error\": null\n    },\n    {\n      \"provider\": \"copilot\",\n      \"available\": false,\n      \"error\": null\n    },\n    {\n      \"provider\": \"opencode\",\n      \"available\": true,\n      \"error\": null\n    },\n    {\n      \"provider\": \"pi\",\n      \"available\": true,\n      \"error\": null\n    },\n    {\n      \"provider\": \"antigravity\",\n      \"available\": false,\n      \"error\": null\n    },\n    {\n      \"provider\": \"muse\",\n      \"available\": false,\n      \"error\": null\n    }\n  ],\n  \"relay\": {\n    \"enabled\": false,\n    \"endpoint\": \"relay.paseo.sh:443\",\n    \"publicEndpoint\": \"relay.paseo.sh:443\",\n    \"useTls\": true,\n    \"publicUseTls\": true,\n    \"requireProtectedSecurity\": false\n  },\n  \"connectedDaemon\": \"reachable\"\n}\n",
+      "stderr": "",
+      "json": {
+        "home": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-room-paseo-kHPgen\\paseo-home",
+        "pid": 23936,
+        "startedAt": "2026-11-25T21:03:33.275Z",
+        "listen": "127.0.0.1:56299",
+        "serverId": "srv_KP1F-fjhV_Ok",
+        "hostname": "HafoDesk",
+        "configuredListen": "127.0.0.1:56299",
+        "localDaemon": "running",
+        "desktopManaged": false,
+        "logPath": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-room-paseo-kHPgen\\paseo-home\\daemon.log",
+        "daemonVersion": "0.17.4",
+        "workerPid": 34204,
+        "daemonNode": "C:\\Users\\Hafo Creative\\AppData\\Local\\Programs\\Paseo\\Paseo.exe",
+        "providers": [
+          {
+            "provider": "claude",
+            "available": true,
+            "error": null
+          },
+          {
+            "provider": "codex",
+            "available": true,
+            "error": null
+          },
+          {
+            "provider": "copilot",
+            "available": false,
+            "error": null
+          },
+          {
+            "provider": "opencode",
+            "available": true,
+            "error": null
+          },
+          {
+            "provider": "pi",
+            "available": true,
+            "error": null
+          },
+          {
+            "provider": "antigravity",
+            "available": false,
+            "error": null
+          },
+          {
+            "provider": "muse",
+            "available": false,
+            "error": null
+          }
+        ],
+        "relay": {
+          "enabled": false,
+          "endpoint": "relay.paseo.sh:443",
+          "publicEndpoint": "relay.paseo.sh:443",
+          "useTls": true,
+          "publicUseTls": true,
+          "requireProtectedSecurity": false
+        },
+        "connectedDaemon": "reachable"
+      }
+    },
+    {
+      "name": "plugin-install",
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 3654,
+      "stdout": "{\n  \"id\": \"slp-room\",\n  \"path\": \"C:\\\\Users\\\\Hafo Creative\\\\slp-room\",\n  \"enabled\": true,\n  \"status\": \"running\",\n  \"name\": \"SLP Room\",\n  \"description\": \"Windows-first Supervisor-Lead-Peer room for Paseo with durable desk state, isolated provider homes, event-driven attention, review evidence, merge queue and gate runner.\",\n  \"installation\": {\n    \"identity\": {\n      \"kind\": \"directory\",\n      \"path\": \"C:\\\\Users\\\\Hafo Creative\\\\slp-room\"\n    }\n  }\n}\n",
+      "stderr": "Trusting plugin code: server code and preparation commands run unsandboxed on the daemon host; client code runs inside Paseo. Dependencies and future updates are part of the codebase you trust.\n",
+      "json": {
+        "id": "slp-room",
+        "path": "C:\\Users\\Hafo Creative\\slp-room",
+        "enabled": true,
+        "status": "running",
+        "name": "SLP Room",
+        "description": "Windows-first Supervisor-Lead-Peer room for Paseo with durable desk state, isolated provider homes, event-driven attention, review evidence, merge queue and gate runner.",
+        "installation": {
+          "identity": {
+            "kind": "directory",
+            "path": "C:\\Users\\Hafo Creative\\slp-room"
+          }
+        }
+      }
+    },
+    {
+      "name": "plugin-ls",
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 814,
+      "stdout": "[\n  {\n    \"id\": \"slp-room\",\n    \"path\": \"C:\\\\Users\\\\Hafo Creative\\\\slp-room\",\n    \"enabled\": true,\n    \"status\": \"running\",\n    \"name\": \"SLP Room\",\n    \"description\": \"Windows-first Supervisor-Lead-Peer room for Paseo with durable desk state, isolated provider homes, event-driven attention, review evidence, merge queue and gate runner.\",\n    \"installation\": {\n      \"identity\": {\n        \"kind\": \"directory\",\n        \"path\": \"C:\\\\Users\\\\Hafo Creative\\\\slp-room\"\n      }\n    }\n  }\n]\n",
+      "stderr": "",
+      "json": [
+        {
+          "id": "slp-room",
+          "path": "C:\\Users\\Hafo Creative\\slp-room",
+          "enabled": true,
+          "status": "running",
+          "name": "SLP Room",
+          "description": "Windows-first Supervisor-Lead-Peer room for Paseo with durable desk state, isolated provider homes, event-driven attention, review evidence, merge queue and gate runner.",
+          "installation": {
+            "identity": {
+              "kind": "directory",
+              "path": "C:\\Users\\Hafo Creative\\slp-room"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "plugin-reload",
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 3417,
+      "stdout": "{\n  \"id\": \"slp-room\",\n  \"path\": \"C:\\\\Users\\\\Hafo Creative\\\\slp-room\",\n  \"enabled\": true,\n  \"status\": \"running\",\n  \"name\": \"SLP Room\",\n  \"description\": \"Windows-first Supervisor-Lead-Peer room for Paseo with durable desk state, isolated provider homes, event-driven attention, review evidence, merge queue and gate runner.\",\n  \"installation\": {\n    \"identity\": {\n      \"kind\": \"directory\",\n      \"path\": \"C:\\\\Users\\\\Hafo Creative\\\\slp-room\"\n    }\n  }\n}\n",
+      "stderr": "",
+      "json": {
+        "id": "slp-room",
+        "path": "C:\\Users\\Hafo Creative\\slp-room",
+        "enabled": true,
+        "status": "running",
+        "name": "SLP Room",
+        "description": "Windows-first Supervisor-Lead-Peer room for Paseo with durable desk state, isolated provider homes, event-driven attention, review evidence, merge queue and gate runner.",
+        "installation": {
+          "identity": {
+            "kind": "directory",
+            "path": "C:\\Users\\Hafo Creative\\slp-room"
+          }
+        }
+      }
+    },
+    {
+      "name": "plugin-ls",
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 639,
+      "stdout": "[\n  {\n    \"id\": \"slp-room\",\n    \"path\": \"C:\\\\Users\\\\Hafo Creative\\\\slp-room\",\n    \"enabled\": true,\n    \"status\": \"running\",\n    \"name\": \"SLP Room\",\n    \"description\": \"Windows-first Supervisor-Lead-Peer room for Paseo with durable desk state, isolated provider homes, event-driven attention, review evidence, merge queue and gate runner.\",\n    \"installation\": {\n      \"identity\": {\n        \"kind\": \"directory\",\n        \"path\": \"C:\\\\Users\\\\Hafo Creative\\\\slp-room\"\n      }\n    }\n  }\n]\n",
+      "stderr": "",
+      "json": [
+        {
+          "id": "slp-room",
+          "path": "C:\\Users\\Hafo Creative\\slp-room",
+          "enabled": true,
+          "status": "running",
+          "name": "SLP Room",
+          "description": "Windows-first Supervisor-Lead-Peer room for Paseo with durable desk state, isolated provider homes, event-driven attention, review evidence, merge queue and gate runner.",
+          "installation": {
+            "identity": {
+              "kind": "directory",
+              "path": "C:\\Users\\Hafo Creative\\slp-room"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "plugin-logs",
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 657,
+      "stdout": "[\n  {\n    \"sequence\": 1,\n    \"timestamp\": \"2026-11-25T21:03:39.802Z\",\n    \"stream\": \"stdout\",\n    \"message\": \"[paseo] Loading plugin\"\n  },\n  {\n    \"sequence\": 2,\n    \"timestamp\": \"2026-11-25T21:03:42.787Z\",\n    \"stream\": \"stdout\",\n    \"message\": \"[paseo] Plugin ready\"\n  },\n  {\n    \"sequence\": 3,\n    \"timestamp\": \"2026-11-25T21:03:44.362Z\",\n    \"stream\": \"stdout\",\n    \"message\": \"[paseo] Stopping plugin\"\n  },\n  {\n    \"sequence\": 4,\n    \"timestamp\": \"2026-11-25T21:03:44.386Z\",\n    \"stream\": \"stdout\",\n    \"message\": \"[paseo] Plugin stopped\"\n  },\n  {\n    \"sequence\": 5,\n    \"timestamp\": \"2026-11-25T21:03:44.386Z\",\n    \"stream\": \"stdout\",\n    \"message\": \"[paseo] Loading plugin\"\n  },\n  {\n    \"sequence\": 6,\n    \"timestamp\": \"2026-11-25T21:03:47.026Z\",\n    \"stream\": \"stdout\",\n    \"message\": \"[paseo] Plugin ready\"\n  }\n]\n",
+      "stderr": "",
+      "json": [
+        {
+          "sequence": 1,
+          "timestamp": "2026-11-25T21:03:39.802Z",
+          "stream": "stdout",
+          "message": "[paseo] Loading plugin"
+        },
+        {
+          "sequence": 2,
+          "timestamp": "2026-11-25T21:03:42.787Z",
+          "stream": "stdout",
+          "message": "[paseo] Plugin ready"
+        },
+        {
+          "sequence": 3,
+          "timestamp": "2026-11-25T21:03:44.362Z",
+          "stream": "stdout",
+          "message": "[paseo] Stopping plugin"
+        },
+        {
+          "sequence": 4,
+          "timestamp": "2026-11-25T21:03:44.386Z",
+          "stream": "stdout",
+          "message": "[paseo] Plugin stopped"
+        },
+        {
+          "sequence": 5,
+          "timestamp": "2026-11-25T21:03:44.386Z",
+          "stream": "stdout",
+          "message": "[paseo] Loading plugin"
+        },
+        {
+          "sequence": 6,
+          "timestamp": "2026-11-25T21:03:47.026Z",
+          "stream": "stdout",
+          "message": "[paseo] Plugin ready"
+        }
+      ]
+    },
+    {
+      "name": "daemon-stop",
+      "ok": true,
+      "exitCode": 0,
+      "timedOut": false,
+      "durationMs": 803,
+      "stdout": "{\n  \"action\": \"stopped\",\n  \"pid\": 23936,\n  \"forced\": false,\n  \"usedLifecycleRpc\": true,\n  \"home\": \"C:\\\\Users\\\\HAFOCR~1\\\\AppData\\\\Local\\\\Temp\\\\slp-room-paseo-kHPgen\\\\paseo-home\"\n}\n",
+      "stderr": "",
+      "json": {
+        "action": "stopped",
+        "pid": 23936,
+        "forced": false,
+        "usedLifecycleRpc": true,
+        "home": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-room-paseo-kHPgen\\paseo-home"
+      }
+    }
+  ],
+  "durationMs": 21125
+}

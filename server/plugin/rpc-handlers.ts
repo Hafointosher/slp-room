@@ -8,6 +8,8 @@ import type { PluginAttentionRuntime } from "./attention-runtime.ts";
 import type { DeskRuntime } from "./desk-runtime.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import type { MergeIntegrationAdapter } from "./merge-adapter.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import type { PluginRoomRuntime, PaseoRoomApi } from "./room-runtime.ts";
 
 export interface SlpActivationModule {
   plan(input: Record<string, unknown>): Promise<Record<string, unknown>> | Record<string, unknown>;
@@ -19,6 +21,7 @@ export interface RpcHandlerRuntime {
   readonly attention: PluginAttentionRuntime;
   readonly mergeAdapter: MergeIntegrationAdapter;
   readonly activation?: SlpActivationModule;
+  readonly roomRuntime?: PluginRoomRuntime;
 }
 
 interface WorkspaceResolution {
@@ -300,6 +303,57 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
         journal: snapshot.journal.slice(-limit).reverse(),
         incidents,
       };
+    },
+
+    async roomStart(
+      input: {
+        workspaceId?: string | undefined;
+        workspaceCwd?: string | undefined;
+        roomId?: string | undefined;
+        providerFamily?: "codex" | "claude" | "devin" | "grok" | undefined;
+        model?: string | undefined;
+        thinkingOption?: string | undefined;
+      },
+      context: PluginHandlerContext,
+    ) {
+      const resolution = await resolveWorkspace(input, context);
+      const workspace = workspaceRef(runtime, resolution);
+      if (runtime.roomRuntime === undefined) {
+        return { status: "error" as const, workspace, error: { code: "SLP_ROOM_RUNTIME_UNAVAILABLE", message: "room runtime is not registered" } };
+      }
+      if (resolution.workspaceId === null) {
+        return { status: "error" as const, workspace, error: { code: "SLP_ROOM_WORKSPACE_ID_REQUIRED", message: "room start requires an authoritative workspaceId" } };
+      }
+      try {
+        const result = await runtime.roomRuntime.startRoom(
+          {
+            workspaceId: resolution.workspaceId,
+            cwd: resolution.cwd,
+            ...(input.roomId !== undefined ? { roomId: input.roomId } : {}),
+            ...(input.providerFamily !== undefined ? { providerFamily: input.providerFamily } : {}),
+            ...(input.model !== undefined ? { model: input.model } : {}),
+            ...(input.thinkingOption !== undefined ? { thinkingOption: input.thinkingOption } : {}),
+          },
+          context.paseo as unknown as PaseoRoomApi,
+        );
+        const room = await runtime.roomRuntime.findRoomForWorkspace(resolution.cwd, resolution.workspaceId, context.paseo as unknown as PaseoRoomApi);
+        return { status: "ok" as const, workspace, ...result, room: room as unknown as Record<string, unknown> | null };
+      } catch (error) {
+        return { status: "error" as const, workspace, error: errorShape(error) };
+      }
+    },
+
+    async roomStatus(
+      input: { workspaceId?: string | undefined; workspaceCwd?: string | undefined },
+      context: PluginHandlerContext,
+    ) {
+      const resolution = await resolveWorkspace(input, context);
+      const workspace = workspaceRef(runtime, resolution);
+      if (runtime.roomRuntime === undefined || resolution.workspaceId === null) {
+        return { ok: true, workspace, room: null };
+      }
+      const room = await runtime.roomRuntime.findRoomForWorkspace(resolution.cwd, resolution.workspaceId, context.paseo as unknown as PaseoRoomApi);
+      return { ok: true, workspace, room: room as unknown as Record<string, unknown> | null };
     },
 
     async mergeQueueStatus(

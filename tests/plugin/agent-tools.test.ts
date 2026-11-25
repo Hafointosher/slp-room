@@ -74,8 +74,10 @@ test("required SLP desk tools are present with valid snake_case names and strict
     tools.map((candidate) => candidate.name),
     [
       "slp_desk_status",
+      "slp_assignment_list",
       "slp_assignment_create",
       "slp_assignment_update",
+      "slp_peer_assign",
       "slp_handoff_submit",
       "slp_candidate_register",
       "slp_review_submit",

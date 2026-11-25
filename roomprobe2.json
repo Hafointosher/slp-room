@@ -1,0 +1,250 @@
+{
+  "ok": true,
+  "repo": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-live-rpc-ug4IB2\\fixture repo with spaces",
+  "workspace": {
+    "id": "wks_188eb49e538ce8d0",
+    "directory": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-live-rpc-ug4IB2\\fixture repo with spaces",
+    "name": "fixture repo with spaces"
+  },
+  "enable": {
+    "status": "enabled",
+    "workspace": {
+      "workspaceId": "wks_188eb49e538ce8d0",
+      "cwd": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-live-rpc-ug4IB2\\fixture repo with spaces",
+      "key": "workspace-v1:5df0768ccc44d2dceef01197b1e497180c16b1e76c9fec2f40b8939e8ddb5415"
+    },
+    "metadataWritten": true,
+    "warnings": [],
+    "created": {
+      "protocolTemplate": false,
+      "desk": false
+    },
+    "paths": {
+      "deskDir": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-live-rpc-ug4IB2\\fixture repo with spaces\\.paseo-slp\\desk",
+      "protocolPath": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-live-rpc-ug4IB2\\fixture repo with spaces\\.paseo-slp\\workspace-protocol.md"
+    },
+    "desk": {
+      "workspaceCwd": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-live-rpc-ug4IB2\\fixture repo with spaces",
+      "workspaceKey": "workspace-v1:5df0768ccc44d2dceef01197b1e497180c16b1e76c9fec2f40b8939e8ddb5415",
+      "deskDir": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-live-rpc-ug4IB2\\fixture repo with spaces\\.paseo-slp\\desk",
+      "protocolPath": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-live-rpc-ug4IB2\\fixture repo with spaces\\.paseo-slp\\workspace-protocol.md",
+      "deskExists": true,
+      "protocolExists": true,
+      "open": true,
+      "lastSequence": 0,
+      "counts": {
+        "assignments": 0,
+        "candidates": 0,
+        "reviews": 0,
+        "verdicts": 0,
+        "handoffs": 0,
+        "incidents": 0,
+        "integrationAttempts": 0,
+        "mergeQueue": 0,
+        "capabilityGaps": 0
+      },
+      "error": null
+    }
+  },
+  "roomStart": {
+    "status": "ok",
+    "workspace": {
+      "workspaceId": "wks_188eb49e538ce8d0",
+      "cwd": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-live-rpc-ug4IB2\\fixture repo with spaces",
+      "key": "workspace-v1:5df0768ccc44d2dceef01197b1e497180c16b1e76c9fec2f40b8939e8ddb5415"
+    },
+    "roomId": "room-09d33353-3469-4914-9d21-43cb495f8a22",
+    "created": false,
+    "seats": [
+      {
+        "seatId": "supervisor",
+        "role": "supervisor",
+        "action": "launch-failed",
+        "agentId": null
+      },
+      {
+        "seatId": "lead",
+        "role": "lead",
+        "action": "launch-failed",
+        "agentId": null
+      },
+      {
+        "seatId": "watcher",
+        "role": "watcher",
+        "action": "launch-failed",
+        "agentId": null
+      }
+    ],
+    "room": {
+      "schemaVersion": 1,
+      "roomId": "room-09d33353-3469-4914-9d21-43cb495f8a22",
+      "workspaceId": "wks_188eb49e538ce8d0",
+      "cwd": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-live-rpc-ug4IB2\\fixture repo with spaces",
+      "providerFamily": "devin",
+      "model": "swe-2-1-medium",
+      "thinkingOption": "max",
+      "seats": {
+        "supervisor": {
+          "seatId": "supervisor",
+          "role": "supervisor",
+          "providerFamily": "devin",
+          "providerId": "slp-devin-supervisor",
+          "model": "swe-2-1-medium",
+          "thinkingOption": "max",
+          "agentId": null,
+          "status": "planned",
+          "incarnation": 1,
+          "priorAgentIds": [],
+          "parentLeadAgentId": null,
+          "launchedAt": null,
+          "updatedAt": "2026-11-25T21:06:17.314Z"
+        },
+        "lead": {
+          "seatId": "lead",
+          "role": "lead",
+          "providerFamily": "devin",
+          "providerId": "slp-devin-lead",
+          "model": "swe-2-1-medium",
+          "thinkingOption": "max",
+          "agentId": null,
+          "status": "planned",
+          "incarnation": 1,
+          "priorAgentIds": [],
+          "parentLeadAgentId": null,
+          "launchedAt": null,
+          "updatedAt": "2026-11-25T21:06:17.314Z"
+        },
+        "watcher": {
+          "seatId": "watcher",
+          "role": "watcher",
+          "providerFamily": "devin",
+          "providerId": "slp-devin-watcher",
+          "model": "swe-2-1-medium",
+          "thinkingOption": "max",
+          "agentId": null,
+          "status": "planned",
+          "incarnation": 1,
+          "priorAgentIds": [],
+          "parentLeadAgentId": null,
+          "launchedAt": null,
+          "updatedAt": "2026-11-25T21:06:17.314Z"
+        }
+      },
+      "incidents": [
+        {
+          "id": "incident-14609bbe-be57-4e73-850e-658774203b4c",
+          "kind": "launch-failed",
+          "seatId": "supervisor",
+          "detail": "launch of seat supervisor failed: ACP agent process exited before initialization completed (exit code 1)\nError: Failed to determine config directory",
+          "at": "2026-11-25T21:06:17.845Z"
+        },
+        {
+          "id": "incident-807c142b-751d-4af4-bac0-5ccaefb2ddf3",
+          "kind": "launch-failed",
+          "seatId": "lead",
+          "detail": "launch of seat lead failed: ACP agent process exited before initialization completed (exit code 1)\nError: Failed to determine config directory",
+          "at": "2026-11-25T21:06:18.328Z"
+        },
+        {
+          "id": "incident-80b02370-8632-49f8-a342-535e05b97c42",
+          "kind": "launch-failed",
+          "seatId": "watcher",
+          "detail": "launch of seat watcher failed: ACP agent process exited before initialization completed (exit code 1)\nError: Failed to determine config directory",
+          "at": "2026-11-25T21:06:18.721Z"
+        }
+      ],
+      "createdAt": "2026-11-25T21:06:17.313Z",
+      "updatedAt": "2026-11-25T21:06:18.721Z"
+    }
+  },
+  "roomStatus": {
+    "ok": true,
+    "workspace": {
+      "workspaceId": "wks_188eb49e538ce8d0",
+      "cwd": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-live-rpc-ug4IB2\\fixture repo with spaces",
+      "key": "workspace-v1:5df0768ccc44d2dceef01197b1e497180c16b1e76c9fec2f40b8939e8ddb5415"
+    },
+    "room": {
+      "schemaVersion": 1,
+      "roomId": "room-09d33353-3469-4914-9d21-43cb495f8a22",
+      "workspaceId": "wks_188eb49e538ce8d0",
+      "cwd": "C:\\Users\\HAFOCR~1\\AppData\\Local\\Temp\\slp-live-rpc-ug4IB2\\fixture repo with spaces",
+      "providerFamily": "devin",
+      "model": "swe-2-1-medium",
+      "thinkingOption": "max",
+      "seats": {
+        "supervisor": {
+          "seatId": "supervisor",
+          "role": "supervisor",
+          "providerFamily": "devin",
+          "providerId": "slp-devin-supervisor",
+          "model": "swe-2-1-medium",
+          "thinkingOption": "max",
+          "agentId": null,
+          "status": "planned",
+          "incarnation": 1,
+          "priorAgentIds": [],
+          "parentLeadAgentId": null,
+          "launchedAt": null,
+          "updatedAt": "2026-11-25T21:06:17.314Z"
+        },
+        "lead": {
+          "seatId": "lead",
+          "role": "lead",
+          "providerFamily": "devin",
+          "providerId": "slp-devin-lead",
+          "model": "swe-2-1-medium",
+          "thinkingOption": "max",
+          "agentId": null,
+          "status": "planned",
+          "incarnation": 1,
+          "priorAgentIds": [],
+          "parentLeadAgentId": null,
+          "launchedAt": null,
+          "updatedAt": "2026-11-25T21:06:17.314Z"
+        },
+        "watcher": {
+          "seatId": "watcher",
+          "role": "watcher",
+          "providerFamily": "devin",
+          "providerId": "slp-devin-watcher",
+          "model": "swe-2-1-medium",
+          "thinkingOption": "max",
+          "agentId": null,
+          "status": "planned",
+          "incarnation": 1,
+          "priorAgentIds": [],
+          "parentLeadAgentId": null,
+          "launchedAt": null,
+          "updatedAt": "2026-11-25T21:06:17.314Z"
+        }
+      },
+      "incidents": [
+        {
+          "id": "incident-14609bbe-be57-4e73-850e-658774203b4c",
+          "kind": "launch-failed",
+          "seatId": "supervisor",
+          "detail": "launch of seat supervisor failed: ACP agent process exited before initialization completed (exit code 1)\nError: Failed to determine config directory",
+          "at": "2026-11-25T21:06:17.845Z"
+        },
+        {
+          "id": "incident-807c142b-751d-4af4-bac0-5ccaefb2ddf3",
+          "kind": "launch-failed",
+          "seatId": "lead",
+          "detail": "launch of seat lead failed: ACP agent process exited before initialization completed (exit code 1)\nError: Failed to determine config directory",
+          "at": "2026-11-25T21:06:18.328Z"
+        },
+        {
+          "id": "incident-80b02370-8632-49f8-a342-535e05b97c42",
+          "kind": "launch-failed",
+          "seatId": "watcher",
+          "detail": "launch of seat watcher failed: ACP agent process exited before initialization completed (exit code 1)\nError: Failed to determine config directory",
+          "at": "2026-11-25T21:06:18.721Z"
+        }
+      ],
+      "createdAt": "2026-11-25T21:06:17.313Z",
+      "updatedAt": "2026-11-25T21:06:18.721Z"
+    }
+  },
+  "agents": []
+}

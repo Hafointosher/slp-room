@@ -19,9 +19,12 @@ import { isDeskError } from "../desk/index.ts";
 import { deriveDeskActor, type TrustedSlpActor } from "./actors.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import type { DeskRuntime } from "./desk-runtime.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import type { PluginRoomRuntime, PaseoRoomApi } from "./room-runtime.ts";
 
 export interface SlpDeskToolsOptions {
   readonly deskRuntime: DeskRuntime;
+  readonly roomRuntime?: PluginRoomRuntime;
   readonly workspaceCwdForAgent?: (agent: AgentToolContext["agent"]) => Promise<string | null> | string | null;
 }
 
@@ -30,6 +33,11 @@ const ProbeEchoInputSchema = z.strictObject({ message: z.string().min(1).max(409
 const AssignmentUpdateToolInputSchema = z.strictObject({
   assignmentId: z.string().min(1).max(128),
   update: AssignmentUpdateInputSchema,
+});
+const PeerAssignInputSchema = z.strictObject({
+  roomId: z.string().min(1).max(128).optional(),
+  title: z.string().min(1).max(256),
+  assignmentId: z.string().min(1).max(128).optional(),
 });
 
 function errorShape(error: unknown): Record<string, unknown> {
@@ -125,6 +133,22 @@ export function createSlpDeskTools(options: SlpDeskToolsOptions): AgentToolDefin
       },
     }),
     defineAgentTool({
+      name: "slp_assignment_list",
+      title: "List SLP assignments",
+      description: "List durable SLP assignments for the current workspace.",
+      input: EmptyInputSchema,
+      async execute(_input, context) {
+        try {
+          const prepared = await prepare(context);
+          const snapshot = await (await store(prepared.cwd)).getSnapshot();
+          const assignments = Object.values(snapshot.assignments).sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+          return ok({ assignments, actor: prepared.trusted.actor, actorTrust: prepared.trusted.trust }, `Listed ${assignments.length} assignments.`);
+        } catch (error) {
+          return fail(error);
+        }
+      },
+    }),
+    defineAgentTool({
       name: "slp_assignment_create",
       title: "Create SLP assignment",
       description: "Create one bounded assignment in the SLP desk. Lead authority is required.",
@@ -156,6 +180,50 @@ export function createSlpDeskTools(options: SlpDeskToolsOptions): AgentToolDefin
           (assignment) => `Assignment ${assignment.id} updated.`,
           "assignment",
         );
+      },
+    }),
+    defineAgentTool({
+      name: "slp_peer_assign",
+      title: "Launch and assign an SLP peer",
+      description: "Launch one controlled peer seat for the current room and optionally bind it to an existing assignment. Lead authority is required.",
+      input: PeerAssignInputSchema,
+      async execute(input, context) {
+        try {
+          const prepared = await prepare(context);
+          requireTrustedRole(prepared.trusted, "lead", "SLP_DESK_AUTHORITY_LEAD_REQUIRED");
+          if (options.roomRuntime === undefined) {
+            throw new ToolAuthorizationError("SLP_ROOM_RUNTIME_UNAVAILABLE", "room runtime is not registered");
+          }
+          const workspaceId = context.agent.workspaceId;
+          if (typeof workspaceId !== "string" || workspaceId.trim().length === 0) {
+            throw new ToolAuthorizationError("SLP_PLUGIN_WORKSPACE_UNRESOLVED", "the agent is not bound to a workspace");
+          }
+          let roomId = input.roomId;
+          if (roomId === undefined) {
+            const room = await options.roomRuntime.findRoomForWorkspace(prepared.cwd, workspaceId, context.paseo as unknown as PaseoRoomApi);
+            roomId = room?.roomId;
+          }
+          if (roomId === undefined) {
+            throw new ToolAuthorizationError("SLP_ROOM_NOT_FOUND", "no SLP room exists for this workspace");
+          }
+          const peer = await options.roomRuntime.launchPeer({
+            cwd: prepared.cwd,
+            roomId,
+            actor: { id: context.agent.id, role: "lead" },
+            title: input.title,
+            paseo: context.paseo as unknown as PaseoRoomApi,
+          });
+          let assignment = null;
+          if (input.assignmentId !== undefined) {
+            assignment = await (await store(prepared.cwd)).updateAssignment(prepared.trusted.actor, input.assignmentId, {
+              owner: { agentId: peer.agentId, role: "peer" },
+              status: "in_progress",
+            });
+          }
+          return ok({ peer, assignment, roomId, actor: prepared.trusted.actor, actorTrust: prepared.trusted.trust }, `Peer ${peer.agentId} launched.`);
+        } catch (error) {
+          return fail(error);
+        }
       },
     }),
     defineAgentTool({

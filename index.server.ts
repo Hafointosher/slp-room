@@ -24,6 +24,8 @@ import { MergeIntegrationAdapter } from "./server/plugin/merge-adapter.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { createRpcHandlers } from "./server/plugin/rpc-handlers.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { PluginRoomRuntime } from "./server/plugin/room-runtime.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import {
   slpActivationApplyRpc,
   slpActivationPlanRpc,
@@ -31,6 +33,8 @@ import {
   slpMergeGateRunRpc,
   slpMergeQueueStatusRpc,
   slpPingRpc,
+  slpRoomStartRpc,
+  slpRoomStatusRpc,
   slpStatusRpc,
   slpWorkspaceDisableRpc,
   slpWorkspaceEnableRpc,
@@ -52,12 +56,14 @@ export default function contribute(server: Parameters<PluginServerContribution>[
       },
     },
   });
-  const tools = createSlpDeskTools({ deskRuntime });
+  const roomRuntime = new PluginRoomRuntime({ deskRuntime });
+  const tools = createSlpDeskTools({ deskRuntime, roomRuntime });
   const handlers = createRpcHandlers({
     deskRuntime,
     attention,
     mergeAdapter,
     activation: createConfigActivationModule(),
+    roomRuntime,
   });
 
   const unregisterHooks = [
@@ -94,6 +100,8 @@ export default function contribute(server: Parameters<PluginServerContribution>[
   server.handle(slpActivationPlanRpc, handlers.activationPlan);
   server.handle(slpActivationApplyRpc, handlers.activationApply);
   server.handle(slpAttentionListRpc, handlers.attentionList);
+  server.handle(slpRoomStartRpc, handlers.roomStart);
+  server.handle(slpRoomStatusRpc, handlers.roomStatus);
   server.handle(slpMergeQueueStatusRpc, handlers.mergeQueueStatus);
   server.handle(slpMergeGateRunRpc, handlers.mergeGateRun);
 
@@ -106,6 +114,7 @@ export default function contribute(server: Parameters<PluginServerContribution>[
       }
     }
     attention.close();
+    await roomRuntime.closeAll().catch(() => undefined);
     await deskRuntime.closeAll().catch(() => undefined);
   };
 }

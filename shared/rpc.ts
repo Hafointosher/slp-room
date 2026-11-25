@@ -371,6 +371,47 @@ const IntegrationStoreItemSchema = z.strictObject({
   })).max(1024).optional(),
 });
 
+
+const RoomFamilyInputSchema = z.enum(["codex", "claude", "devin", "grok"]);
+const RoomSeatOutcomeSchema = z.strictObject({
+  seatId: z.string().min(1),
+  role: z.enum(["supervisor", "lead", "watcher", "peer"]),
+  action: z.enum(["launched", "kept-live", "dead-recorded", "liveness-unknown", "launch-failed"]),
+  agentId: z.string().min(1).nullable(),
+});
+const RoomStateWireSchema = z.record(z.string(), z.unknown());
+
+export const slpRoomStartRpc = defineRpc({
+  name: "slp_room_start",
+  input: SlpWorkspaceSelectorSchema.extend({
+    roomId: z.string().min(1).max(128).optional(),
+    providerFamily: RoomFamilyInputSchema.optional(),
+    model: z.string().min(1).max(128).optional(),
+    thinkingOption: z.string().min(1).max(128).optional(),
+  }).strict(),
+  output: z.discriminatedUnion("status", [
+    z.strictObject({
+      status: z.literal("ok"),
+      workspace: WorkspaceIdentitySchema,
+      roomId: z.string().min(1),
+      created: z.boolean(),
+      seats: z.array(RoomSeatOutcomeSchema).max(64),
+      room: RoomStateWireSchema.nullable(),
+    }),
+    z.strictObject({ status: z.literal("error"), workspace: WorkspaceIdentitySchema, error: ErrorShapeSchema }),
+  ]),
+});
+
+export const slpRoomStatusRpc = defineRpc({
+  name: "slp_room_status",
+  input: SlpWorkspaceSelectorSchema,
+  output: z.strictObject({
+    ok: z.boolean(),
+    workspace: WorkspaceIdentitySchema,
+    room: RoomStateWireSchema.nullable(),
+  }),
+});
+
 export const slpMergeQueueStatusRpc = defineRpc({
   name: "slp_merge_queue_status",
   input: SlpWorkspaceSelectorSchema,
@@ -434,6 +475,8 @@ export const slpRpcContracts = [
   slpActivationPlanRpc,
   slpActivationApplyRpc,
   slpAttentionListRpc,
+  slpRoomStartRpc,
+  slpRoomStatusRpc,
   slpMergeQueueStatusRpc,
   slpMergeGateRunRpc,
 ] as const;
