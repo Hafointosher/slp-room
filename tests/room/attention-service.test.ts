@@ -79,6 +79,21 @@ test("watcher present: drained doorbells produce one sweep request to the watche
   assert.equal(payload.doorbells[0]?.count, 2);
   assert.equal(payload.doorbells[0]?.events["agent.turn.failed"], 1);
   assert.equal(payload.doorbells[0]?.events["desk.blocker"], 1);
+  const outputSchema = (payload as {
+    outputSchema?: {
+      type?: string;
+      required?: string[];
+      properties?: {
+        attention?: { items?: { properties?: { class?: { enum?: string[] } } } };
+        coverage?: { additionalProperties?: boolean; required?: string[] };
+      };
+    };
+  }).outputSchema;
+  assert.equal(outputSchema?.type, "object", "sweep payload carries the exact watcher output schema");
+  assert.deepEqual(outputSchema?.required, ["attention", "evidenceRefs", "quote", "coverage", "confidence", "unknowns"]);
+  assert.deepEqual(outputSchema?.properties?.attention?.items?.properties?.class?.enum, ["urgent", "report", "log"]);
+  assert.deepEqual(outputSchema?.properties?.coverage?.required, ["windowStart", "windowEnd", "agentsObserved", "truncated"]);
+  assert.equal(outputSchema?.properties?.coverage?.additionalProperties, false);
 });
 
 test("watcher absent: doorbells forward to the supervisor directly, marked unverified", async () => {
