@@ -304,3 +304,93 @@ test("doorbell bursts across multiple agents coalesce into one sweep request per
   const payload = extractJson(sweeps[0]?.text ?? "") as { doorbells: unknown[] };
   assert.equal(payload.doorbells.length, 2);
 });
+
+test("introspection: pending counts reflect collector and router state", async () => {
+  const { advance, service } = setupService();
+  assert.equal(service.pendingKeyCount(), 0);
+  assert.equal(service.pendingDoorbellCount(), 0);
+  assert.equal(service.pendingReportCount(), 0);
+  service.enqueueDoorbell({ event: "agent.turn.failed", workspaceId: "ws-1", agentId: "peer-1" });
+  assert.equal(service.pendingKeyCount(), 1);
+  assert.equal(service.pendingDoorbellCount(), 1);
+  advance(3_000);
+  service.tick();
+  assert.equal(service.pendingKeyCount(), 0, "drained doorbells leave the collector");
+  assert.equal(service.pendingDoorbellCount(), 0);
+  service.ingestWatcherText(watcherReport([reportItem]));
+  assert.equal(service.pendingReportCount(), 1, "report-class item accumulates in the router");
+  advance(200_000);
+  service.tick();
+  assert.equal(service.pendingReportCount(), 0, "flushed batch leaves the router");
+});
+
+test("delivery journal records kind, target and outcome for successful sends", async () => {
+  const { advance, sender, service, watcherId, supervisorId } = setupService();
+  service.enqueueDoorbell({ event: "agent.turn.failed", workspaceId: "ws-1", agentId: "peer-1" });
+  advance(3_000);
+  service.tick();
+  await service.flush();
+  service.ingestWatcherText(watcherReport([urgentItem]));
+  await service.flush();
+  const journal = service.deliveryJournal();
+  const sweep = journal.find((entry) => entry.kind === "watcher-sweep");
+  assert.notEqual(sweep, undefined, "watcher sweep delivery is journaled");
+  assert.equal(sweep?.agentId, watcherId);
+  assert.equal(sweep?.outcome, "sent");
+  assert.equal(sweep?.error, null);
+  const urgent = journal.filter((entry) => entry.kind === "urgent-attention");
+  assert.equal(urgent.length, 2, "urgent reaches both the supervisor and the human inbox");
+  assert.equal(urgent.some((entry) => entry.role === "supervisor" && entry.agentId === supervisorId), true);
+  assert.equal(urgent.some((entry) => entry.role === "human-inbox"), true);
+});
+
+test("delivery journal records dropped messages after the attempt cap", async () => {
+  const { advance, sender, service, watcherId } = setupService();
+  sender.failWith = new Error("simulated daemon outage");
+  sender.failTimes = -1;
+  service.enqueueDoorbell({ event: "agent.turn.failed", workspaceId: "ws-1", agentId: "peer-1" });
+  advance(3_000);
+  service.tick();
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    await service.flush();
+  }
+  const journal = service.deliveryJournal();
+  const dropped = journal.find((entry) => entry.kind === "watcher-sweep" && entry.outcome === "dropped");
+  assert.notEqual(dropped, undefined, "final drop is journaled");
+  assert.equal(dropped?.agentId, watcherId);
+  assert.match(dropped?.error ?? "", /dropping message/);
+});
+
+test("delivery journal is bounded", async () => {
+  const { advance, service } = setupService();
+  for (let burst = 0; burst < 30; burst += 1) {
+    service.enqueueDoorbell({ event: "agent.turn.failed", workspaceId: "ws-1", agentId: `peer-${burst}` });
+    advance(3_000);
+    service.tick();
+    await service.flush();
+  }
+  assert.equal(service.deliveryJournal().length <= 200, true);
+});
+
+test("entries staged before seat resolution re-resolve the agent id at send time", async () => {
+  const { clock, advance } = makeMsClock();
+  const sender = new FakePromptSender();
+  const inbox = new FakeHumanInbox();
+  let supervisorId: string | null = null;
+  const service = new RoomAttentionService({
+    clock,
+    sender,
+    inbox,
+    resolveAgentId: (role: string) => (role === "watcher" ? null : supervisorId),
+  });
+  service.enqueueDoorbell({ event: "agent.turn.failed", workspaceId: "ws-1", agentId: "peer-1" });
+  advance(3_000);
+  service.tick();
+  await service.flush();
+  assert.equal(sender.sends.length, 0, "unresolved supervisor cannot receive the direct fallback yet");
+  supervisorId = "supervisor-agent-late";
+  await service.flush();
+  assert.equal(sender.sendsTo("supervisor-agent-late").length, 1, "retry re-resolves the seat once it exists");
+  const payload = extractJson(sender.sendsTo("supervisor-agent-late")[0]?.text ?? "") as { kind: string };
+  assert.equal(payload.kind, "direct-doorbells");
+});

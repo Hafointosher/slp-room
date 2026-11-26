@@ -35,6 +35,17 @@ export interface SendErrorEntry {
   readonly error: string;
 }
 
+export type DeliveryKind = "watcher-sweep" | "direct-doorbells" | "urgent-attention" | "report-batch";
+
+export interface DeliveryJournalEntry {
+  readonly at: number;
+  readonly kind: DeliveryKind;
+  readonly role: "watcher" | "supervisor" | "human-inbox";
+  readonly agentId: string | null;
+  readonly outcome: "sent" | "dropped";
+  readonly error: string | null;
+}
+
 export interface FlushResult {
   readonly sent: number;
   readonly failed: number;
@@ -61,8 +72,11 @@ const OUTBOX_CAPACITY = 256;
 
 interface OutboxEntry {
   readonly target: "agent" | "inbox";
-  readonly agentId: string | null;
+  // Mutable: entries staged before seat resolution re-resolve at send
+  // time, otherwise a retry could never succeed and the cap would be noise.
+  agentId: string | null;
   readonly role: "watcher" | "supervisor" | "human-inbox";
+  readonly kind: DeliveryKind;
   readonly text: string;
   attempts: number;
 }
@@ -164,6 +178,7 @@ export class RoomAttentionService {
   private readonly router: AttentionRouter;
   private readonly outbox: OutboxEntry[] = [];
   private readonly errors: SendErrorEntry[] = [];
+  private readonly deliveries: DeliveryJournalEntry[] = [];
   private flushTail: Promise<void> = Promise.resolve();
 
   constructor(options: {
@@ -213,8 +228,8 @@ export class RoomAttentionService {
     }
     if (result.routing.urgent.length > 0) {
       const message = formatUrgentAttention(result.routing.urgent);
-      this.stage("agent", "supervisor", message);
-      this.stage("inbox", "human-inbox", message);
+      this.stage("agent", "supervisor", "urgent-attention", message);
+      this.stage("inbox", "human-inbox", "urgent-attention", message);
     }
     return {
       ok: true,
@@ -239,18 +254,18 @@ export class RoomAttentionService {
     if (batches.length > 0) {
       const watcherId = this.resolveAgentId("watcher");
       if (watcherId !== null) {
-        this.stage("agent", "watcher", formatSweepRequest(batches));
+        this.stage("agent", "watcher", "watcher-sweep", formatSweepRequest(batches));
         queuedWatcherSweep = true;
       } else {
         const envelopes = batches.map((batch) => this.router.routeDirect(batch, { reason: "watcher-offline" }));
-        this.stage("agent", "supervisor", formatDirectDoorbells(envelopes));
+        this.stage("agent", "supervisor", "direct-doorbells", formatDirectDoorbells(envelopes));
         queuedDirect = true;
       }
     }
     let queuedReportBatch = false;
     const flushed = this.router.flushDue(at);
     if (flushed !== null) {
-      this.stage("agent", "supervisor", formatReportBatch(flushed));
+      this.stage("agent", "supervisor", "report-batch", formatReportBatch(flushed));
       queuedReportBatch = true;
     }
     return { drainedBatches: batches.length, queuedWatcherSweep, queuedDirect, queuedReportBatch };
@@ -262,17 +277,24 @@ export class RoomAttentionService {
     if (flushed === null) {
       return false;
     }
-    this.stage("agent", "supervisor", formatReportBatch(flushed));
+    this.stage("agent", "supervisor", "report-batch", formatReportBatch(flushed));
     return true;
   }
 
-  private stage(target: "agent" | "inbox", role: OutboxEntry["role"], text: string): void {
+  private stage(target: "agent" | "inbox", role: OutboxEntry["role"], kind: DeliveryKind, text: string): void {
     if (this.outbox.length >= OUTBOX_CAPACITY) {
       this.recordError(role, "outbox capacity exceeded; dropping the oldest staged message");
       this.outbox.shift();
     }
     const agentId = target === "agent" ? this.resolveAgentId(role === "watcher" ? "watcher" : "supervisor") : null;
-    this.outbox.push({ target, agentId, role, text, attempts: 0 });
+    this.outbox.push({ target, agentId, role, kind, text, attempts: 0 });
+  }
+
+  private recordDelivery(entry: OutboxEntry, outcome: "sent" | "dropped", error: string | null): void {
+    this.deliveries.push({ at: this.clock(), kind: entry.kind, role: entry.role, agentId: entry.agentId, outcome, error });
+    while (this.deliveries.length > 200) {
+      this.deliveries.shift();
+    }
   }
 
   /**
@@ -301,6 +323,7 @@ export class RoomAttentionService {
       const delivered = await this.attemptSend(entry);
       if (delivered) {
         sent += 1;
+        this.recordDelivery(entry, "sent", null);
         continue;
       }
       failed += 1;
@@ -308,7 +331,9 @@ export class RoomAttentionService {
       if (entry.attempts < MAX_SEND_ATTEMPTS) {
         this.outbox.push(entry);
       } else {
-        this.recordError(entry.role, `dropping message after ${entry.attempts} failed send attempts`);
+        const message = `dropping message after ${entry.attempts} failed send attempts`;
+        this.recordError(entry.role, message);
+        this.recordDelivery(entry, "dropped", message);
       }
     }
     return { sent, failed };
@@ -323,6 +348,9 @@ export class RoomAttentionService {
         this.recordError("human-inbox", error instanceof Error ? error.message : String(error));
         return false;
       }
+    }
+    if (entry.agentId === null) {
+      entry.agentId = this.resolveAgentId(entry.role === "watcher" ? "watcher" : "supervisor");
     }
     if (entry.agentId === null) {
       this.recordError(entry.role, `no agent id resolved for ${entry.role}; cannot deliver staged message`);
@@ -351,5 +379,39 @@ export class RoomAttentionService {
 
   pendingSendCount(): number {
     return this.outbox.length;
+  }
+
+  pendingKeyCount(): number {
+    return this.collector.pendingKeyCount();
+  }
+
+  pendingDoorbellCount(): number {
+    return this.collector.pendingDoorbellCount();
+  }
+
+  pendingReportCount(): number {
+    return this.router.pendingReportCount();
+  }
+
+  /** Bounded copy of the delivery outcome journal, oldest first. */
+  deliveryJournal(): readonly DeliveryJournalEntry[] {
+    return [...this.deliveries];
+  }
+
+  /** Bounded copy of the router journal, oldest first. */
+  journal() {
+    return this.router.journal();
+  }
+
+  /**
+   * Drain pending doorbells without routing them anywhere. Used when
+   * the room itself is gone: there is no watcher to sweep and no
+   * supervisor to receive even an unverified fallback, so keeping them
+   * pending would be unbounded noise. Returns the number of dropped
+   * doorbells so the caller can count them honestly.
+   */
+  dropPendingDoorbells(now?: number): number {
+    const batches = this.collector.drain(now ?? this.clock());
+    return batches.reduce((total, batch) => total + batch.count, 0);
   }
 }

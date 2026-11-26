@@ -7,7 +7,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import type { GateEvidence, GateRunInput } from "../../server/integration/gate-runner.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { PluginAttentionRuntime } from "../../server/plugin/attention-runtime.ts";
+import { PluginAttentionBridge } from "../../server/plugin/attention-bridge.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { DeskRuntime } from "../../server/plugin/desk-runtime.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
@@ -94,7 +94,12 @@ function runnerEvidence(input: GateRunInput): GateEvidence {
 
 async function makeRuntime(t: Parameters<typeof makeTempWorkspace>[0], gateCalls?: GateRunInput[]) {
   const deskRuntime = new DeskRuntime();
-  const attention = new PluginAttentionRuntime({ clock: makeMsClock().clock, autoStart: false });
+  const attention = new PluginAttentionBridge({
+    deskRuntime,
+    roomRuntime: { findRoomForWorkspace: async () => null } as never,
+    clock: makeMsClock().clock,
+    autoStart: false,
+  });
   t.after(() => attention.close());
   t.after(async () => deskRuntime.closeAll());
   const mergeAdapter = new MergeIntegrationAdapter({
@@ -216,7 +221,10 @@ test("attention list exposes direct signals and desk incidents through the wire 
   const { paseo } = fakePaseoFor(workspace);
   const handlers = createRpcHandlers(runtime);
 
-  runtime.attention.enqueue({ event: "agent.turn.failed", workspaceId: "workspace-1", agentId: "agent-1", refs: ["agent:agent-1"] });
+  runtime.attention.enqueueDoorbell(
+    { event: "agent.turn.failed", workspaceId: "workspace-1", agentId: "agent-1", refs: ["agent:agent-1"] },
+    { id: "agent-1", cwd, workspaceId: "workspace-1", metadata: { "slp/role": "peer" } },
+  );
   const store = await runtime.deskRuntime.open(cwd);
   await store.recordIncident(
     { id: "supervisor-1", role: "supervisor" },

@@ -1,0 +1,374 @@
+/**
+ * Plugin attention bridge: wires the pure RoomAttentionService into the
+ * live plugin server. Hook doorbells land in per-workspace services keyed
+ * by canonical cwd; a caller-driven pump resolves seat agent ids from
+ * durable room state (never trusting liveness guesses), ticks the
+ * collector/router and flushes the outbox through a Paseo-backed sender.
+ * Watcher turn completions are read back from the agent timeline and
+ * ingested at the validation boundary - malformed output never routes.
+ * Control-plane roles (watcher, supervisor) never generate doorbells:
+ * the watcher observing itself would be an infinite loop, and the
+ * watcher's coverage contract is Leads and Peers only.
+ */
+import { appendFile, mkdir } from "node:fs/promises";
+import path from "node:path";
+
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import type { DoorbellInput } from "../attention/doorbell.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { RoomAttentionService, type DeliveryJournalEntry, type SendErrorEntry } from "../room/attention-service.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { liveSeatAgentId } from "../room/orchestrator.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import type { RoomState } from "../room/types.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import type { DeskRuntime } from "./desk-runtime.ts";
+
+export interface BridgeAgentLike {
+  readonly id: string;
+  readonly cwd: string;
+  readonly workspaceId: string | null;
+  readonly metadata: Readonly<Record<string, unknown>>;
+}
+
+export interface BridgeTimelineEntry {
+  readonly item?: { readonly type?: unknown; readonly text?: unknown; readonly turnId?: unknown };
+  readonly turnId?: unknown;
+}
+
+export interface BridgePaseoLike {
+  readonly agents: {
+    ref(id: string): {
+      send(text: string): Promise<unknown>;
+      timeline: {
+        refetch(options: { direction: "tail"; limit: number; wholeTurns: boolean }): Promise<{ entries: readonly BridgeTimelineEntry[] }>;
+      };
+    };
+  };
+}
+
+export interface BridgeRoomRuntimeLike {
+  findRoomForWorkspace(cwd: string, workspaceId: string, paseo: unknown): Promise<RoomState | null>;
+}
+
+export interface PluginAttentionBridgeOptions {
+  readonly deskRuntime: DeskRuntime;
+  readonly roomRuntime: BridgeRoomRuntimeLike;
+  readonly clock?: () => number;
+  readonly autoStart?: boolean;
+  readonly pumpIntervalMs?: number;
+  readonly setTimeoutFn?: (callback: () => void, ms: number) => unknown;
+  readonly clearTimeoutFn?: (handle: unknown) => void;
+}
+
+export type AttentionWatcherState =
+  | { readonly status: "active"; readonly mode: "watcher-verified"; readonly agentId: string }
+  | { readonly status: "degraded"; readonly mode: "direct-unverified"; readonly reason: string }
+  | { readonly status: "capability_gap"; readonly mode: "direct-unverified"; readonly missingPrimitive: string };
+
+export interface AttentionBridgeSnapshot {
+  readonly ok: true;
+  readonly workspaceId: string | null;
+  readonly watcher: AttentionWatcherState;
+  readonly pending: {
+    readonly keys: number;
+    readonly doorbells: number;
+    readonly reportItems: number;
+    readonly outboundSends: number;
+  };
+  readonly deliveries: readonly DeliveryJournalEntry[];
+  readonly sendErrors: readonly SendErrorEntry[];
+  readonly suppressedControlPlaneDoorbells: number;
+  readonly unroutableDoorbells: number;
+  readonly journal: readonly { kind: string; at: number; summary: string }[];
+}
+
+interface BridgeRoomEntry {
+  readonly cwd: string;
+  readonly service: RoomAttentionService;
+  readonly seatCache: { watcher: string | null; supervisor: string | null };
+  workspaceId: string | null;
+  roomSeen: boolean;
+  unroutableDoorbells: number;
+}
+
+const CONTROL_PLANE_ROLES = new Set(["watcher", "supervisor"]);
+const NO_ROOM_GAP = "No SLP room exists for this workspace; attention has nowhere to route";
+const WATCHER_SEAT_ABSENT = "watcher seat is absent or not live; doorbells forward directly to the supervisor marked unverified";
+
+function runtimeKey(cwd: string): string {
+  return process.platform === "win32" ? cwd.toLowerCase() : cwd;
+}
+
+class FileHumanInbox {
+  private readonly filePath: string;
+  private tail: Promise<void> = Promise.resolve();
+
+  constructor(filePath: string) {
+    this.filePath = filePath;
+  }
+
+  async post(text: string): Promise<void> {
+    const write = this.tail.then(async () => {
+      await mkdir(path.dirname(this.filePath), { recursive: true });
+      const line = `${JSON.stringify({ at: new Date().toISOString(), text })}\n`;
+      await appendFile(this.filePath, line, "utf8");
+    });
+    this.tail = write.then(
+      () => undefined,
+      () => undefined,
+    );
+    return write;
+  }
+}
+
+function journalSummary(entry: { kind: string }): string {
+  switch (entry.kind) {
+    case "log-attention":
+      return "watcher log-class attention recorded";
+    case "validation-diagnostic":
+      return "watcher output failed validation";
+    case "duplicate-suppressed":
+      return "duplicate attention fingerprint suppressed";
+    default:
+      return entry.kind;
+  }
+}
+
+export class PluginAttentionBridge {
+  private readonly deskRuntime: DeskRuntime;
+  private readonly roomRuntime: BridgeRoomRuntimeLike;
+  private readonly clock: () => number;
+  private readonly pumpIntervalMs: number;
+  private readonly setTimeoutFn: (callback: () => void, ms: number) => unknown;
+  private readonly clearTimeoutFn: (handle: unknown) => void;
+  private readonly rooms = new Map<string, BridgeRoomEntry>();
+  private paseo: BridgePaseoLike | null = null;
+  private suppressedControlPlane = 0;
+  private pumpTail: Promise<void> = Promise.resolve();
+  private timer: unknown | null = null;
+  private closed = false;
+
+  constructor(options: PluginAttentionBridgeOptions) {
+    this.deskRuntime = options.deskRuntime;
+    this.roomRuntime = options.roomRuntime;
+    this.clock = options.clock ?? Date.now;
+    this.pumpIntervalMs = options.pumpIntervalMs ?? 2_000;
+    this.setTimeoutFn = options.setTimeoutFn ?? ((callback, ms) => setTimeout(callback, ms));
+    this.clearTimeoutFn = options.clearTimeoutFn ?? ((handle) => clearTimeout(handle as Parameters<typeof clearTimeout>[0]));
+    if (options.autoStart !== false) this.schedule();
+  }
+
+  /** Hooks call this with the context paseo so the pump can deliver. */
+  bindPaseo(paseo: BridgePaseoLike): void {
+    this.paseo = paseo;
+  }
+
+  /**
+   * Hook hot path: synchronous, never touches the network. Doorbells
+   * from control-plane seats are suppressed by contract - the watcher
+   * covers Leads and Peers, and watcher self-observation would loop.
+   */
+  enqueueDoorbell(input: DoorbellInput, agent: BridgeAgentLike): void {
+    if (this.closed) return;
+    const role = agent.metadata["slp/role"];
+    if (typeof role === "string" && CONTROL_PLANE_ROLES.has(role)) {
+      this.suppressedControlPlane += 1;
+      return;
+    }
+    const entry = this.entryFor(agent.cwd, agent.workspaceId);
+    entry.service.enqueueDoorbell(input);
+  }
+
+  /**
+   * Watcher turn completion: read the assistant output back from the
+   * agent timeline and ingest it at the validation boundary. Only the
+   * last assistant message of the tail is treated as the sweep answer;
+   * malformed text becomes typed diagnostics and never routes.
+   */
+  async handleWatcherTurnAfter(
+    agent: BridgeAgentLike,
+    outcome: { readonly kind: string },
+    paseo: BridgePaseoLike,
+  ): Promise<void> {
+    if (this.closed) return;
+    this.bindPaseo(paseo);
+    if (agent.metadata["slp/role"] !== "watcher") return;
+    if (outcome.kind !== "completed") return;
+    const entry = this.entryFor(agent.cwd, agent.workspaceId);
+    let text: string | null = null;
+    try {
+      const page = await paseo.agents.ref(agent.id).timeline.refetch({ direction: "tail", limit: 5, wholeTurns: true });
+      for (const timelineEntry of [...page.entries].reverse()) {
+        const item = timelineEntry.item;
+        if (item?.type === "assistant_message" && typeof item.text === "string" && item.text.trim().length > 0) {
+          text = item.text;
+          break;
+        }
+      }
+    } catch {
+      return;
+    }
+    if (text === null) return;
+    entry.service.ingestWatcherText(text);
+    await entry.service.flush();
+  }
+
+  /**
+   * Refresh one workspace's seat cache from durable room state. Creates
+   * the service entry when missing so a snapshot is meaningful even
+   * before the first doorbell.
+   */
+  async refresh(cwd: string, workspaceId: string | null, paseo: BridgePaseoLike): Promise<void> {
+    const entry = this.entryFor(cwd, workspaceId);
+    await this.refreshEntry(entry, paseo);
+  }
+
+  private async refreshEntry(entry: BridgeRoomEntry, paseo: BridgePaseoLike): Promise<RoomState | null> {
+    if (entry.workspaceId === null) return null;
+    let room: RoomState | null = null;
+    try {
+      room = await this.roomRuntime.findRoomForWorkspace(entry.cwd, entry.workspaceId, paseo);
+    } catch {
+      room = null;
+    }
+    if (room !== null) {
+      entry.roomSeen = true;
+      entry.seatCache.watcher = liveSeatAgentId(room, "watcher");
+      entry.seatCache.supervisor = liveSeatAgentId(room, "supervisor");
+    }
+    return room;
+  }
+
+  /**
+   * Caller-driven pump: refresh seats, tick, flush. Rooms that no
+   * longer resolve drain their pending doorbells into the unroutable
+   * counter - with no supervisor even the unverified fallback has
+   * nowhere to go, and pending forever would be unbounded noise.
+   */
+  async pump(paseo: BridgePaseoLike): Promise<void> {
+    if (this.closed) return;
+    this.bindPaseo(paseo);
+    const run = this.pumpTail.then(() => this.pumpInner(paseo));
+    this.pumpTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async pumpInner(paseo: BridgePaseoLike): Promise<void> {
+    for (const entry of this.rooms.values()) {
+      const room = await this.refreshEntry(entry, paseo);
+      if (room === null && !entry.roomSeen) {
+        const dropped = entry.service.dropPendingDoorbells();
+        entry.unroutableDoorbells += dropped;
+        continue;
+      }
+      if (room === null && entry.roomSeen) {
+        entry.unroutableDoorbells += entry.service.dropPendingDoorbells();
+        continue;
+      }
+      entry.service.tick();
+      await entry.service.flush();
+    }
+  }
+
+  snapshot(cwd: string, workspaceId: string | null): AttentionBridgeSnapshot {
+    const key = runtimeKey(cwd);
+    const entry = this.rooms.get(key);
+    if (entry === undefined) {
+      return {
+        ok: true,
+        workspaceId,
+        watcher: { status: "capability_gap", mode: "direct-unverified", missingPrimitive: NO_ROOM_GAP },
+        pending: { keys: 0, doorbells: 0, reportItems: 0, outboundSends: 0 },
+        deliveries: [],
+        sendErrors: [],
+        suppressedControlPlaneDoorbells: this.suppressedControlPlane,
+        unroutableDoorbells: 0,
+        journal: [],
+      };
+    }
+    const watcher: AttentionWatcherState = !entry.roomSeen
+      ? { status: "capability_gap", mode: "direct-unverified", missingPrimitive: NO_ROOM_GAP }
+      : entry.seatCache.watcher !== null
+        ? { status: "active", mode: "watcher-verified", agentId: entry.seatCache.watcher }
+        : { status: "degraded", mode: "direct-unverified", reason: WATCHER_SEAT_ABSENT };
+    return {
+      ok: true,
+      workspaceId: entry.workspaceId ?? workspaceId,
+      watcher,
+      pending: {
+        keys: entry.service.pendingKeyCount(),
+        doorbells: entry.service.pendingDoorbellCount(),
+        reportItems: entry.service.pendingReportCount(),
+        outboundSends: entry.service.pendingSendCount(),
+      },
+      deliveries: entry.service.deliveryJournal(),
+      sendErrors: entry.service.sendErrors(),
+      suppressedControlPlaneDoorbells: this.suppressedControlPlane,
+      unroutableDoorbells: entry.unroutableDoorbells,
+      journal: entry.service.journal().map((journalEntry) => ({
+        kind: journalEntry.kind,
+        at: journalEntry.at,
+        summary: journalSummary(journalEntry),
+      })),
+    };
+  }
+
+  private entryFor(cwd: string, workspaceId: string | null): BridgeRoomEntry {
+    const key = runtimeKey(cwd);
+    const existing = this.rooms.get(key);
+    if (existing !== undefined) {
+      if (existing.workspaceId === null && workspaceId !== null) existing.workspaceId = workspaceId;
+      return existing;
+    }
+    const seatCache: BridgeRoomEntry["seatCache"] = { watcher: null, supervisor: null };
+    const sender = {
+      sendPrompt: async (agentId: string, text: string): Promise<void> => {
+        if (this.paseo === null) throw new Error("paseo sender is not bound yet");
+        await this.paseo.agents.ref(agentId).send(text);
+      },
+    };
+    const inbox = new FileHumanInbox(path.join(this.deskRuntime.deskDirFor(cwd), "attention-inbox.jsonl"));
+    const service = new RoomAttentionService({
+      clock: this.clock,
+      sender,
+      inbox,
+      resolveAgentId: (role) => (role === "watcher" ? seatCache.watcher : seatCache.supervisor),
+    });
+    const entry: BridgeRoomEntry = { cwd, service, seatCache, workspaceId, roomSeen: false, unroutableDoorbells: 0 };
+    this.rooms.set(key, entry);
+    return entry;
+  }
+
+  private schedule(): void {
+    if (this.closed || this.timer !== null) return;
+    const handle = this.setTimeoutFn(() => {
+      this.timer = null;
+      if (this.closed) return;
+      try {
+        if (this.paseo !== null) {
+          void this.pump(this.paseo).catch(() => undefined);
+        }
+      } finally {
+        this.schedule();
+      }
+    }, this.pumpIntervalMs);
+    this.timer = handle;
+    const unref = (handle as { unref?: () => unknown }).unref;
+    if (typeof unref === "function") unref.call(handle);
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.timer !== null) {
+      this.clearTimeoutFn(this.timer);
+      this.timer = null;
+    }
+    await this.pumpTail.catch(() => undefined);
+    this.rooms.clear();
+  }
+}

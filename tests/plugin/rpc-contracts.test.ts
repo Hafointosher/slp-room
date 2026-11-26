@@ -93,22 +93,41 @@ test("activation outputs include typed capability-gap branches", () => {
   }
 });
 
-test("attention list output schema accepts direct-unverified plugin signals and desk incidents", () => {
-  const parsed = slpAttentionListRpc.output.safeParse({
+test("attention list output schema accepts all watcher states, deliveries and desk incidents", () => {
+  for (const watcher of [
+    { status: "active", mode: "watcher-verified", agentId: "agent-watcher-1" },
+    { status: "degraded", mode: "direct-unverified", reason: "watcher seat is absent or not live" },
+    { status: "capability_gap", mode: "direct-unverified", missingPrimitive: "No SLP room exists for this workspace" },
+  ]) {
+    const parsed = slpAttentionListRpc.output.safeParse({
+      ok: true,
+      workspaceId: "workspace-1",
+      watcher,
+      pending: { keys: 0, doorbells: 0, reportItems: 0, outboundSends: 0 },
+      deliveries: [
+        { at: 1, kind: "watcher-sweep", role: "watcher", agentId: "agent-watcher-1", outcome: "sent", error: null },
+      ],
+      sendErrors: [{ at: 1, target: "supervisor", error: "example" }],
+      suppressedControlPlaneDoorbells: 0,
+      unroutableDoorbells: 0,
+      journal: [],
+      incidents: [],
+    });
+    assert.equal(parsed.success, true, `${watcher.status}: ${JSON.stringify(parsed.success ? {} : parsed.error?.issues)}`);
+  }
+  const invalid = slpAttentionListRpc.output.safeParse({
     ok: true,
-    workspaceId: "workspace-1",
-    watcher: {
-      status: "capability_gap",
-      mode: "direct-unverified",
-      missingPrimitive: "Watcher model invocation is not implemented in this plugin server slice",
-    },
-    pending: { keys: 0, doorbells: 0, reportItems: 0 },
-    droppedDirectDispatches: 0,
-    directDispatches: [],
+    workspaceId: null,
+    watcher: { status: "active", mode: "direct-unverified", agentId: "x" },
+    pending: { keys: 0, doorbells: 0, reportItems: 0, outboundSends: 0 },
+    deliveries: [],
+    sendErrors: [],
+    suppressedControlPlaneDoorbells: 0,
+    unroutableDoorbells: 0,
     journal: [],
     incidents: [],
   });
-  assert.equal(parsed.success, true);
+  assert.equal(invalid.success, false, "active status requires watcher-verified mode");
 });
 
 test("merge queue and gate contracts are strict, bounded, and expose no auto-merge or push claim", () => {

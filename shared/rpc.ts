@@ -127,37 +127,44 @@ const GateEvidenceSchema = z.strictObject({
   completedAt: z.string().min(1),
 });
 
-const DirectDispatchSchema = z.strictObject({
-  kind: z.literal("direct-doorbell"),
-  disposition: z.literal("dispatch-now"),
-  mode: z.literal("direct-unverified"),
-  verified: z.literal(false),
-  verificationMark: z.string().min(1),
-  recipients: z.array(z.string()),
-  doorbell: z.strictObject({
-    workspaceId: z.string(),
-    agentId: z.string().nullable(),
-    count: z.number().int().positive(),
-    events: z.record(z.string(), z.number().int().positive()),
-    firstAt: z.number(),
-    lastAt: z.number(),
-  }),
-  evidenceRefs: z.array(z.string()),
-  details: z.array(z.string()),
-  reason: z.string().nullable(),
+const AttentionDeliverySchema = z.strictObject({
   at: z.number(),
+  kind: z.enum(["watcher-sweep", "direct-doorbells", "urgent-attention", "report-batch"]),
+  role: z.enum(["watcher", "supervisor", "human-inbox"]),
+  agentId: z.string().nullable(),
+  outcome: z.enum(["sent", "dropped"]),
+  error: z.string().nullable(),
 });
 
-const AttentionWatcherSchema = z.strictObject({
-  status: z.literal("capability_gap"),
-  mode: z.literal("direct-unverified"),
-  missingPrimitive: z.string().min(1),
+const AttentionSendErrorSchema = z.strictObject({
+  at: z.number(),
+  target: z.string(),
+  error: z.string(),
 });
+
+const AttentionWatcherSchema = z.discriminatedUnion("status", [
+  z.strictObject({
+    status: z.literal("active"),
+    mode: z.literal("watcher-verified"),
+    agentId: z.string().min(1),
+  }),
+  z.strictObject({
+    status: z.literal("degraded"),
+    mode: z.literal("direct-unverified"),
+    reason: z.string().min(1),
+  }),
+  z.strictObject({
+    status: z.literal("capability_gap"),
+    mode: z.literal("direct-unverified"),
+    missingPrimitive: z.string().min(1),
+  }),
+]);
 
 const AttentionPendingSchema = z.strictObject({
   keys: z.number().int().nonnegative(),
   doorbells: z.number().int().nonnegative(),
   reportItems: z.number().int().nonnegative(),
+  outboundSends: z.number().int().nonnegative(),
 });
 
 const AttentionJournalSchema = z.strictObject({
@@ -279,8 +286,10 @@ export const slpAttentionListRpc = defineRpc({
     workspaceId: z.string().nullable(),
     watcher: AttentionWatcherSchema,
     pending: AttentionPendingSchema,
-    droppedDirectDispatches: z.number().int().nonnegative(),
-    directDispatches: z.array(DirectDispatchSchema).max(256),
+    deliveries: z.array(AttentionDeliverySchema).max(200),
+    sendErrors: z.array(AttentionSendErrorSchema).max(200),
+    suppressedControlPlaneDoorbells: z.number().int().nonnegative(),
+    unroutableDoorbells: z.number().int().nonnegative(),
     journal: z.array(AttentionJournalSchema).max(500),
     incidents: z.array(IncidentSchema).max(100),
   }),

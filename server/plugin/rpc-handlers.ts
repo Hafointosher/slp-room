@@ -3,7 +3,7 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import type { Incident } from "../../shared/desk-schema.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import type { PluginAttentionRuntime } from "./attention-runtime.ts";
+import type { PluginAttentionBridge } from "./attention-bridge.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import type { DeskRuntime } from "./desk-runtime.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
@@ -18,7 +18,7 @@ export interface SlpActivationModule {
 
 export interface RpcHandlerRuntime {
   readonly deskRuntime: DeskRuntime;
-  readonly attention: PluginAttentionRuntime;
+  readonly attention: PluginAttentionBridge;
   readonly mergeAdapter: MergeIntegrationAdapter;
   readonly activation?: SlpActivationModule;
   readonly roomRuntime?: PluginRoomRuntime;
@@ -262,7 +262,8 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
       context: PluginHandlerContext,
     ) {
       const resolution = await resolveWorkspace(input, context);
-      const snapshot = runtime.attention.snapshot();
+      await runtime.attention.refresh(resolution.cwd, resolution.workspaceId, context.paseo as never);
+      const snapshot = runtime.attention.snapshot(resolution.cwd, resolution.workspaceId);
       const limit = input.limit ?? 50;
       let incidents: Incident[] = [];
       const deskStatus = await runtime.deskRuntime.status(resolution.cwd);
@@ -277,29 +278,15 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
           incidents = [];
         }
       }
-      const directDispatches = snapshot.directDispatches
-        .filter((entry) => resolution.workspaceId === null || entry.doorbell.workspaceId === resolution.workspaceId)
-        .slice(-limit)
-        .reverse()
-        .map((entry) => ({
-          ...entry,
-          recipients: [...entry.recipients],
-          evidenceRefs: [...entry.evidenceRefs],
-          details: [...entry.details],
-          doorbell: {
-            ...entry.doorbell,
-            events: Object.fromEntries(
-              Object.entries(entry.doorbell.events).filter((entry): entry is [string, number] => typeof entry[1] === "number"),
-            ),
-          },
-        }));
       return {
         ok: true,
         workspaceId: resolution.workspaceId,
         watcher: snapshot.watcher,
         pending: snapshot.pending,
-        droppedDirectDispatches: snapshot.droppedDirectDispatches,
-        directDispatches,
+        deliveries: snapshot.deliveries.slice(-limit).reverse().map((entry) => ({ ...entry })),
+        sendErrors: snapshot.sendErrors.slice(-limit).reverse().map((entry) => ({ ...entry })),
+        suppressedControlPlaneDoorbells: snapshot.suppressedControlPlaneDoorbells,
+        unroutableDoorbells: snapshot.unroutableDoorbells,
         journal: snapshot.journal.slice(-limit).reverse(),
         incidents,
       };

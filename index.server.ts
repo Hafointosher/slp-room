@@ -7,7 +7,7 @@ import { createConfigActivationModule } from "./server/plugin/activation-module.
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { createSlpDeskTools } from "./server/plugin/agent-tools.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { PluginAttentionRuntime } from "./server/plugin/attention-runtime.ts";
+import { PluginAttentionBridge } from "./server/plugin/attention-bridge.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { DeskRuntime } from "./server/plugin/desk-runtime.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
@@ -42,7 +42,8 @@ import {
 
 export default function contribute(server: Parameters<PluginServerContribution>[0]) {
   const deskRuntime = new DeskRuntime();
-  const attention = new PluginAttentionRuntime({ autoStart: true });
+  const roomRuntime = new PluginRoomRuntime({ deskRuntime });
+  const attention = new PluginAttentionBridge({ deskRuntime, roomRuntime, autoStart: true });
   const processRunner = new LocalProcessRunner();
   const mergeAdapter = new MergeIntegrationAdapter({
     deskRuntime,
@@ -56,7 +57,6 @@ export default function contribute(server: Parameters<PluginServerContribution>[
       },
     },
   });
-  const roomRuntime = new PluginRoomRuntime({ deskRuntime });
   const tools = createSlpDeskTools({ deskRuntime, roomRuntime });
   const handlers = createRpcHandlers({
     deskRuntime,
@@ -69,17 +69,21 @@ export default function contribute(server: Parameters<PluginServerContribution>[
   const unregisterHooks = [
     server.addHook("agent.create.before", async ({ request }) => transformAgentCreateRequest(request)),
     server.addHook("agent.open.before", async ({ request }) => transformAgentOpenRequest(request, tools)),
-    server.addHook("agent.turn.after", async (event) => {
+    server.addHook("agent.turn.after", async (event, context) => {
+      attention.bindPaseo(context.paseo as never);
       const input = turnAfterDoorbellInput(event);
-      if (input !== null) attention.enqueue(input);
+      if (input !== null) attention.enqueueDoorbell(input, event.agent as never);
+      await attention.handleWatcherTurnAfter(event.agent as never, event.outcome, context.paseo as never).catch(() => undefined);
     }),
-    server.addHook("agent.permission.before", async (event) => {
+    server.addHook("agent.permission.before", async (event, context) => {
+      attention.bindPaseo(context.paseo as never);
       const input = permissionBeforeDoorbellInput(event);
-      if (input !== null) attention.enqueue(input);
+      if (input !== null) attention.enqueueDoorbell(input, event.agent as never);
     }),
-    server.addHook("agent.permission.after", async (event) => {
+    server.addHook("agent.permission.after", async (event, context) => {
+      attention.bindPaseo(context.paseo as never);
       const input = permissionAfterDoorbellInput(event);
-      if (input !== null) attention.enqueue(input);
+      if (input !== null) attention.enqueueDoorbell(input, event.agent as never);
     }),
     server.addHook("workspace.create.after", async ({ workspace }) => {
       try {
@@ -113,7 +117,7 @@ export default function contribute(server: Parameters<PluginServerContribution>[
         // Cleanup continues even when one host unregister callback fails.
       }
     }
-    attention.close();
+    await attention.close().catch(() => undefined);
     await roomRuntime.closeAll().catch(() => undefined);
     await deskRuntime.closeAll().catch(() => undefined);
   };
