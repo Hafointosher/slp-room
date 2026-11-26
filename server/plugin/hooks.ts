@@ -113,8 +113,30 @@ export function workspaceSlpEnablementRequested(metadata: Readonly<Record<string
   return value === true || value === "true";
 }
 
-export async function initializeEnabledWorkspace(workspace: PluginHookWorkspace, deskRuntime: DeskRuntime): Promise<void> {
-  if (!workspaceSlpEnablementRequested(workspace.metadata)) return;
+export type SlpSetupMode = "off" | "desk" | "room";
+
+export function workspaceSlpSetupRequested(metadata: Readonly<Record<string, JsonValue>>): SlpSetupMode {
+  const room = metadata["slp/room"];
+  if (room === true || room === "true") return "room";
+  return workspaceSlpEnablementRequested(metadata) ? "desk" : "off";
+}
+
+export interface InitializeWorkspaceOptions {
+  /** Room start can outlive the hook window; callers route errors via onRoomStartError. */
+  startRoom?(workspace: PluginHookWorkspace): Promise<void>;
+  onRoomStartError?(error: unknown): void;
+}
+
+export async function initializeEnabledWorkspace(
+  workspace: PluginHookWorkspace,
+  deskRuntime: DeskRuntime,
+  options: InitializeWorkspaceOptions = {},
+): Promise<void> {
+  const mode = workspaceSlpSetupRequested(workspace.metadata);
+  if (mode === "off") return;
   await deskRuntime.ensureWorkspaceProtocol(workspace.cwd, workspace.name ?? workspace.cwd);
   await deskRuntime.open(workspace.cwd);
+  if (mode === "room" && options.startRoom) {
+    void options.startRoom(workspace).catch((error: unknown) => options.onRoomStartError?.(error));
+  }
 }

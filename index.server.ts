@@ -85,9 +85,16 @@ export default function contribute(server: Parameters<PluginServerContribution>[
       const input = permissionAfterDoorbellInput(event);
       if (input !== null) attention.enqueueDoorbell(input, event.agent as never);
     }),
-    server.addHook("workspace.create.after", async ({ workspace }) => {
+    server.addHook("workspace.create.after", async ({ workspace }, context) => {
       try {
-        await initializeEnabledWorkspace(workspace, deskRuntime);
+        await initializeEnabledWorkspace(workspace, deskRuntime, {
+          startRoom: (created) =>
+            roomRuntime
+              .startRoom({ workspaceId: created.id, cwd: created.cwd }, context.paseo as never)
+              .then(() => undefined),
+          onRoomStartError: (error) =>
+            console.error("[slp-room] room start after workspace.create failed", error),
+        });
       } catch {
         // Hook failures must not create a hidden command chain or block unrelated workspace creation.
       }

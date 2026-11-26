@@ -6,6 +6,7 @@ import { requestSlpRefresh } from "./client/refresh-bus.ts";
 import { SlpSettingsScreen } from "./client/settings-screen.tsx";
 import { SlpSidebarItem, SLP_OVERVIEW_SCREEN_ID } from "./client/slp-sidebar.tsx";
 import { SlpWorkspaceBadge } from "./client/workspace-badge.tsx";
+import { SlpNewWorkspaceItem } from "./client/new-workspace-item.tsx";
 import { parseSlpSlashArgs } from "./client/slash.ts";
 
 export default function contribute(client: PluginClientContext) {
@@ -29,6 +30,10 @@ export default function contribute(client: PluginClientContext) {
       id: SLP_OVERVIEW_SCREEN_ID,
       title: "SLP",
       Component: OverviewScreen,
+    }),
+    client.addNewWorkspaceItem({
+      id: "slp-room",
+      Component: SlpNewWorkspaceItem,
     }),
     client.addSlashCommand({
       name: "slp",
