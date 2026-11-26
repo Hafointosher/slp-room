@@ -1,6 +1,9 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import type { ActivationApplyPayload, ActivationPlanPayload } from "../../shared/rpc.ts";
+
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import type { Incident } from "../../shared/desk-schema.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import type { PluginAttentionBridge } from "./attention-bridge.ts";
@@ -238,7 +241,7 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
       try {
         const resolution = await resolveWorkspace(input as { workspaceId?: string; workspaceCwd?: string }, context);
         const plan = await runtime.activation.plan({ ...input, workspace: workspaceRef(runtime, resolution), paseo: context.paseo });
-        return { status: "ok" as const, plan };
+        return { status: "ok" as const, plan: plan as ActivationPlanPayload };
       } catch (error) {
         return { status: "error" as const, error: errorShape(error) };
       }
@@ -251,7 +254,7 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
       try {
         const resolution = await resolveWorkspace(input as { workspaceId?: string; workspaceCwd?: string }, context);
         const result = await runtime.activation.apply({ ...input, workspace: workspaceRef(runtime, resolution), paseo: context.paseo });
-        return { status: "ok" as const, result };
+        return { status: "ok" as const, result: result as ActivationApplyPayload };
       } catch (error) {
         return { status: "error" as const, error: errorShape(error) };
       }

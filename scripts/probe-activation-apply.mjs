@@ -50,7 +50,16 @@ try {
   await client.connect();
   const input = { workspaceCwd };
   if (method === "slp_activation_apply") {
-    input.consent = { enableProviders: true, createHomes: false, writeRoutingConfig: true, copyAuth: false };
+    const consentToggles = { writeRoutingConfig: true, createHomes: false, enableProviders: true };
+    const planEnvelope = await client.invokePluginRpc("slp-room", "slp_activation_plan", { workspaceCwd, consent: consentToggles });
+    const planHash = planEnvelope?.status === "ok" ? planEnvelope.plan?.planHash : null;
+    if (!planHash) {
+      console.log(JSON.stringify({ ok: false, error: "plan did not return a planHash", planEnvelope }, null, 2));
+      process.exit(1);
+    }
+    input.consent = { ...consentToggles, reviewedPlanHash: planHash };
+  } else {
+    input.consent = { writeRoutingConfig: true, createHomes: false, enableProviders: true };
   }
   const result = await client.invokePluginRpc("slp-room", method, input);
   console.log(JSON.stringify({ ok: true, result }, null, 2));

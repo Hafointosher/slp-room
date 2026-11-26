@@ -153,6 +153,12 @@ export interface ActivationPlanStepView {
   commandPreview: string | null;
 }
 
+export interface ActivationConsentTogglesView {
+  writeRoutingConfig: boolean;
+  createHomes: boolean;
+  enableProviders: boolean;
+}
+
 export interface ActivationPlanView {
   workspaceId: string | null;
   state: string;
@@ -162,12 +168,15 @@ export interface ActivationPlanView {
   providers: ProviderCapabilityRow[];
   capabilityGaps: CapabilityGapView[];
   warnings: string[];
+  planHash: string | null;
+  consentToggles: ActivationConsentTogglesView | null;
 }
 
 export interface ActivationResultView {
   state: "success" | "partial" | "failed" | "unknown";
   summary: string;
   messages: string[];
+  refusalCode: string | null;
 }
 
 interface CollectionEntry {
@@ -1361,6 +1370,8 @@ export function normalizeActivationPlan(payload: unknown): Normalized<Activation
         providers: CORE_PROVIDER_FAMILIES.map((family) => missingProviderRow(family)),
         capabilityGaps: [],
         warnings: ["RPC slp_activation_plan không trả về object."],
+        planHash: null,
+        consentToggles: null,
       },
       issues: ["RPC slp_activation_plan không trả về object."],
       recognized: false,
@@ -1413,6 +1424,14 @@ export function normalizeActivationPlan(payload: unknown): Normalized<Activation
       providers: providers.value,
       capabilityGaps: gaps.value,
       warnings,
+      planHash: planRecord ? textFrom(planRecord, ["planHash"]) : null,
+      consentToggles: planRecord && isRecord(planRecord.consentToggles)
+        ? {
+            writeRoutingConfig: planRecord.consentToggles.writeRoutingConfig === true,
+            createHomes: planRecord.consentToggles.createHomes === true,
+            enableProviders: planRecord.consentToggles.enableProviders === true,
+          }
+        : null,
     },
     issues: uniqueStrings(issues),
     recognized,
@@ -1425,6 +1444,7 @@ export function normalizeActivationResult(payload: unknown): ActivationResultVie
       state: "unknown",
       summary: "RPC apply trả dữ liệu không phải object; cần kiểm tra phản hồi server.",
       messages: [],
+      refusalCode: null,
     };
   }
   const ok = booleanFrom(payload, ["ok", "success", "applied"]);
@@ -1458,10 +1478,12 @@ export function normalizeActivationResult(payload: unknown): ActivationResultVie
     (statusText === "disabled" ? "Đã tắt SLP cho workspace." : null) ??
     (nestedNoop === true ? "Activation đã đúng cấu hình; không có mutation nào cần ghi." : null) ??
     (succeeded ? "Đã áp dụng activation." : error ? "Activation thất bại." : "Đã nhận phản hồi activation nhưng chưa rõ kết quả.");
+  const refusalCode = resultRecord && typeof resultRecord.refusalCode === "string" ? resultRecord.refusalCode : null;
   return {
     state: failed ? "failed" : partial === true ? "partial" : succeeded ? "success" : "unknown",
     summary,
     messages,
+    refusalCode,
   };
 }
 

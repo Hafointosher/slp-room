@@ -31,7 +31,7 @@ test("config activation module plans only bounded provider overrides without cre
 
   assert.equal(plan.activationScope, "paseo-config-provider-overrides");
   assert.equal(plan.credentialsCopied, false);
-  assert.equal(plan.homesCreated, false);
+  assert.equal(plan.homesCreated, undefined, "plan no longer pretends homes were created");
   const patch = plan.patch as { providers: Record<string, unknown> };
   assert.equal(Object.keys(patch.providers).length, 16);
   assert.equal(patch.providers["user-custom"], undefined);
@@ -43,7 +43,16 @@ test("config activation apply uses the narrow host config patch and copy-auth is
   const { paseo, patchCalls } = fakeConfigApi();
   const activation = createConfigActivationModule();
 
-  const applied = await activation.apply({ paseo });
+  const withoutConsent = await activation.apply({ paseo });
+  assert.equal(withoutConsent.applied, false);
+  assert.equal(withoutConsent.refusalCode, "consent-required");
+  assert.equal(patchCalls.length, 0, "apply without reviewed consent never mutates");
+
+  const plan = await activation.plan({ paseo, consent: { writeRoutingConfig: true, createHomes: false, enableProviders: false } });
+  const applied = await activation.apply({
+    paseo,
+    consent: { writeRoutingConfig: true, createHomes: false, enableProviders: false, reviewedPlanHash: plan.planHash },
+  });
   assert.equal(applied.applied, true);
   assert.equal(patchCalls.length, 1);
   assert.equal(applied.credentialsCopied, false);
@@ -126,7 +135,9 @@ test("config patch failure after home creation reports the failed stage and pres
   };
   const activation = createConfigActivationModule({ homeRoot });
 
-  const first = await activation.apply({ paseo, consent: { createHomes: true } });
+  const consentToggles = { writeRoutingConfig: true, createHomes: true, enableProviders: false };
+  const firstPlan = await activation.plan({ paseo, consent: consentToggles });
+  const first = await activation.apply({ paseo, consent: { ...consentToggles, reviewedPlanHash: firstPlan.planHash } });
   assert.equal(first.applied, false);
   const firstOutcome = first.mutationOutcome as { stage: string; homesCreated: boolean; configPatched: boolean };
   assert.equal(firstOutcome.stage, "config-patch-failed");
@@ -135,7 +146,8 @@ test("config patch failure after home creation reports the failed stage and pres
   const families = await readdir(homeRoot);
   assert.deepEqual(families.sort(), ["claude", "codex", "devin", "grok"], "inert homes remain after a patch failure");
 
-  const retry = await activation.apply({ paseo, consent: { createHomes: true } });
+  const retryPlan = await activation.plan({ paseo, consent: consentToggles });
+  const retry = await activation.apply({ paseo, consent: { ...consentToggles, reviewedPlanHash: retryPlan.planHash } });
   assert.equal(retry.applied, true, "retry after a partial failure converges");
   const retryOutcome = retry.mutationOutcome as { stage: string };
   assert.equal(retryOutcome.stage, "completed");
@@ -152,7 +164,9 @@ test("apply with createHomes consent creates real provider home directories", as
   const { paseo } = fakeConfigApi();
   const activation = createConfigActivationModule({ homeRoot });
 
-  const result = await activation.apply({ paseo, consent: { createHomes: true } });
+  const consentToggles = { writeRoutingConfig: true, createHomes: true, enableProviders: false };
+  const plan = await activation.plan({ paseo, consent: consentToggles });
+  const result = await activation.apply({ paseo, consent: { ...consentToggles, reviewedPlanHash: plan.planHash } });
 
   assert.equal(result.applied, true);
   const outcome = result.mutationOutcome as { stage: string; homesCreated: boolean; configPatched: boolean };

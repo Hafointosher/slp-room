@@ -140,27 +140,32 @@ function ActivationWorkspaceScreen({
   const callPlan = useRpc(slpActivationPlanRpc);
   const callApply = useRpc(slpActivationApplyRpc);
   const callEnable = useRpc(slpWorkspaceEnableRpc);
+  const [consentToggles, setConsentToggles] = useState({ writeRoutingConfig: true, createHomes: true, enableProviders: true });
   const [reviewConsentGiven, setReviewConsentGiven] = useState(false);
   const [applyState, setApplyState] = useState<MutationState>(idleMutation);
   const [enableState, setEnableState] = useState<MutationState>(idleMutation);
 
   const loadPlan = useCallback(async () => {
-    const raw = await callPlan({ workspaceId });
+    const raw = await callPlan({ workspaceId, consent: consentToggles });
     return { raw, normalized: normalizeActivationPlan(raw) };
-  }, [callPlan, workspaceId]);
+  }, [callPlan, workspaceId, consentToggles]);
   const [plan, reloadPlan] = useResource(loadPlan);
   const planValue = plan.data?.normalized.value ?? null;
 
   const applyActivation = useCallback(async () => {
     setApplyState({ status: "pending" });
     try {
-      const raw = await callApply({ workspaceId });
+      const planHash = planValue?.planHash;
+      if (!planHash) {
+        throw new Error("Chưa có plan hash; tải lại plan trước khi apply.");
+      }
+      const raw = await callApply({ workspaceId, consent: { ...consentToggles, reviewedPlanHash: planHash } });
       setApplyState({ status: "success", result: normalizeActivationResult(raw), raw });
       reloadPlan();
     } catch (error) {
       setApplyState({ status: "error", error });
     }
-  }, [callApply, workspaceId, reloadPlan]);
+  }, [callApply, workspaceId, reloadPlan, consentToggles, planValue?.planHash]);
 
   const enableWorkspace = useCallback(async () => {
     setEnableState({ status: "pending" });
@@ -213,12 +218,39 @@ function ActivationWorkspaceScreen({
 
       <Section
         title="Consent explicit"
-        description="Contract server hiện tại không nhận selective consent flags; nút apply chỉ mở sau xác nhận explicit này. copy-auth không được cung cấp trong UI này."
+        description="Chọn từng mutation được phép. Server enforce từng toggle và yêu cầu hash của đúng plan đã review; copy-auth không tồn tại trong contract."
         styles={styles}
       >
         <ConsentToggle
-          label="Tôi đã review activation plan và chấp nhận mutation được liệt kê"
-          detail="Apply là hành động explicit của operator. Server contract hiện tại không cho phép chọn từng phần mutation; không có copy-auth và không có credential nào được hiển thị."
+          label="Ghi routing config vào Paseo"
+          detail="Patch 16 provider slp-* vào Paseo config qua daemon config API. Không ghi file nào ngoài config qua API."
+          value={consentToggles.writeRoutingConfig}
+          onChange={(value) => setConsentToggles((current) => ({ ...current, writeRoutingConfig: value }))}
+          styles={styles}
+          theme={theme}
+        />
+        <ConsentToggle
+          label="Tạo provider home cô lập"
+          detail="Tạo 16 thư mục home rỗng dưới .paseo-slp/provider-homes. Credential không bao giờ được copy; mỗi role đăng nhập riêng."
+          value={consentToggles.createHomes}
+          onChange={(value) => setConsentToggles((current) => ({ ...current, createHomes: value }))}
+          styles={styles}
+          theme={theme}
+        />
+        <ConsentToggle
+          label="Bật base provider codex/claude"
+          detail="Bật provider codex và claude gốc trong Paseo config vì các slp-codex/slp-claude provider extend từ chúng."
+          value={consentToggles.enableProviders}
+          onChange={(value) => setConsentToggles((current) => ({ ...current, enableProviders: value }))}
+          styles={styles}
+          theme={theme}
+        />
+        {planValue?.planHash ? (
+          <KeyValue label="Plan hash" value={planValue.planHash.slice(0, 16) + "…"} styles={styles} />
+        ) : null}
+        <ConsentToggle
+          label="Tôi đã review activation plan và chấp nhận mutation được chọn"
+          detail="Apply gửi kèm hash của plan hiện tại. Nếu config thay đổi sau khi review, server từ chối và bạn cần tải lại plan."
           value={reviewConsentGiven}
           onChange={setReviewConsentGiven}
           styles={styles}
@@ -236,7 +268,7 @@ function ActivationWorkspaceScreen({
           <ActionButton
             label="Áp dụng activation plan"
             onPress={applyActivation}
-            disabled={!reviewConsentGiven || planValue?.canApply === false}
+            disabled={!reviewConsentGiven || planValue?.canApply === false || !planValue?.planHash}
             pending={applyState.status === "pending"}
             styles={styles}
             theme={theme}

@@ -173,14 +173,20 @@ const AttentionJournalSchema = z.strictObject({
   summary: z.string(),
 });
 
-const ActivationConsentSchema = z
-  .strictObject({
-    enableProviders: z.boolean().optional(),
-    createHomes: z.boolean().optional(),
-    writeRoutingConfig: z.boolean().optional(),
-    copyAuth: z.boolean().optional(),
-  })
-  .strict();
+const ActivationConsentTogglesSchema = z.strictObject({
+  writeRoutingConfig: z.boolean(),
+  createHomes: z.boolean(),
+  enableProviders: z.boolean(),
+});
+
+const ActivationPlanConsentSchema = ActivationConsentTogglesSchema.extend({
+  copyAuth: z.literal(false).optional(),
+}).strict();
+
+const ActivationApplyConsentSchema = ActivationConsentTogglesSchema.extend({
+  copyAuth: z.literal(false).optional(),
+  reviewedPlanHash: sha256,
+}).strict();
 
 const ActivationPlanInputSchema = SlpWorkspaceSelectorSchema.extend({
   options: z
@@ -190,17 +196,89 @@ const ActivationPlanInputSchema = SlpWorkspaceSelectorSchema.extend({
     })
     .strict()
     .optional(),
-  consent: ActivationConsentSchema.optional(),
+  consent: ActivationPlanConsentSchema.optional(),
 }).strict();
 
+const ActivationApplyInputSchema = SlpWorkspaceSelectorSchema.extend({
+  consent: ActivationApplyConsentSchema,
+}).strict();
+
+const ActivationDiffEntrySchema = z.strictObject({
+  providerId: z.string().min(1),
+  type: z.enum(["added", "updated", "unchanged", "conflict", "base-enabled"]),
+});
+
+const ActivationConflictSchema = z.strictObject({
+  providerId: z.string().min(1),
+  reason: z.string().min(1),
+});
+
+const ActivationPlanCoreSchema = z.strictObject({
+  targetProviderIds: z.array(z.string()),
+  changedProviderIds: z.array(z.string()),
+  baseProviderChanges: z.array(z.string()),
+  patch: z.strictObject({ providers: z.record(z.string(), z.unknown()) }),
+  diff: z.array(ActivationDiffEntrySchema),
+  conflicts: z.array(ActivationConflictSchema),
+  summary: z.strictObject({
+    added: z.number().int().nonnegative(),
+    updated: z.number().int().nonnegative(),
+    unchanged: z.number().int().nonnegative(),
+    conflicts: z.number().int().nonnegative(),
+  }),
+  canApply: z.boolean(),
+});
+
+const ActivationPlanPayloadSchema = z.strictObject({
+  ...ActivationPlanCoreSchema.shape,
+  resetProviderIds: z.array(z.string()),
+  activationScope: z.literal("paseo-config-provider-overrides"),
+  providerHomeRoot: z.string().min(1),
+  providerHomes: z.array(z.string()),
+  credentialsCopied: z.literal(false),
+  consentToggles: ActivationConsentTogglesSchema,
+  planHash: sha256,
+  warnings: z.array(z.string()),
+});
+
+const ActivationRollbackSchema = z.strictObject({
+  strategy: z.literal("preflight-validation-and-idempotent-patch"),
+  notes: z.array(z.string()),
+});
+
+const ActivationMutationOutcomeSchema = z.strictObject({
+  stage: z.enum(["conflict-refused", "validation-failed", "consent-refused", "homes-failed", "config-patch-failed", "completed"]),
+  homesCreated: z.boolean(),
+  configPatched: z.boolean(),
+});
+
+const ActivationApplyPayloadSchema = z.strictObject({
+  applied: z.boolean(),
+  noop: z.boolean(),
+  changedProviderIds: z.array(z.string()),
+  errors: z.array(z.string()),
+  refusalCode: z.string().nullable(),
+  plan: ActivationPlanCoreSchema,
+  rollback: ActivationRollbackSchema,
+  activationScope: z.literal("paseo-config-provider-overrides"),
+  homesCreated: z.boolean(),
+  providerHomes: z.array(z.string()),
+  credentialsCopied: z.literal(false),
+  planHash: sha256.optional(),
+  mutationOutcome: ActivationMutationOutcomeSchema,
+});
+
+export type ActivationPlanPayload = z.infer<typeof ActivationPlanPayloadSchema>;
+export type ActivationApplyPayload = z.infer<typeof ActivationApplyPayloadSchema>;
+
 const ActivationResultSchema = z.discriminatedUnion("status", [
-  z.strictObject({ status: z.literal("ok"), plan: z.record(z.string(), z.unknown()) }),
+  z.strictObject({ status: z.literal("ok"), plan: ActivationPlanPayloadSchema }),
   z.strictObject({ status: z.literal("capability_gap"), capabilityGap: SlpCapabilityGapSchema }),
   z.strictObject({ status: z.literal("error"), error: ErrorShapeSchema }),
 ]);
 
 const ActivationApplyResultSchema = z.discriminatedUnion("status", [
-  z.strictObject({ status: z.literal("ok"), result: z.record(z.string(), z.unknown()) }),
+  z.strictObject({ status: z.literal("ok"), result: ActivationApplyPayloadSchema }),
   z.strictObject({ status: z.literal("capability_gap"), capabilityGap: SlpCapabilityGapSchema }),
   z.strictObject({ status: z.literal("error"), error: ErrorShapeSchema }),
 ]);
@@ -274,7 +352,7 @@ export const slpActivationPlanRpc = defineRpc({
 
 export const slpActivationApplyRpc = defineRpc({
   name: "slp_activation_apply",
-  input: ActivationPlanInputSchema,
+  input: ActivationApplyInputSchema,
   output: ActivationApplyResultSchema,
 });
 

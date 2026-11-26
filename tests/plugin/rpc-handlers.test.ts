@@ -201,7 +201,24 @@ test("activation plan delegates to an injected module and absent activation retu
     activation: {
       async plan(input) {
         calls.push(input);
-        return { providers: [{ family: "codex", ready: true }] };
+        return {
+          targetProviderIds: [],
+          changedProviderIds: [],
+          baseProviderChanges: [],
+          patch: { providers: {} },
+          diff: [],
+          conflicts: [],
+          summary: { added: 0, updated: 0, unchanged: 0, conflicts: 0 },
+          canApply: true,
+          resetProviderIds: [],
+          activationScope: "paseo-config-provider-overrides",
+          providerHomeRoot: "C:	mp\homes",
+          providerHomes: [],
+          credentialsCopied: false,
+          consentToggles: { writeRoutingConfig: true, createHomes: false, enableProviders: false },
+          planHash: "0".repeat(64),
+          warnings: ["passthrough-marker"],
+        };
       },
       async apply() {
         return { applied: false, reason: "not used in this test" };
@@ -210,7 +227,7 @@ test("activation plan delegates to an injected module and absent activation retu
   });
   const planned = await delegated.activationPlan({ workspaceId: "workspace-1", options: { probeHomes: true } }, context);
   assert.equal(planned.status, "ok");
-  if (planned.status === "ok") assert.deepEqual(planned.plan.providers, [{ family: "codex", ready: true }]);
+  if (planned.status === "ok") assert.deepEqual(planned.plan.warnings, ["passthrough-marker"]);
   assert.equal(calls.length, 1);
 });
 

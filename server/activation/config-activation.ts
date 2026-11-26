@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { ProviderOverrideSchema } from "@getpaseo/protocol/provider-config";
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
@@ -319,6 +321,71 @@ function hasRemovedKeys(existing: unknown, desired: unknown): boolean {
   return false;
 }
 
+export interface ActivationConsentToggles {
+  writeRoutingConfig: boolean;
+  createHomes: boolean;
+  enableProviders: boolean;
+}
+
+export interface ActivationMutationSet {
+  config: { patch: unknown; resetProviderIds: string[] } | null;
+  homes: string[] | null;
+}
+
+function sortKeysDeep(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => sortKeysDeep(item));
+  }
+  if (isRecord(value)) {
+    const sorted: UnknownRecord = {};
+    for (const key of Object.keys(value).sort()) {
+      sorted[key] = sortKeysDeep(value[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export function canonicalJson(value: unknown): string {
+  return JSON.stringify(sortKeysDeep(value));
+}
+
+export function computeResetProviderIds(
+  currentConfig: unknown,
+  plan: ActivationPlan,
+  options: ActivationOptions,
+): string[] {
+  if (plan.changedProviderIds.length === 0) return [];
+  const existingProviders = providerEntries(currentConfig);
+  const catalog = buildSlpProviderCatalog({
+    homeRoot: options.homeRoot,
+    platform: options.platform ?? process.platform,
+    familyModelDefaults: options.familyModelDefaults,
+  });
+  return plan.changedProviderIds.filter((providerId) => {
+    const existing = existingProviders[providerId];
+    return existing !== undefined && hasRemovedKeys(existing, catalog[providerId]);
+  });
+}
+
+export function canonicalMutationSet(input: {
+  plan: ActivationPlan;
+  resetProviderIds: string[];
+  providerHomes: string[];
+  toggles: ActivationConsentToggles;
+}): ActivationMutationSet {
+  return {
+    config: input.toggles.writeRoutingConfig
+      ? { patch: input.plan.patch, resetProviderIds: [...input.resetProviderIds].sort() }
+      : null,
+    homes: input.toggles.createHomes ? [...input.providerHomes].sort() : null,
+  };
+}
+
+export function hashMutationSet(mutationSet: ActivationMutationSet): string {
+  return createHash("sha256").update(canonicalJson(mutationSet), "utf8").digest("hex");
+}
+
 export interface PreparedActivation {
   ok: boolean;
   noop: boolean;
@@ -368,16 +435,7 @@ export async function prepareConfigActivation(
       rollback: rollbackReport(),
     };
   }
-  const existingProviders = providerEntries(current.config);
-  const catalog = buildSlpProviderCatalog({
-    homeRoot: options.homeRoot,
-    platform: options.platform ?? process.platform,
-    familyModelDefaults: options.familyModelDefaults,
-  });
-  const resetProviderIds = plan.changedProviderIds.filter((providerId) => {
-    const existing = existingProviders[providerId];
-    return existing !== undefined && hasRemovedKeys(existing, catalog[providerId]);
-  });
+  const resetProviderIds = computeResetProviderIds(current.config, plan, options);
   return {
     ok: true,
     noop: false,
