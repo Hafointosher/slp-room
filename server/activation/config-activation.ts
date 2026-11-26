@@ -310,6 +310,15 @@ function rollbackReport() {
   };
 }
 
+function hasRemovedKeys(existing: unknown, desired: unknown): boolean {
+  if (!isRecord(existing) || !isRecord(desired)) return false;
+  for (const key of Object.keys(existing)) {
+    if (!(key in desired)) return true;
+    if (hasRemovedKeys(existing[key], desired[key])) return true;
+  }
+  return false;
+}
+
 export async function applyConfigActivation(
   api: NarrowConfigApi,
   options: ActivationOptions,
@@ -346,6 +355,22 @@ export async function applyConfigActivation(
       plan,
       rollback: rollbackReport(),
     };
+  }
+  const existingProviders = providerEntries(current.config);
+  const catalog = buildSlpProviderCatalog({
+    homeRoot: options.homeRoot,
+    platform: options.platform ?? process.platform,
+    familyModelDefaults: options.familyModelDefaults,
+  });
+  const resetProviderIds = plan.changedProviderIds.filter((providerId) => {
+    const existing = existingProviders[providerId];
+    return existing !== undefined && hasRemovedKeys(existing, catalog[providerId]);
+  });
+  if (resetProviderIds.length > 0) {
+    // The daemon config patch deep-merges records and cannot drop keys, so a shape
+    // that omits stale keys (e.g. the devin storage redirection env) only takes
+    // effect after the old entry is removed; the same patch then re-adds it whole.
+    await api.config.patch({ removeProviders: resetProviderIds });
   }
   await api.config.patch(plan.patch);
   return {

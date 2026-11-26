@@ -254,7 +254,7 @@ test("applier removes providers whose existing shape carries keys the desired sh
   const current = currentConfig();
   const catalog = buildSlpProviderCatalog({ homeRoot, platform: "win32" });
   for (const providerId of SLP_PROVIDER_IDS) {
-    current.providers[providerId] = structuredClone(catalog[providerId]) as Record<string, unknown>;
+    current.providers[providerId] = structuredClone(catalog[providerId]) as unknown as Record<string, unknown>;
   }
   for (const devinId of SLP_PROVIDER_IDS.filter((id) => id.includes("devin"))) {
     (current.providers[devinId] as Record<string, unknown>).env = {
@@ -289,7 +289,7 @@ test("applier does not remove providers when the existing shape only differs by 
   const current = currentConfig();
   const catalog = buildSlpProviderCatalog({ homeRoot, platform: "win32" });
   for (const providerId of SLP_PROVIDER_IDS) {
-    current.providers[providerId] = structuredClone(catalog[providerId]) as Record<string, unknown>;
+    current.providers[providerId] = structuredClone(catalog[providerId]) as unknown as Record<string, unknown>;
   }
   (current.providers["slp-devin-peer"] as Record<string, unknown>).label = "stale label";
   const patchCalls: unknown[] = [];
