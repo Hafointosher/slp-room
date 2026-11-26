@@ -1,3 +1,4 @@
+/// <reference lib="dom" />
 // Mock of @getpaseo/plugin/client for the browser harness.
 // Implements the activation contract server-side so the real
 // ActivationScreen component can be tested end-to-end in a browser.
