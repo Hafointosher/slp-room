@@ -15,7 +15,8 @@
     "doctor": "node scripts/doctor.mjs",
     "smoke": "node scripts/isolated-paseo.mjs smoke",
     "verify:source": "npm run typecheck && npm test",
-    "verify:live": "node scripts/verify-live.mjs"
+    "verify:live": "node scripts/verify-live.mjs",
+    "acceptance": "node scripts/acceptance.mjs"
   },
   "dependencies": {
     "zod": "^4.6.7"
