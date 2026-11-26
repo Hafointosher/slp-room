@@ -1,8 +1,12 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { ActivationScreen } from "./client/activation-screen.tsx";
+import { OverviewScreen } from "./client/overview-screen.tsx";
 import { createRoomPanel } from "./client/room-panel.tsx";
 import { requestSlpRefresh } from "./client/refresh-bus.ts";
 import { SlpSettingsScreen } from "./client/settings-screen.tsx";
+import { SlpSidebarItem, SLP_OVERVIEW_SCREEN_ID } from "./client/slp-sidebar.tsx";
+import { SlpWorkspaceBadge } from "./client/workspace-badge.tsx";
+import { parseSlpSlashArgs } from "./client/slash.ts";
 
 export default function contribute(client: PluginClientContext) {
   const openActivation = (workspaceId: string) => {
@@ -10,6 +14,35 @@ export default function contribute(client: PluginClientContext) {
   };
 
   const cleanups = [
+    client.addSidebarHeaderItem({
+      id: "slp",
+      title: "SLP",
+      Component: SlpSidebarItem,
+    }),
+    client.addWorkspaceRowBadgeItem({
+      id: "slp-room",
+      title: "Phòng SLP",
+      icon: "Network",
+      Component: SlpWorkspaceBadge,
+    }),
+    client.addScreen({
+      id: SLP_OVERVIEW_SCREEN_ID,
+      title: "SLP",
+      Component: OverviewScreen,
+    }),
+    client.addSlashCommand({
+      name: "slp",
+      description: "Mở phòng SLP cho workspace",
+      argumentHint: "[activate]",
+      context: "workspace",
+      onSubmit({ args, openPanel, openScreen, workspace }) {
+        if (parseSlpSlashArgs(args).kind === "activate") {
+          openScreen({ screenId: "slp-activation", params: { workspaceId: workspace.id } });
+          return;
+        }
+        openPanel("slp-room");
+      },
+    }),
     client.addWorkspacePanel({
       id: "slp-room",
       title: "Phòng SLP",
@@ -27,6 +60,16 @@ export default function contribute(client: PluginClientContext) {
       title: "SLP Room",
       icon: "Settings",
       Component: SlpSettingsScreen,
+    }),
+    client.addCommandCenterItem({
+      id: "slp-overview-open",
+      title: "Mở tổng quan SLP",
+      icon: "Network",
+      keywords: ["slp", "overview", "tổng quan", "supervisor", "lead", "peer"],
+      context: "global",
+      onSelect({ openScreen }) {
+        openScreen({ screenId: SLP_OVERVIEW_SCREEN_ID });
+      },
     }),
     client.addCommandCenterItem({
       id: "slp-room-open",

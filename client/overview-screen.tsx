@@ -1,0 +1,193 @@
+import { useState } from "react";
+import { Text, View } from "react-native";
+import {
+  useRpc,
+  useWorkspace,
+  useWorkspaces,
+  type PluginScreenProps,
+  type WorkspaceRef,
+} from "@getpaseo/plugin/client";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { describeRpcError, slpWorkspaceEnableRpc } from "./rpc.ts";
+// @ts-ignore
+import { useSlpGlobalStatus, type SlpWorkspaceSummary } from "./status-store.ts";
+// @ts-ignore
+import {
+  ActionButton,
+  EmptyState,
+  ErrorBox,
+  Hero,
+  LoadingState,
+  ScreenScroll,
+  Section,
+  StatusPill,
+  useUiStyles,
+  type Theme,
+  type UiStyles,
+} from "./ui-primitives.tsx";
+
+function formatLoadedAt(fetchedAt: number | null): string | null {
+  if (fetchedAt === null) return null;
+  const date = new Date(fetchedAt);
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function WorkspaceRow({
+  workspaceRef,
+  summary,
+  busy,
+  onEnable,
+  onOpen,
+  styles,
+  theme,
+}: {
+  workspaceRef: WorkspaceRef;
+  summary: SlpWorkspaceSummary | null;
+  busy: boolean;
+  onEnable(): void;
+  onOpen(): void;
+  styles: UiStyles;
+  theme: Theme;
+}) {
+  const workspace = useWorkspace(workspaceRef, (current) => ({
+    name: current.name,
+    title: current.title,
+    directory: current.directory,
+  }));
+  const deskError = summary?.desk.error ?? null;
+  const counts = summary?.desk.counts ?? null;
+  return (
+    <View style={styles.stackItem}>
+      <View style={styles.rowBetween}>
+        <Text style={styles.bodyText}>{workspace?.title ?? workspace?.name ?? "(workspace)"}</Text>
+        {summary?.enabled ? (
+          <StatusPill label="Phòng SLP" tone={deskError ? "danger" : "success"} styles={styles} theme={theme} />
+        ) : (
+          <StatusPill label="Chưa bật" tone="muted" styles={styles} theme={theme} />
+        )}
+      </View>
+      {summary?.enabled && counts ? (
+        <Text style={styles.smallText}>
+          {`Bàn: ${counts.assignments} assignment · ${counts.verdicts} verdict · seq ${summary?.desk.lastSequence ?? 0}`}
+        </Text>
+      ) : null}
+      {deskError ? <Text style={styles.smallText}>{deskError.message}</Text> : null}
+      <View style={styles.row}>
+        <ActionButton label="Mở workspace" kind="secondary" onPress={onOpen} styles={styles} theme={theme} />
+        {!summary?.enabled ? (
+          <ActionButton label="Bật SLP" onPress={onEnable} pending={busy} styles={styles} theme={theme} />
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
+export function OverviewScreen({ theme, layout, navigation }: PluginScreenProps) {
+  const styles = useUiStyles(theme, layout.compact);
+  const { state, invalidate } = useSlpGlobalStatus();
+  const workspaceRefs = useWorkspaces();
+  const callEnable = useRpc(slpWorkspaceEnableRpc);
+  const [pendingId, setPendingId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const activation = state.data?.activation ?? null;
+  const summaries = state.data?.workspaces ?? [];
+  const enabledCount = summaries.filter((entry) => entry.enabled).length;
+  const loadedAt = formatLoadedAt(state.fetchedAt);
+
+  const enableWorkspace = async (workspaceId: string) => {
+    setPendingId(workspaceId);
+    setActionError(null);
+    try {
+      const result = await callEnable({ workspaceId });
+      if (result.status === "error") {
+        setActionError(result.warnings[0] ?? "Bật SLP thất bại");
+      }
+      invalidate();
+    } catch (error) {
+      setActionError(describeRpcError(error, "slp_workspace_enable").message);
+    } finally {
+      setPendingId(null);
+    }
+  };
+
+  return (
+    <ScreenScroll styles={styles}>
+      <Hero title="SLP" styles={styles}>
+        Giám sát và điều phối các phòng SLP trên host này.
+      </Hero>
+
+      {state.status === "error" ? (
+        <ErrorBox
+          title="Không tải được trạng thái SLP"
+          message={describeRpcError(state.error, "slp_status").message}
+          styles={styles}
+        />
+      ) : null}
+      {actionError ? <ErrorBox title="Thao tác thất bại" message={actionError} styles={styles} /> : null}
+
+      <Section
+        title="Kích hoạt"
+        description="Thiết lập provider một lần cho plugin (homes, quyền, môi trường vai trò)."
+        styles={styles}
+      >
+        <View style={styles.row}>
+          <StatusPill
+            label={activation?.available ? "Đang bật" : "Chưa kích hoạt"}
+            tone={activation?.available ? "success" : "warning"}
+            styles={styles}
+            theme={theme}
+          />
+          <Text style={styles.smallText}>
+            {`${enabledCount} workspace có phòng`}
+            {loadedAt ? ` · tải lúc ${loadedAt}` : ""}
+          </Text>
+        </View>
+        {activation?.reason ? <Text style={styles.mutedText}>{activation.reason}</Text> : null}
+        <Text style={styles.mutedText}>
+          Chưa kích hoạt? Chạy “Kích hoạt SLP cho workspace” trong Command Center (Ctrl+K).
+        </Text>
+      </Section>
+
+      <Section
+        title="Workspaces"
+        description="Bật SLP để tạo bàn làm việc (desk) cho một workspace."
+        trailing={
+          <ActionButton
+            label="Làm mới"
+            kind="secondary"
+            onPress={invalidate}
+            styles={styles}
+            theme={theme}
+          />
+        }
+        styles={styles}
+      >
+        {state.status === "loading" && workspaceRefs.length === 0 ? (
+          <LoadingState label="Đang tải trạng thái…" styles={styles} />
+        ) : workspaceRefs.length === 0 ? (
+          <EmptyState
+            title="Chưa có workspace nào"
+            detail="Tạo workspace trong Paseo rồi quay lại đây để bật SLP."
+            styles={styles}
+          />
+        ) : (
+          workspaceRefs.map((ref) => (
+            <WorkspaceRow
+              key={ref.id}
+              workspaceRef={ref}
+              summary={summaries.find((entry) => entry.workspace.workspaceId === ref.id) ?? null}
+              busy={pendingId === ref.id}
+              onEnable={() => void enableWorkspace(ref.id)}
+              onOpen={() => navigation?.openWorkspace({ workspaceId: ref.id })}
+              styles={styles}
+              theme={theme}
+            />
+          ))
+        )}
+      </Section>
+    </ScreenScroll>
+  );
+}
