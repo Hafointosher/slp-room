@@ -22,3 +22,5 @@
 - Navigation recipe: `ctrl+k` opens the command palette → type query via single-key `press` combos → `tab` cycles scope tabs (All/Workspaces/Files/Actions) → `return` selects.
 - Vietnamese IME/telex is active in palette input: `ee`→`ế`, so "peer" becomes "pế" and "refresh" becomes "rếh". Prefer queries without double vowels ("lead", "activation", "slp").
 - Minimized windows return an empty Chromium a11y tree — restore first, snapshot after.
+- A plugin reload can wedge the app's plugin surface into a black empty webview (a11y alive, zero text nodes, window title keeps the panel name). Recovery: close Paseo.exe and relaunch `AppData\Local\Programs\Paseo\Paseo.exe` — the daemon, plugins and agents are separate processes and unaffected. Use `desktop_focus_window` before `desktop_press` when SendInput reports a background target.
+- `.tsx` files cannot load under `node --test` (ERR_UNKNOWN_FILE_EXTENSION) — keep testable logic in `.ts` modules (status-store, slash parser) and test those.
