@@ -216,7 +216,7 @@ export function createSlpDeskTools(options: SlpDeskToolsOptions): AgentToolDefin
           let assignment = null;
           if (input.assignmentId !== undefined) {
             assignment = await (await store(prepared.cwd)).updateAssignment(prepared.trusted.actor, input.assignmentId, {
-              owner: { agentId: peer.agentId, role: "peer" },
+              owner: { agentId: peer.seatId, role: "peer" },
               status: "in_progress",
             });
           }

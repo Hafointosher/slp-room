@@ -163,6 +163,29 @@ test("lead can create and update an assignment in a workspace path with spaces",
   assert.equal((structured(updated).assignment as Record<string, unknown>).status, "in_progress");
 });
 
+test("peer assignment binds ownership to the launched peer seat id rather than the transient agent id", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const deskRuntime = new DeskRuntime({ clock: makeIsoClock(), idFactory: makeIdFactory() });
+  t.after(async () => deskRuntime.closeAll());
+  const launchedSeatId = "peer-seat-launched-1";
+  const roomRuntime = {
+    findRoomForWorkspace: async () => ({ roomId: "room-1" }),
+    launchPeer: async () => ({ seatId: launchedSeatId, role: "peer", action: "launched", agentId: "transient-agent-1" }),
+  };
+  const tools = createSlpDeskTools({
+    deskRuntime,
+    roomRuntime: roomRuntime as never,
+    workspaceCwdForAgent: async (agent) => agent.cwd,
+  });
+  const lead = agentFor(cwd, "lead");
+  const created = await executeTool(tools, "slp_assignment_create", assignmentInput("seat-lead-1"), lead);
+  const assignment = structured(created).assignment as Record<string, unknown>;
+  const assigned = await executeTool(tools, "slp_peer_assign", { roomId: "room-1", title: "peer outcome", assignmentId: assignment.id }, lead);
+  assert.equal(assigned.isError, false);
+  const updated = structured(assigned).assignment as Record<string, unknown>;
+  assert.deepEqual(updated.owner, { agentId: launchedSeatId, role: "peer" });
+});
+
 test("peer ownership is derived from slp/seatId and cannot be supplied in tool input", async (t) => {
   const cwd = await makeTempWorkspace(t);
   const { tools } = await makeTools(t, cwd);
