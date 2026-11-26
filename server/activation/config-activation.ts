@@ -226,15 +226,17 @@ function validateProviderOverride(value: UnknownRecord, providerId: string, erro
   }
   if (!isRecord(value.env)) {
     errors.push(`providers.${providerId}.env must contain the isolated home overlay`);
+  } else if (parsedId.family === "devin") {
+    if (value.env.DEVIN_SESSIONS_DIR !== undefined || value.env.APPDATA !== undefined) {
+      errors.push(`providers.${providerId}.env must not redirect devin session storage (breaks resume: the CLI resolves its store inconsistently)`);
+    }
   } else {
     const expectedEnvKey =
       parsedId.family === "codex"
         ? "CODEX_HOME"
         : parsedId.family === "claude"
           ? "CLAUDE_CONFIG_DIR"
-          : parsedId.family === "grok"
-            ? "GROK_HOME"
-            : "DEVIN_SESSIONS_DIR";
+          : "GROK_HOME";
     if (typeof value.env[expectedEnvKey] !== "string" || value.env[expectedEnvKey].length === 0) {
       errors.push(`providers.${providerId}.env.${expectedEnvKey} must be a non-empty string`);
     }

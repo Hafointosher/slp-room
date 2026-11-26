@@ -119,10 +119,8 @@ function isolationFor(
         capabilityGap(
           family,
           "devin-home-isolation-partial",
-          platform === "win32"
-            ? "Devin receives APPDATA redirection and DEVIN_SESSIONS_DIR on Windows, but this is a partial best-effort overlay rather than a verified vendor isolation contract."
-            : "Devin receives DEVIN_SESSIONS_DIR only outside Windows; APPDATA redirection is unavailable and vendor isolation remains unverified.",
-          "Probe the Devin CLI in a disposable home and record every canonical or redirected state write before relying on isolation.",
+          "Devin session storage cannot be redirected: the CLI resolves its canonical per-user store inconsistently when DEVIN_SESSIONS_DIR or APPDATA are overridden, and sessions created in the canonical store become invisible to resume. Seats share the machine-global devin session store and rely on per-session keying instead.",
+          "Re-probe store resolution whenever the devin CLI version changes; revisit isolation only if the vendor documents a supported sessions-dir override.",
         ),
       ],
     };
@@ -150,11 +148,6 @@ export function buildIsolatedHomePlan(input: IsolatedHomeInput): IsolatedHomePla
     env.CLAUDE_CONFIG_DIR = homePath;
   } else if (input.family === "grok") {
     env.GROK_HOME = homePath;
-  } else {
-    if (platform === "win32") {
-      env.APPDATA = paths.join(homePath, "AppData", "Roaming");
-    }
-    env.DEVIN_SESSIONS_DIR = paths.join(homePath, "sessions");
   }
 
   return {
