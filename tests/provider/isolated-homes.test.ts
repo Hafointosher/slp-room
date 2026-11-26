@@ -90,7 +90,7 @@ test("Grok exposes GROK_HOME but is explicitly degraded because canonical writes
   assert.match(plan.isolation.capabilityGaps[0]!.summary, /canonical home/i);
 });
 
-test("Devin uses Windows APPDATA redirection plus a sessions dir but never claims strong isolation", () => {
+test("Devin never redirects session storage because divergent store resolution breaks resume", () => {
   const plan = buildIsolatedHomePlan({
     family: "devin",
     role: "supervisor",
@@ -98,8 +98,9 @@ test("Devin uses Windows APPDATA redirection plus a sessions dir but never claim
     platform: "win32",
   });
 
-  assert.equal(plan.env.APPDATA, join(plan.homePath, "AppData", "Roaming"));
-  assert.equal(plan.env.DEVIN_SESSIONS_DIR, join(plan.homePath, "sessions"));
+  assert.equal(plan.env.APPDATA, undefined);
+  assert.equal(plan.env.DEVIN_SESSIONS_DIR, undefined);
+  assert.deepEqual(plan.env, {});
   assert.equal(plan.isolation.confidence, "degraded");
   assert.equal(plan.isolation.level, "partial");
   assert.equal(plan.isolation.needsValidation, true);
@@ -110,7 +111,7 @@ test("Devin uses Windows APPDATA redirection plus a sessions dir but never claim
   assert.doesNotMatch(JSON.stringify(plan.isolation), /strong isolation/i);
 });
 
-test("Devin does not redirect APPDATA off Windows and reports the reduced overlay explicitly", () => {
+test("Devin does not redirect session storage on any platform", () => {
   const plan = buildIsolatedHomePlan({
     family: "devin",
     role: "peer",
@@ -119,7 +120,8 @@ test("Devin does not redirect APPDATA off Windows and reports the reduced overla
   });
 
   assert.equal(plan.env.APPDATA, undefined);
-  assert.equal(plan.env.DEVIN_SESSIONS_DIR, posix.join(plan.homePath, "sessions"));
+  assert.equal(plan.env.DEVIN_SESSIONS_DIR, undefined);
+  assert.deepEqual(plan.env, {});
   assert.equal(plan.isolation.confidence, "degraded");
   assert.equal(plan.isolation.level, "partial");
   assert.equal(plan.isolation.needsValidation, true);
