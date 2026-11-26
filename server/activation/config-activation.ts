@@ -319,40 +319,52 @@ function hasRemovedKeys(existing: unknown, desired: unknown): boolean {
   return false;
 }
 
-export async function applyConfigActivation(
+export interface PreparedActivation {
+  ok: boolean;
+  noop: boolean;
+  errors: string[];
+  plan: ActivationPlan;
+  resetProviderIds: string[];
+  rollback: {
+    strategy: "preflight-validation-and-idempotent-patch";
+    notes: string[];
+  };
+}
+
+export async function prepareConfigActivation(
   api: NarrowConfigApi,
   options: ActivationOptions,
-): Promise<ActivationApplyResult> {
+): Promise<PreparedActivation> {
   const current = await api.config.get();
   const plan = planConfigActivation(current.config, options);
   if (!plan.canApply) {
     return {
-      applied: false,
+      ok: false,
       noop: false,
-      changedProviderIds: [],
       errors: plan.conflicts.map((conflict) => conflict.reason),
       plan,
+      resetProviderIds: [],
       rollback: rollbackReport(),
     };
   }
   const validation = validateActivationPatch(plan.patch);
   if (!validation.ok) {
     return {
-      applied: false,
+      ok: false,
       noop: false,
-      changedProviderIds: [],
       errors: validation.errors,
       plan,
+      resetProviderIds: [],
       rollback: rollbackReport(),
     };
   }
   if (plan.changedProviderIds.length === 0) {
     return {
-      applied: false,
+      ok: true,
       noop: true,
-      changedProviderIds: [],
       errors: [],
       plan,
+      resetProviderIds: [],
       rollback: rollbackReport(),
     };
   }
@@ -366,19 +378,49 @@ export async function applyConfigActivation(
     const existing = existingProviders[providerId];
     return existing !== undefined && hasRemovedKeys(existing, catalog[providerId]);
   });
-  if (resetProviderIds.length > 0) {
+  return {
+    ok: true,
+    noop: false,
+    errors: [],
+    plan,
+    resetProviderIds,
+    rollback: rollbackReport(),
+  };
+}
+
+export async function commitConfigActivation(api: NarrowConfigApi, prepared: PreparedActivation): Promise<void> {
+  if (!prepared.ok || prepared.noop) return;
+  if (prepared.resetProviderIds.length > 0) {
     // The daemon config patch deep-merges records and cannot drop keys, so a shape
     // that omits stale keys (e.g. the devin storage redirection env) only takes
     // effect after the old entry is removed; the same patch then re-adds it whole.
-    await api.config.patch({ removeProviders: resetProviderIds });
+    await api.config.patch({ removeProviders: prepared.resetProviderIds });
   }
-  await api.config.patch(plan.patch);
+  await api.config.patch(prepared.plan.patch);
+}
+
+export async function applyConfigActivation(
+  api: NarrowConfigApi,
+  options: ActivationOptions,
+): Promise<ActivationApplyResult> {
+  const prepared = await prepareConfigActivation(api, options);
+  if (!prepared.ok || prepared.noop) {
+    return {
+      applied: false,
+      noop: prepared.noop,
+      changedProviderIds: [],
+      errors: prepared.errors,
+      plan: prepared.plan,
+      rollback: prepared.rollback,
+    };
+  }
+  await commitConfigActivation(api, prepared);
   return {
     applied: true,
     noop: false,
-    changedProviderIds: [...plan.changedProviderIds],
+    changedProviderIds: [...prepared.plan.changedProviderIds],
     errors: [],
-    plan,
-    rollback: rollbackReport(),
+    plan: prepared.plan,
+    rollback: prepared.rollback,
   };
 }

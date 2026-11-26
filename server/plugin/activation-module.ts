@@ -1,8 +1,10 @@
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import {
-  applyConfigActivation,
+  commitConfigActivation,
   planConfigActivation,
+  prepareConfigActivation,
   type NarrowConfigApi,
+  type PreparedActivation,
 } from "../activation/config-activation.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { buildIsolatedHomePlan, defaultProviderHomeRoot, prepareIsolatedProviderHome } from "../provider/isolated-homes.ts";
@@ -13,6 +15,10 @@ import type { SlpActivationModule } from "./rpc-handlers.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function configApiFrom(input: Record<string, unknown>): NarrowConfigApi {
@@ -31,38 +37,56 @@ function consentFrom(input: Record<string, unknown>): Record<string, unknown> {
   return isRecord(input.consent) ? input.consent : {};
 }
 
-function activationOptions(input: Record<string, unknown>) {
-  const consent = consentFrom(input);
-  if (consent.copyAuth === true) {
-    throw new Error("copy-auth activation is unsupported: slp-room never copies credential material");
-  }
-  return {
-    homeRoot: defaultProviderHomeRoot(),
-    enableBaseCodexClaude: consent.enableProviders === true,
-  };
+export type MutationStage =
+  | "conflict-refused"
+  | "validation-failed"
+  | "homes-failed"
+  | "config-patch-failed"
+  | "completed";
+
+export interface MutationOutcome {
+  stage: MutationStage;
+  homesCreated: boolean;
+  configPatched: boolean;
 }
 
-
-async function createProviderHomesWhenConsented(input: Record<string, unknown>): Promise<{ created: boolean; homes: string[] }> {
-  if (consentFrom(input).createHomes !== true) {
-    return { created: false, homes: [] };
-  }
-  const root = defaultProviderHomeRoot();
-  const homes: string[] = [];
-  for (const providerId of SLP_PROVIDER_IDS) {
-    const parsed = parseSlpProviderId(providerId);
-    if (parsed === null) continue;
-    const plan = await prepareIsolatedProviderHome({ family: parsed.family, role: parsed.role, root });
-    homes.push(plan.homePath);
-  }
-  return { created: true, homes };
+function mutationOutcome(stage: MutationStage, homesCreated: boolean, configPatched: boolean): MutationOutcome {
+  return { stage, homesCreated, configPatched };
 }
 
-function asRecord(value: unknown): Record<string, unknown> {
-  return value as Record<string, unknown>;
+function refusalStage(prepared: PreparedActivation): MutationStage {
+  return prepared.plan.conflicts.length > 0 ? "conflict-refused" : "validation-failed";
 }
 
-export function createConfigActivationModule(): SlpActivationModule {
+export function createConfigActivationModule(overrides: { homeRoot?: string } = {}): SlpActivationModule {
+  const homeRoot = overrides.homeRoot ?? defaultProviderHomeRoot();
+
+  function activationOptions(input: Record<string, unknown>) {
+    const consent = consentFrom(input);
+    if (consent.copyAuth === true) {
+      throw new Error("copy-auth activation is unsupported: slp-room never copies credential material");
+    }
+    return {
+      homeRoot,
+      enableBaseCodexClaude: consent.enableProviders === true,
+    };
+  }
+
+  async function createProviderHomes(): Promise<{ created: boolean; homes: string[] }> {
+    const homes: string[] = [];
+    for (const providerId of SLP_PROVIDER_IDS) {
+      const parsed = parseSlpProviderId(providerId);
+      if (parsed === null) continue;
+      const plan = await prepareIsolatedProviderHome({ family: parsed.family, role: parsed.role, root: homeRoot });
+      homes.push(plan.homePath);
+    }
+    return { created: true, homes };
+  }
+
+  function asRecord(value: unknown): Record<string, unknown> {
+    return value as Record<string, unknown>;
+  }
+
   return {
     async plan(input) {
       const api = configApiFrom(input);
@@ -75,14 +99,14 @@ export function createConfigActivationModule(): SlpActivationModule {
               const parsed = parseSlpProviderId(providerId);
               return parsed === null
                 ? providerId
-                : buildIsolatedHomePlan({ family: parsed.family, role: parsed.role, root: defaultProviderHomeRoot() }).homePath;
+                : buildIsolatedHomePlan({ family: parsed.family, role: parsed.role, root: homeRoot }).homePath;
             }),
           }
         : { created: false, homes: [] };
       return asRecord({
         ...plan,
         activationScope: "paseo-config-provider-overrides",
-        providerHomeRoot: defaultProviderHomeRoot(),
+        providerHomeRoot: homeRoot,
         homesCreated: homePlan.created,
         providerHomes: homePlan.homes,
         credentialsCopied: false,
@@ -94,14 +118,81 @@ export function createConfigActivationModule(): SlpActivationModule {
 
     async apply(input) {
       const api = configApiFrom(input);
-      const homes = await createProviderHomesWhenConsented(input);
-      const result = await applyConfigActivation(api, activationOptions(input));
+      const options = activationOptions(input);
+      const prepared = await prepareConfigActivation(api, options);
+      if (!prepared.ok) {
+        return asRecord({
+          applied: false,
+          noop: false,
+          changedProviderIds: [],
+          errors: prepared.errors,
+          plan: prepared.plan,
+          rollback: prepared.rollback,
+          activationScope: "paseo-config-provider-overrides",
+          homesCreated: false,
+          providerHomes: [],
+          credentialsCopied: false,
+          mutationOutcome: mutationOutcome(refusalStage(prepared), false, false),
+        });
+      }
+
+      // The plan and patch are fully validated before any mutation. Homes are created
+      // before the config patch because empty directories are inert while a dangling
+      // provider entry is active; both halves are idempotent so a retry converges.
+      let homes: string[] = [];
+      let homesCreated = false;
+      if (consentFrom(input).createHomes === true) {
+        try {
+          const created = await createProviderHomes();
+          homes = created.homes;
+          homesCreated = created.created;
+        } catch (error) {
+          return asRecord({
+            applied: false,
+            noop: false,
+            changedProviderIds: [],
+            errors: [`provider home creation failed: ${errorMessage(error)}`],
+            plan: prepared.plan,
+            rollback: prepared.rollback,
+            activationScope: "paseo-config-provider-overrides",
+            homesCreated: false,
+            providerHomes: homes,
+            credentialsCopied: false,
+            mutationOutcome: mutationOutcome("homes-failed", false, false),
+          });
+        }
+      }
+
+      try {
+        await commitConfigActivation(api, prepared);
+      } catch (error) {
+        return asRecord({
+          applied: false,
+          noop: false,
+          changedProviderIds: [],
+          errors: [`config patch failed after provider homes were prepared: ${errorMessage(error)}`],
+          plan: prepared.plan,
+          rollback: prepared.rollback,
+          activationScope: "paseo-config-provider-overrides",
+          homesCreated,
+          providerHomes: homes,
+          credentialsCopied: false,
+          mutationOutcome: mutationOutcome("config-patch-failed", homesCreated, false),
+        });
+      }
+
       return asRecord({
-        ...result,
+        applied: !prepared.noop,
+        noop: prepared.noop,
+        changedProviderIds: prepared.noop ? [] : [...prepared.plan.changedProviderIds],
+        errors: [],
+        plan: prepared.plan,
+        rollback: prepared.rollback,
         activationScope: "paseo-config-provider-overrides",
-        homesCreated: homes.created,
-        providerHomes: homes.homes,
+        homesCreated,
+        providerHomes: homes,
         credentialsCopied: false,
+        mutationOutcome: mutationOutcome("completed", homesCreated, !prepared.noop),
       });
     },
   };
