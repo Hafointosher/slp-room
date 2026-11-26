@@ -13,7 +13,7 @@
 
 ## Production Paseo on this machine
 - Daemon home `C:\Users\Hafo Creative\.paseo`, listen `127.0.0.1:6767`, version 0.17.4.
-- Isolated provider homes under `.paseo-slp/provider-homes/` also isolate Python user-site packages per role home.
+- Devin session storage CANNOT be redirected (DEVIN_SESSIONS_DIR/APPDATA): the CLI resolves its canonical per-user store inconsistently and resume breaks with "Session not found". Python tooling in seats uses the real user-site (pytest is installed there).
 - Live E2E evidence fixture: `%TEMP%/slp-prod-e2e-fMm0Qm` (kept as evidence bundle; `evidence-ui/` holds app screenshots).
 
 ## Driving the Paseo app with agent-desktop (headless MCP)

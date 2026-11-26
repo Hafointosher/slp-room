@@ -1,28 +1,29 @@
 {
   "name": "slp-room",
   "version": "0.1.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Windows-first Supervisor-Lead-Peer room plugin for Paseo with durable desk state, isolated provider homes, event-driven attention, review evidence, merge queue and gate runner.",
+  "type": "module",
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=22.6.0"
+  },
   "scripts": {
     "test": "node --test --experimental-strip-types \"server/**/*.test.ts\" \"shared/**/*.test.ts\" \"tests/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm test"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "type": "module",
-  "private": "true",
   "dependencies": {
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@getpaseo/plugin": "^0.17.4",
-    "@tanstack/react-query": "^5.108.4",
     "@types/node": "^24.10.1",
     "@types/react": "~19.2.0",
     "react": "^19.1.0",
     "react-native": "^0.81.5",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "@getpaseo/client": "^0.17.4",
+    "@getpaseo/protocol": "^0.17.4"
   }
 }
