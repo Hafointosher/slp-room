@@ -28,7 +28,7 @@ function openRequest(overrides: Partial<PluginSessionOpenRequest> = {}): PluginS
     agentId: "agent-1",
     workspaceId: "workspace-1",
     provider: "slp-codex-peer",
-    cwd: "C:\\Users\\Hafo Creative\\demo repo",
+    cwd: "C:\\Users\\Test User\\demo repo",
     reason: "create",
     purpose: "interactive",
     title: "Peer",
@@ -49,7 +49,7 @@ function hookAgent(overrides: Partial<PluginHookAgent> = {}): PluginHookAgent {
     workspaceId: "workspace-1",
     parentAgentId: null,
     provider: "slp-codex-peer",
-    cwd: "C:\\Users\\Hafo Creative\\demo repo",
+    cwd: "C:\\Users\\Test User\\demo repo",
     title: "Peer",
     background: false,
     metadata: {},
@@ -60,7 +60,7 @@ function hookAgent(overrides: Partial<PluginHookAgent> = {}): PluginHookAgent {
 test("agent.create.before injects trusted SLP metadata without touching cwd, workspace, config, env, or unrelated metadata", () => {
   const config = {
     provider: "slp-claude-lead",
-    cwd: "C:\\Users\\Hafo Creative\\demo repo",
+    cwd: "C:\\Users\\Test User\\demo repo",
     model: "claude-sonnet-5-5",
     providerOptions: { preserve: true },
   };

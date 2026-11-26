@@ -11,7 +11,7 @@ import {
   buildSlpProviderCatalog,
 } from "../../server/provider/catalog.ts";
 
-const homeRoot = "C:\\Users\\Hafo Creative\\.paseo-slp\\provider-homes";
+const homeRoot = "C:\\Users\\Test User\\.paseo-slp\\provider-homes";
 
 test("catalog emits exactly sixteen deterministic role provider entries", () => {
   const options = { homeRoot, platform: "win32" } as const;

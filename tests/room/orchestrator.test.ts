@@ -30,7 +30,7 @@ async function setup(t: test.TestContext) {
 
 const startInput = {
   workspaceId: "ws-1",
-  cwd: "C:/Users/Hafo Creative/demo repo",
+  cwd: "C:/Users/Test User/demo repo",
 };
 
 test("first start launches exactly the core seats: supervisor, lead, watcher - never peers", async (t) => {
@@ -61,7 +61,7 @@ test("launch requests carry workspace, cwd, role provider id and pass-through en
   await orchestrator.startRoom({ ...startInput, env: { CODEX_HOME: "C:/isolated/home" } });
   for (const request of launcher.requests) {
     assert.equal(request.workspaceId, "ws-1");
-    assert.equal(request.cwd, "C:/Users/Hafo Creative/demo repo");
+    assert.equal(request.cwd, "C:/Users/Test User/demo repo");
     const role = request.metadata["slp/role"];
     assert.equal(request.provider, `slp-devin-${role}`);
     assert.equal(request.env?.CODEX_HOME, "C:/isolated/home");

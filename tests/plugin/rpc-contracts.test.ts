@@ -43,7 +43,7 @@ test("all required RPC contracts are exported with valid Paseo method names", ()
 
 test("workspace selector inputs are strict and require at least one authoritative selector", () => {
   assert.equal(slpWorkspaceEnableRpc.input.safeParse({ workspaceId: "workspace-1" }).success, true);
-  assert.equal(slpWorkspaceEnableRpc.input.safeParse({ workspaceCwd: "C:\\Users\\Hafo Creative\\demo repo" }).success, true);
+  assert.equal(slpWorkspaceEnableRpc.input.safeParse({ workspaceCwd: "C:\\Users\\Test User\\demo repo" }).success, true);
   assert.equal(slpWorkspaceEnableRpc.input.safeParse({}).success, false);
   assert.equal(slpWorkspaceEnableRpc.input.safeParse({ workspaceId: "workspace-1", extra: true }).success, false);
   assert.equal(slpWorkspaceDisableRpc.input.safeParse({ workspaceId: "workspace-1", extra: true }).success, false);
@@ -136,7 +136,7 @@ test("merge queue and gate contracts are strict, bounded, and expose no auto-mer
     false,
   );
   const gateInput = slpMergeGateRunRpc.input.safeParse({
-    workspaceCwd: "C:\\Users\\Hafo Creative\\demo repo",
+    workspaceCwd: "C:\\Users\\Test User\\demo repo",
     command: { type: "shell", command: "npm run check", shell: "powershell" },
     timeoutMs: 60_000,
   });
@@ -145,16 +145,16 @@ test("merge queue and gate contracts are strict, bounded, and expose no auto-mer
     status: "completed",
     workspace: {
       workspaceId: null,
-      cwd: "C:\\Users\\Hafo Creative\\demo repo",
+      cwd: "C:\\Users\\Test User\\demo repo",
       key: "workspace-v1:" + "0".repeat(64),
     },
     commandSource: "explicit-input",
-    evidencePath: "C:\\Users\\Hafo Creative\\demo repo\\.paseo-slp\\desk\\integrations\\gate-evidence\\gate.json",
+    evidencePath: "C:\\Users\\Test User\\demo repo\\.paseo-slp\\desk\\integrations\\gate-evidence\\gate.json",
     evidence: {
       schemaVersion: 1,
       outcome: "green",
       invocation: { mode: "argv", argv: ["node", "--version"], commandHash: "a".repeat(64) },
-      cwd: "C:\\Users\\Hafo Creative\\demo repo",
+      cwd: "C:\\Users\\Test User\\demo repo",
       exitCode: 0,
       durationMs: 1,
       stdout: {

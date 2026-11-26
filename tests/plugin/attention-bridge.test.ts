@@ -163,8 +163,11 @@ test("Windows 8.3 short paths and long paths resolve to the same bridge entry", 
   const { realpathSync, mkdirSync, writeFileSync } = await import("node:fs");
   const { join } = await import("node:path");
   const { cwd, bridge } = await setup(t);
-  const shortCwd = cwd.replace(/Hafo Creative/i, "HAFOCR~1");
-  if (!shortCwd.includes("HAFOCR~1")) {
+  const profileBase = (process.env.USERPROFILE ?? "").split(/[\\/]/).pop() ?? "";
+  const shortBase = `${profileBase.replace(/[^A-Za-z0-9]/g, "").slice(0, 6).toUpperCase()}~1`;
+  const escapedBase = profileBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const shortCwd = profileBase.length > 0 ? cwd.replace(new RegExp(escapedBase, "i"), shortBase) : cwd;
+  if (!shortCwd.includes(shortBase) || shortBase.length <= 1 || profileBase.replace(/[^A-Za-z0-9]/g, "").length <= 6) {
     t.skip("temp directory is not under an 8.3-shortenable user profile path");
     return;
   }

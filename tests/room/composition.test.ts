@@ -25,7 +25,7 @@ test("composition: room seats drive attention routing through injected interface
 
   const started = await orchestrator.startRoom({
     workspaceId: "ws-1",
-    cwd: "C:/Users/Hafo Creative/demo repo",
+    cwd: "C:/Users/Test User/demo repo",
   });
   assert.equal(started.seats.every((seat) => seat.action === "launched"), true);
 
@@ -78,7 +78,7 @@ test("composition: room seats drive attention routing through injected interface
 
   // watcher seat dies: liveness check records it, no automatic replacement
   liveness.answers.set(watcherAgentId, "dead");
-  const restarted = await orchestrator.startRoom({ workspaceId: "ws-1", cwd: "C:/Users/Hafo Creative/demo repo" });
+  const restarted = await orchestrator.startRoom({ workspaceId: "ws-1", cwd: "C:/Users/Test User/demo repo" });
   assert.equal(restarted.seats.find((seat) => seat.role === "watcher")?.action, "dead-recorded");
   latestRoom = await orchestrator.getRoom(started.roomId);
   assert.equal(latestRoom?.seats.watcher?.status, "dead");

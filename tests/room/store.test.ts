@@ -25,7 +25,7 @@ function sampleRoom(roomId = "room-1"): RoomState {
     schemaVersion: ROOM_SCHEMA_VERSION,
     roomId,
     workspaceId: "ws-1",
-    cwd: "C:/Users/Hafo Creative/demo repo",
+    cwd: "C:/Users/Test User/demo repo",
     providerFamily: "devin" as const,
     model: "swe-2-1-medium",
     thinkingOption: "max",

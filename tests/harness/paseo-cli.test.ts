@@ -23,7 +23,7 @@ async function makeTempDir(t: TestContext, prefix: string): Promise<string> {
 }
 
 test("Windows .cmd command construction quotes a batch path and every argv item", () => {
-  const shim = "C:/Users/Hafo Creative/.local/bin/paseo.cmd";
+  const shim = "C:/Users/Test User/.local/bin/paseo.cmd";
   const home = "C:/Temp Root/paseo-home";
   const command = buildWindowsCmdBatchCommand(shim, [
     "--json",
@@ -38,7 +38,7 @@ test("Windows .cmd command construction quotes a batch path and every argv item"
 
   assert.equal(
     command,
-    '""C:/Users/Hafo Creative/.local/bin/paseo.cmd" "--json" "daemon" "config" "set" "daemon.listen" "127.0.0.1:45678" "--home" "C:/Temp Root/paseo-home""',
+    '""C:/Users/Test User/.local/bin/paseo.cmd" "--json" "daemon" "config" "set" "daemon.listen" "127.0.0.1:45678" "--home" "C:/Temp Root/paseo-home""',
   );
 });
 

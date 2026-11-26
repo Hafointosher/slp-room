@@ -9,8 +9,10 @@ import {
   planConfigActivation,
   validateActivationPatch,
 } from "../../server/activation/config-activation.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { buildSlpProviderCatalog } from "../../server/provider/catalog.ts";
 
-const homeRoot = "C:\\Users\\Hafo Creative\\.paseo-slp\\provider-homes";
+const homeRoot = "C:\\Users\\Test User\\.paseo-slp\\provider-homes";
 
 function currentConfig(): {
   version: number;
@@ -246,4 +248,64 @@ test("unchanged activation is a no-op and does not write", async () => {
   assert.equal(result.applied, false);
   assert.equal(result.noop, true);
   assert.deepEqual(result.changedProviderIds, []);
+});
+
+test("applier removes providers whose existing shape carries keys the desired shape omits, before re-adding them", async () => {
+  const current = currentConfig();
+  const catalog = buildSlpProviderCatalog({ homeRoot, platform: "win32" });
+  for (const providerId of SLP_PROVIDER_IDS) {
+    current.providers[providerId] = structuredClone(catalog[providerId]) as Record<string, unknown>;
+  }
+  for (const devinId of SLP_PROVIDER_IDS.filter((id) => id.includes("devin"))) {
+    (current.providers[devinId] as Record<string, unknown>).env = {
+      APPDATA: "C:\stale\appdata",
+      DEVIN_SESSIONS_DIR: "C:\stale\sessions",
+    };
+  }
+  const patchCalls: unknown[] = [];
+  const api = {
+    config: {
+      async get() {
+        return { requestId: "get-1", config: current };
+      },
+      async patch(patch: unknown) {
+        patchCalls.push(patch);
+        return { requestId: "patch-1", config: current };
+      },
+    },
+  };
+
+  const result = await applyConfigActivation(api, { homeRoot, platform: "win32" });
+
+  assert.equal(result.applied, true);
+  assert.equal(patchCalls.length, 2);
+  assert.deepEqual(patchCalls[0], {
+    removeProviders: ["slp-devin-supervisor", "slp-devin-lead", "slp-devin-peer", "slp-devin-watcher"],
+  });
+  assert.deepEqual(patchCalls[1], result.plan.patch);
+});
+
+test("applier does not remove providers when the existing shape only differs by changed values", async () => {
+  const current = currentConfig();
+  const catalog = buildSlpProviderCatalog({ homeRoot, platform: "win32" });
+  for (const providerId of SLP_PROVIDER_IDS) {
+    current.providers[providerId] = structuredClone(catalog[providerId]) as Record<string, unknown>;
+  }
+  (current.providers["slp-devin-peer"] as Record<string, unknown>).label = "stale label";
+  const patchCalls: unknown[] = [];
+  const api = {
+    config: {
+      async get() {
+        return { requestId: "get-1", config: current };
+      },
+      async patch(patch: unknown) {
+        patchCalls.push(patch);
+        return { requestId: "patch-1", config: current };
+      },
+    },
+  };
+
+  await applyConfigActivation(api, { homeRoot, platform: "win32" });
+
+  assert.equal(patchCalls.length, 1);
 });

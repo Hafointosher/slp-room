@@ -20,10 +20,10 @@ async function makeTempDir(t: TestContext): Promise<string> {
 }
 
 test("default provider home root uses USERPROFILE on Windows and HOME elsewhere", () => {
-  const windowsHome = "C:\\Users\\Hafo Creative";
+  const windowsHome = "C:\\Users\\Test User";
   assert.equal(
     defaultProviderHomeRoot({ USERPROFILE: windowsHome }, "win32"),
-    "C:\\Users\\Hafo Creative\\.paseo-slp\\provider-homes",
+    "C:\\Users\\Test User\\.paseo-slp\\provider-homes",
   );
   assert.equal(
     defaultProviderHomeRoot({ HOME: "/home/operator" }, "linux"),
@@ -75,7 +75,7 @@ test("Grok exposes GROK_HOME but is explicitly degraded because canonical writes
   const plan = buildIsolatedHomePlan({
     family: "grok",
     role: "lead",
-    root: "C:\\Users\\Hafo Creative\\.paseo-slp\\provider-homes",
+    root: "C:\\Users\\Test User\\.paseo-slp\\provider-homes",
     platform: "win32",
   });
 
@@ -94,7 +94,7 @@ test("Devin never redirects session storage because divergent store resolution b
   const plan = buildIsolatedHomePlan({
     family: "devin",
     role: "supervisor",
-    root: "C:\\Users\\Hafo Creative\\.paseo-slp\\provider-homes",
+    root: "C:\\Users\\Test User\\.paseo-slp\\provider-homes",
     platform: "win32",
   });
 
@@ -158,7 +158,7 @@ test("home plans are deterministic and reject invalid role provider combinations
   const input = {
     family: "claude",
     role: "lead",
-    root: "C:\\Users\\Hafo Creative\\provider homes",
+    root: "C:\\Users\\Test User\\provider homes",
     platform: "win32",
   } as const;
   assert.deepEqual(buildIsolatedHomePlan(input), buildIsolatedHomePlan(input));

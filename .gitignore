@@ -3,4 +3,8 @@ dist/
 coverage/
 .superpowers/
 *.log
+*.err
 .DS_Store
+roomprobe*.json
+smoke-output*.json
+probe-output*.json
