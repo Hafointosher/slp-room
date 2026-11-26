@@ -2,10 +2,19 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
-const home = "C:\\Users\\Hafo Creative\\.paseo";
-const host = "127.0.0.1:6767";
-const workspaceCwd = "C:\\Users\\Hafo Creative\\Desktop\\hzca";
-const method = process.argv[2] ?? "slp_activation_plan";
+function arg(name, fallback = undefined) {
+  const index = process.argv.indexOf(`--${name}`);
+  return index >= 0 ? process.argv[index + 1] : fallback;
+}
+
+const home = arg("home", process.env.SLP_PROBE_HOME);
+const host = arg("host", process.env.SLP_PROBE_HOST);
+const workspaceCwd = arg("workspace", process.env.SLP_PROBE_WORKSPACE);
+const method = arg("method", "slp_activation_plan");
+if (!home || !host || !workspaceCwd) {
+  console.error("usage: node scripts/probe-activation-apply.mjs --home <paseo-home> --host <host:port> --workspace <cwd> [--method slp_activation_plan|slp_activation_apply]");
+  process.exit(2);
+}
 
 function normalizeLoopbackTarget(target) {
   let value = String(target).trim();
