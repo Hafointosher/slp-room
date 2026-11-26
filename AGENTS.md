@@ -28,3 +28,6 @@
 - Minimized windows return an empty Chromium a11y tree — restore first, snapshot after.
 - A plugin reload can wedge the app's plugin surface into a black empty webview (a11y alive, zero text nodes, window title keeps the panel name). Recovery: close Paseo.exe and relaunch `AppData\Local\Programs\Paseo\Paseo.exe` — the daemon, plugins and agents are separate processes and unaffected. Use `desktop_focus_window` before `desktop_press` when SendInput reports a background target.
 - `.tsx` files cannot load under `node --test` (ERR_UNKNOWN_FILE_EXTENSION) — keep testable logic in `.ts` modules (status-store, slash parser) and test those.
+- Headless agent-desktop blocks ALL cursor-moving input (mouse-click, mouse-wheel, drag -> POLICY_DENIED); only keyboard `press` reaches the app. Scrolling inside a plugin webview is impossible headless - capture above-the-fold evidence only, or run agent-desktop with `--headed` when scroll/click is essential.
+- Vietnamese text input: never type diacritics key-by-key (telex mangles). Use `desktop_clipboard_set` then `ctrl+v` - paste bypasses IME entirely.
+- Plugin commands are workspace-scoped: they only appear in the command palette after a workspace is open (open one via palette: paste workspace name, return). The activation command is `Kich hoat SLP cho workspace` with keyword `activation`.
