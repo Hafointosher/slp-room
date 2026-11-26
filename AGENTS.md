@@ -2,7 +2,11 @@
 
 ## Verification commands
 - Tests: `npm test` (node --test, strip-types; no build step)
-- Typecheck: `npx tsc --noEmit -p tsconfig.json`
+- Typecheck: `npm run typecheck`
+- Source verification: `npm run verify:source` (typecheck + tests)
+- Environment check: `npm run doctor`
+- Isolated smoke: `npm run smoke` (start + install + reload + slp_ping on a disposable daemon; never touches production)
+- Live read-only verification: `npm run verify:live -- --home <paseo-home> --host <host:port> --workspace <cwd>` (never apply, explicit target required)
 - Focused: `node --test tests/plugin/attention-bridge.test.ts`
 
 ## Windows shell gotchas on this machine

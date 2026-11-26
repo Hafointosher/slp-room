@@ -11,7 +11,11 @@
   "scripts": {
     "test": "node --test --experimental-strip-types \"server/**/*.test.ts\" \"shared/**/*.test.ts\" \"tests/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "check": "npm run typecheck && npm test"
+    "check": "npm run typecheck && npm test",
+    "doctor": "node scripts/doctor.mjs",
+    "smoke": "node scripts/isolated-paseo.mjs smoke",
+    "verify:source": "npm run typecheck && npm test",
+    "verify:live": "node scripts/verify-live.mjs"
   },
   "dependencies": {
     "zod": "^4.6.7"
