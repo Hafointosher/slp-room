@@ -11,6 +11,7 @@
  * watcher's coverage contract is Leads and Peers only.
  */
 import { appendFile, mkdir } from "node:fs/promises";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
@@ -96,8 +97,18 @@ const CONTROL_PLANE_ROLES = new Set(["watcher", "supervisor"]);
 const NO_ROOM_GAP = "No SLP room exists for this workspace; attention has nowhere to route";
 const WATCHER_SEAT_ABSENT = "watcher seat is absent or not live; doorbells forward directly to the supervisor marked unverified";
 
+function canonicalizeCwd(cwd: string): string {
+  if (process.platform !== "win32") return cwd;
+  try {
+    return realpathSync.native(cwd);
+  } catch {
+    return cwd;
+  }
+}
+
 function runtimeKey(cwd: string): string {
-  return process.platform === "win32" ? cwd.toLowerCase() : cwd;
+  const canonical = canonicalizeCwd(cwd);
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 }
 
 class FileHumanInbox {
@@ -338,7 +349,8 @@ export class PluginAttentionBridge {
       inbox,
       resolveAgentId: (role) => (role === "watcher" ? seatCache.watcher : seatCache.supervisor),
     });
-    const entry: BridgeRoomEntry = { cwd, service, seatCache, workspaceId, roomSeen: false, unroutableDoorbells: 0 };
+    const canonicalCwd = canonicalizeCwd(cwd);
+    const entry: BridgeRoomEntry = { cwd: canonicalCwd, service, seatCache, workspaceId, roomSeen: false, unroutableDoorbells: 0 };
     this.rooms.set(key, entry);
     return entry;
   }

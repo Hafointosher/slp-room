@@ -159,6 +159,28 @@ test("dead watcher seat falls back to direct-unverified delivery to the supervis
   assert.equal(paseo.sends.some((send) => send.agentId === "agent-watcher-1"), false, "dead watcher is never messaged");
 });
 
+test("Windows 8.3 short paths and long paths resolve to the same bridge entry", { skip: process.platform !== "win32" }, async (t) => {
+  const { realpathSync, mkdirSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { cwd, bridge } = await setup(t);
+  const shortCwd = cwd.replace(/Hafo Creative/i, "HAFOCR~1");
+  if (!shortCwd.includes("HAFOCR~1")) {
+    t.skip("temp directory is not under an 8.3-shortenable user profile path");
+    return;
+  }
+  const probeDir = join(shortCwd, "eightdot3probe");
+  mkdirSync(probeDir, { recursive: true });
+  const longDir = realpathSync.native(probeDir);
+  if (longDir.toLowerCase() === probeDir.toLowerCase().replaceAll("/", "\\")) {
+    t.skip("probe path does not exercise 8.3 aliasing on this machine");
+    return;
+  }
+  const doorbell = { event: "agent.turn.failed", workspaceId: "ws-1", agentId: "peer-1", refs: [] as string[] };
+  bridge.enqueueDoorbell(doorbell, { id: "peer-1", cwd: probeDir, workspaceId: "ws-1", metadata: { "slp/role": "peer" } });
+  const snapshot = bridge.snapshot(longDir, "ws-1");
+  assert.equal(snapshot.pending.doorbells, 1, "the short-path doorbell must be visible through the long-path snapshot");
+});
+
 test("snapshot reports active watcher mode when the watcher seat is live", async (t) => {
   const { cwd, bridge, paseo } = await setup(t);
   await bridge.refresh(cwd, "ws-1", paseo as never);
