@@ -8,3 +8,4 @@ coverage/
 roomprobe*.json
 smoke-output*.json
 probe-output*.json
+tests/browser-harness/bundle.js
