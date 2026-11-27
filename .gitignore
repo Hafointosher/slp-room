@@ -9,3 +9,10 @@ roomprobe*.json
 smoke-output*.json
 probe-output*.json
 tests/browser-harness/bundle.js
+
+# Runtime desk state — never commit the live ledger
+.paseo-slp/
+# MCP browser artifact cache — self-regenerating
+.playwright-mcp/
+# Local operator verification skills/evidence bundles
+.devin/skills/
