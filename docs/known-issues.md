@@ -7,14 +7,6 @@ Trạng thái: `open` | `in-progress` | `blocked-external` | `closed`
 
 ## Open
 
-### KI-01 — Stale merge-queue item của SLP-01 (blocked-external — DEFERRED by Human decision 2026-11-27)
-
-- `merge-queue-item-072f044f-6425-48cd-b253-a6c187697d9d` vẫn durable `queued`, lane `main`, position 1, `attemptIds: []`, dù integration SLP-01 đã hoàn tất ở commit `328a720da5e00c37a4e5f60df1e03548794902f5`.
-- Root cause: thiếu agent-facing tool `slp_integration_attempt_record` (incident `incident-4adba686-cd86-4a0c-b7d9-b88f197ff183`).
-- Tool đã implement (SLP-FIX-01) và live post-reload — nhưng **interrogate panel 2026-11-27 (3 adversaries + supervisor independent rerun) chứng minh tooling hiện tại không thể reconcile một cách truthful**: record chỉ có thể là synthetic zero-duration attempt không link tới commit thật, không idempotency, không terminal guard, incident gốc không bao giờ đóng được. Đồng thời reconcile-now có **zero operational benefit**: queue item không block admissions và watcher reconcile digest không bao gồm merge queue. Chi tiết đầy đủ ở KI-12.
-- **Human decision 2026-11-27: DEFER.** Không reconcile bằng tooling hiện tại. Path: SLP-FIX-02 semantic hardening (sau UX-02) → integrate → production reload → reconcile truthful qua hardened tooling (backfill với commitSha/timestamps thật) + đóng incident-4adba686 qua incident lifecycle tooling mới.
-- Trong thời gian chờ: stale item ngồi đó là *desired truth* — UX-02 surface sẽ hiển thị nó đúng như vậy, không special-casing.
-
 ### KI-06 — CRLF/core.autocrlf digest portability (open, accepted v1 limitation)
 
 - Working tree Windows là pure CRLF, git `core.autocrlf=true` normalize committed blobs sang LF. Snapshot digest theo working-tree bytes có nghĩa local trên máy này nhưng không portable qua line-ending conventions.
@@ -51,31 +43,6 @@ Trạng thái: `open` | `in-progress` | `blocked-external` | `closed`
 
 - Human đang cân nhắc một role theo dõi vấn đề, nhắc nhở team, giữ context. Research các repo: chưa thấy repo nào có `Researcher` là first-class SLP seat; gần nhất là research skill (paseo-factory), Peer disposition Scout, và supervision capture.
 - Hướng hiện tại: không thêm core role vội. Durable tracking thuộc về desk/docs (file này); phần "nhắc nhở team" thuộc watcher redesign (KI-05); nếu volume research lớn, thí điểm Peer disposition `Scout` trước khi quyết định role mới.
-
-### KI-12 — Integration-attempt + incident semantics không đủ cho truthful reconciliation (open — blocks KI-01)
-
-Phát hiện bởi interrogate panel 2026-11-27 (3 adversaries probe trên temp copies + Supervisor independent rerun xác nhận từng decision-critical finding). Đây là defect cluster của tooling sinh ra từ SLP-FIX-01 — spec lúc đó chưa anticipate reconciliation semantics.
-
-**Verified findings (supervisor rerun, temp copy của live desk):**
-
-1. **Không terminal guard, không idempotency:** sau khi queue item `completed`, duplicate `succeeded` vẫn accepted (attemptNumber 2); một record `running` sau đó cũng accepted — queue status literally regress về `running`. Rerun evidence: finalQueueStatus `"running"` sau chuỗi succeeded→succeeded→running.
-2. **Schema không biểu diễn được backfill truthfully:** input chỉ có `queueItemId/status/gateEvidenceRefs/error`; `commitSha/startedAt/finishedAt` bị reject (strict schema). Store stamp `startedAt == finishedAt` = thời điểm ghi — zero-duration synthetic attempt ~1090 phút sau integration commit thật. `assignment.updatedAt` bị overwrite, mất timestamp gốc của transition integrated (`2026-11-26T18:38:51.740Z`).
-3. **Committed-but-error ambiguity:** event committed durable trước khi response; error return không có nghĩa là chưa commit. Blind retry sau error → đúng là duplicate của finding 1. Append-only ledger không có retraction event → false history là vĩnh viễn.
-4. **Không tồn tại incident lifecycle:** `recordIncident` hard-code `state:"open"`; không có event type transition nào. Incident `incident-4adba686` (document đúng defect KI-01) không bao giờ đóng được và surface trong watcher reconcile digest mãi.
-5. **`integrationAttempts` invisible trong production merge-queue RPC/UI** — strict adapter schema (`server/plugin/merge-adapter.ts`, `shared/rpc.ts`) không expose attempts/evidence.
-6. **Watcher reconcile digest không bao gồm merge queue** — chỉ incidents + capabilityGaps. Hệ quả tích cực ngắn hạn: stale item không tạo noise. Design question cho FIX-02: digest *nên* bao gồm queue staleness không?
-
-**Remediation: SLP-FIX-02** (shaping; sau UX-02). Binding truth requirements cho shaper — design space để mở:
-
-- `completed` phải terminal: không attempt mới, không regression. Semantics của `failed` (retryable hay không) là design question phải quyết explicit và pin bằng tests.
-- Phải biểu diễn được truthful backfill: schema extension (commitSha/startedAt/finishedAt optional) hoặc dedicated reconciliation/attestation event type — record phải structurally link integration commit thật, không overwrite original timestamps.
-- Idempotency: duplicate submission phải reject được (client-supplied key hoặc content dedup — design space).
-- Committed-or-error linearization: response phải phản ánh đúng commit state — loại bỏ ambiguity hoàn toàn.
-- Incident lifecycle: transitions + tool; closure của incident-4adba686 trở nên khả thi.
-- RPC/UI exposure của integrationAttempts (có thể descope trong shaping nếu blowout).
-- Open design question: watcher reconcile digest có nên bao gồm merge-queue staleness.
-
-**Endgame sau FIX-02 integrate + reload:** reconcile KI-01 truthful (backfill commitSha `328a720da5e00c37a4e5f60df1e03548794902f5` + timestamps thật) và đóng incident-4adba686 — ledger truth restored đúng nghĩa, không phải synthetic attestation.
 
 ### KI-13 — Devin CLI MCP client misreports tool-not-found là connection failure (open, external-runtime defect — không fix được từ room)
 
@@ -122,7 +89,7 @@ Phát hiện bởi interrogate panel 2026-11-27 (3 adversaries probe trên temp 
 - **Restoration CONFIRMED 2026-11-28 (watcher experiment, Lead autonomous operation):** watcher `cobalt-agenda` (session closed pre-experiment) được prompt → process respawn → resume → re-injection. Verbatim report: cả 15 `slp_*` tools present trong inventory post-resume, `slp_probe_echo` call thành công application-level ("SLP probe echo complete."). **Resume/refresh của session chính là restoration mechanism — không cần kill process thủ công cho closed/idle sessions: một prompt thông thường trigger respawn→resume→re-inject.** Lead seat cũng đã restored qua cùng mechanism (process respawn sau reload khi session tiếp tục). Ghim ý: watcher probe cũng là data point KI-15 — completion notification của watcher không tới Lead dù turn finished bình thường (đọc trực tiếp qua get_agent_activity). Câu hỏi upstream paseo vẫn mở: có nên có re-injection mechanism cho live sessions post-reload không, vì đây là platform-level gap — mọi plugin dùng agent tools đều orphan sau mỗi reload.
 - **Operational procedure (binding từ bây giờ):** sau mọi production plugin reload, expect agent-tool outage cho existing sessions — plan session refreshes cho các seats cần desk tools, và KHÔNG interpret "tool not found" post-reload là connectivity failure (KI-13 synergy).
 
-### KI-16 cluster — Interrogate findings 2026-11-27 (mixed state 2026-11-28: 16a/b/c/d closed trong SLP-FIX-02, 16f + durability slice 16k closed trong SLP-FIX-03 — xem Closed section; KI-12 integration/incident semantics đang implement trong SLP-FIX-04; 16e/16g chờ Human direction; 16h/i/j + 16k remainder open)
+### KI-16 cluster — Interrogate findings 2026-11-27 (mixed state 2026-11-28: 16a/b/c/d closed trong SLP-FIX-02, 16f + durability slice 16k closed trong SLP-FIX-03, KI-12 integration/incident semantics closed trong SLP-FIX-04, 16h implementable slice + 16k remainder + RPC exposure closed trong SLP-FIX-05 — xem Closed section; 16e/16g chờ Human direction; 16i/j open)
 
 Multi-agent adversarial review (3 seats, pstack interrogate) của thesis Windows-first viability. Method discipline: findings chỉ survive khi prove bằng run; supervisor rerun độc lập các load-bearing probes. Evidence bundle: `%TEMP%\slpaudit\` probe scripts. Full synthesis: `docs/assessments/2026-11-27-windows-first-viability.md`.
 
@@ -177,6 +144,20 @@ Từ Human direction 2026-11-27. Watcher đúng thiết kế SLP phải:
 5. **Nhắc nhở team qua attention routing**: report/urgent đúng class, đúng recipient, với evidence quotes — không direct agents, không implement, không accept.
 
 ## Closed
+
+### KI-12 + KI-01 — Integration/incident semantics + stale monument (closed 2026-11-27, production-verified end-to-end; endgame executed qua đúng Human-approved path)
+
+- **KI-12 closure unit:** SLP-FIX-04 tranche 3, integrated commit `e495af2bd8ef39c52c28c5efeffa22bedf58dd64`. Candidate `candidate-11ce6bb9`, digest `836ac41c…`/2498 bilateral byte-exact, verdict accept, integration attempt succeeded. Terminal guard (completed/cancelled terminal, failed/interrupted retryable — production-conformance verified zero violations across 86 events trước khi pin), idempotency-key convergence (same key+content no-new-event, key+conflict refusal), truthful linearization (succeeded requires commitSha, error outcomes require reason), schema-carried commitSha/startedAt/finishedAt/provenance, incident lifecycle event + tool, truthful-backfill attestation shape (nullable queueItemId — never fabricate pre-machinery machinery). 11 invariant pin tests.
+- **KI-12 finding 5 (RPC exposure residual) closure unit:** SLP-FIX-05 tranche 4, integrated commit `fdbcd762788d18e7b558b5687f1e3ba76ba3fa7b`. Strict output schema evolved by DECLARING `deskAttempts`/`deskAttestations` reusing desk schemas verbatim — strictness unweakened, pinned both directions. Wire truth = ledger truth.
+- **KI-01 endgame execution 2026-11-27 ~21:41Z (Supervisor pre-authorized, exact Human-approved path từ deferral note):** operator window qua `paseo plugin disable/enable` (KI-19 procedure — first production use); 5 pre-machinery integrations attested qua `scripts/slp-integration-backfill.mjs` với real commitSha + true integratedAt + evidence: SLP-01 `328a720d` (monument, attestation `integration-attestation-e3ef2ae9`), WIN-01 `12a65814`, FIX-01 `bcc85c99`, UI-01 `67ae5812`, ATT-01 `53faa3b8` — tất cả schema-distinguishable `reconstructed-historical` forever, zero fabricated queue items. **Monument `merge-queue-item-072f044f` completed tại true timestamp 2026-11-26T18:34:31Z** — stale-item truth defect không còn tồn tại. Chain contiguous verified (108 events post-backfill). incident-4adba686 transitioned `resolved` qua incident lifecycle tooling mới — đúng endgame design.
+- **Production verification:** FIX-05 integration là machinery exercise đầu tiên với complete truthful schema (commitSha + real timestamps + provenance witnessed-live) — `integration-attempt-1f7234e6`. Queue hiện tại: 6/6 positions completed truthfully (1 reconstructed + 5 witnessed-live).
+
+### KI-16h implementable slice + KI-16k remainder (closed 2026-11-28, source-verified; full forgery-resistance vẫn parked KI-16e Human-direction)
+
+- Closure unit: SLP-FIX-05 tranche 4, integrated commit `fdbcd762788d18e7b558b5687f1e3ba76ba3fa7b`. Candidate `candidate-d45923ec`, digest `c430689f465a0e408d69a0cc58d3b1d95348c7572dc922d52938a2415fe49368`/1948 bilateral byte-exact (daemon-mediated cả hai phía — tranche đầu tiên zero direct-open writes), verdict `verdict-3c01a6a5` accept zero findings, attempt `integration-attempt-1f7234e6` succeeded.
+- **16h slice:** zero-evidence candidate registration impossible tại input schema level (replay-safe — entity schemas untouched); sha256-carrying evidence refs là artifact-binding: resolve inside claimed worktree + hash-match, mismatch/missing/escape refused (`SLP_EVIDENCE_ARTIFACT_MISMATCH/UNRESOLVABLE`); binding tại tool trust-boundary, layering deliberate. **Residual honest boundary:** sha256-less refs vẫn self-report — truth determination của chúng cần adversarial-seat modeling, parked KI-16e.
+- **16k remainder:** pure tautology removed (constant deep-compared to same-file literal), zero-production-reference capability-flags test removed với justification verified independently (flags chỉ tồn tại ở definition site, zero consumers), denial-intent CONVERTED thành production-truth test exercise real catalog machinery + non-vacuity pin. Distribution corrected: desk+integration invariant coverage 94/573 — core ledger invariants giờ là densest-pinned semantics.
+- Verification: 573/573/0 exact arithmetic (570+2+2−1), unpiped bilateral.
 
 ### KI-16f — Cross-process concurrent corruption + no repair (closed 2026-11-28, source-verified; durability slice của KI-16k cùng đơn vị closure)
 
