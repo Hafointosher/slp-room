@@ -21,6 +21,8 @@ import { deriveDeskActor, type TrustedSlpActor } from "./actors.ts";
 import type { DeskRuntime } from "./desk-runtime.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import type { PluginRoomRuntime, PaseoRoomApi } from "./room-runtime.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { createSnapshotComputeTool } from "./snapshot-compute.ts";
 
 export interface SlpDeskToolsOptions {
   readonly deskRuntime: DeskRuntime;
@@ -261,6 +263,10 @@ export function createSlpDeskTools(options: SlpDeskToolsOptions): AgentToolDefin
           "candidate",
         );
       },
+    }),
+    createSnapshotComputeTool({
+      prepare,
+      openStore: store,
     }),
     defineAgentTool({
       name: "slp_review_submit",

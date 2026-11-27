@@ -80,6 +80,7 @@ test("required SLP desk tools are present with valid snake_case names and strict
       "slp_peer_assign",
       "slp_handoff_submit",
       "slp_candidate_register",
+      "slp_snapshot_compute",
       "slp_review_submit",
       "slp_verdict_record",
       "slp_integration_enqueue",
