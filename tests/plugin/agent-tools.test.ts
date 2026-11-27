@@ -7,6 +7,8 @@ import { createSlpDeskTools } from "../../server/plugin/agent-tools.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { DeskRuntime } from "../../server/plugin/desk-runtime.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { IntegrationAttemptInputSchema } from "../../shared/desk-schema.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { assignmentInput, evidence, makeIdFactory, makeIsoClock, makeTempWorkspace, TEST_COMMIT_SHA } from "./test-helpers.ts";
 
 function agentFor(cwd: string, role: string | null, overrides: Partial<PluginHookAgent> = {}): PluginHookAgent {
@@ -67,6 +69,77 @@ async function makeTools(t: Parameters<typeof makeTempWorkspace>[0], cwd: string
   return { deskRuntime, tools };
 }
 
+function errorOf(result: unknown): Record<string, unknown> {
+  const content = structured(result);
+  assert.equal(content.ok, false);
+  return content.error as Record<string, unknown>;
+}
+
+function attemptInput(queueItemId: string, status: "running" | "succeeded" | "failed", error: string | null = null) {
+  return {
+    queueItemId,
+    status,
+    gateEvidenceRefs: [evidence(`gate-${status}`, "gate")],
+    error,
+  };
+}
+
+async function createAcceptedQueue(tools: AgentToolDefinition[], cwd: string) {
+  const lead = agentFor(cwd, "lead");
+  const peer = agentFor(cwd, "peer");
+  const reviewer = agentFor(cwd, "reviewer");
+  const created = await executeTool(tools, "slp_assignment_create", assignmentInput("seat-peer-1"), lead);
+  assert.equal(created.isError, false, JSON.stringify(structured(created)));
+  const assignment = structured(created).assignment as Record<string, unknown>;
+
+  const candidateResult = await executeTool(
+    tools,
+    "slp_candidate_register",
+    {
+      assignmentId: assignment.id,
+      worktree: "worktree with spaces",
+      commitSha: TEST_COMMIT_SHA,
+      evidenceRefs: [evidence("candidate-output")],
+    },
+    peer,
+  );
+  assert.equal(candidateResult.isError, false, JSON.stringify(structured(candidateResult)));
+  const candidate = structured(candidateResult).candidate as Record<string, unknown>;
+
+  const reviewResult = await executeTool(
+    tools,
+    "slp_review_submit",
+    { candidateId: candidate.id, verdict: "approve", findings: [], summary: "Exact candidate inspected" },
+    reviewer,
+  );
+  assert.equal(reviewResult.isError, false, JSON.stringify(structured(reviewResult)));
+
+  const verdictResult = await executeTool(
+    tools,
+    "slp_verdict_record",
+    {
+      candidateId: candidate.id,
+      candidateRevision: candidate.revision,
+      decision: "accept",
+      inspectionEvidenceRefs: [evidence("diff", "diff"), evidence("gate", "gate")],
+      unresolvedUncertainty: null,
+      summary: "Accepted after inspection",
+    },
+    lead,
+  );
+  assert.equal(verdictResult.isError, false, JSON.stringify(structured(verdictResult)));
+
+  const enqueueResult = await executeTool(
+    tools,
+    "slp_integration_enqueue",
+    { candidateId: candidate.id, lane: "main" },
+    lead,
+  );
+  assert.equal(enqueueResult.isError, false, JSON.stringify(structured(enqueueResult)));
+  const queueItem = structured(enqueueResult).queueItem as Record<string, unknown>;
+  return { assignment, candidate, queueItem, lead };
+}
+
 test("required SLP desk tools are present with valid snake_case names and strict input schemas", async (t) => {
   const cwd = await makeTempWorkspace(t);
   const { tools } = await makeTools(t, cwd);
@@ -84,6 +157,7 @@ test("required SLP desk tools are present with valid snake_case names and strict
       "slp_review_submit",
       "slp_verdict_record",
       "slp_integration_enqueue",
+      "slp_integration_attempt_record",
       "slp_incident_record",
       "slp_capability_gap_record",
       "slp_probe_echo",
@@ -314,4 +388,110 @@ test("candidate, independent review, verdict, integration, incident and capabili
   assert.equal(snapshot.counts.mergeQueue, 1);
   assert.equal(snapshot.counts.incidents, 1);
   assert.equal(snapshot.counts.capabilityGaps, 1);
+});
+
+test("slp_integration_attempt_record reuses the shared schema and strictly rejects actor or authority extras", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { tools } = await makeTools(t, cwd);
+  const attemptTool = tool(tools, "slp_integration_attempt_record");
+  const valid = attemptInput("merge-queue-item-001", "running");
+
+  assert.equal(attemptTool.input, IntegrationAttemptInputSchema);
+  assert.equal(attemptTool.input.safeParse(valid).success, true);
+  assert.equal(attemptTool.input.safeParse({ ...valid, actor: { id: "seat-lead-1", role: "lead" } }).success, false);
+  assert.equal(attemptTool.input.safeParse({ ...valid, authority: "lead" }).success, false);
+});
+
+test("slp_integration_attempt_record rejects non-lead or untrusted actors without mutation", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { tools, deskRuntime } = await makeTools(t, cwd);
+  const { queueItem } = await createAcceptedQueue(tools, cwd);
+  const before = await (await deskRuntime.open(cwd)).getSnapshot();
+  const inconsistent = agentFor(cwd, "lead", {
+    provider: "slp-codex-lead",
+    metadata: {
+      "slp/role": "peer",
+      "slp/providerFamily": "codex",
+      "slp/schemaVersion": 1,
+      "slp/seatId": "seat-inconsistent-1",
+    } as PluginHookAgent["metadata"],
+  });
+  const callers = [
+    agentFor(cwd, "peer"),
+    agentFor(cwd, "reviewer"),
+    agentFor(cwd, "supervisor"),
+    agentFor(cwd, "watcher"),
+    agentFor(cwd, null),
+    inconsistent,
+  ];
+
+  for (const caller of callers) {
+    const result = await executeTool(tools, "slp_integration_attempt_record", attemptInput(queueItem.id as string, "running"), caller);
+    assert.equal(result.isError, true, caller.provider);
+    assert.equal(errorOf(result).code, "SLP_DESK_AUTHORITY_LEAD_REQUIRED", caller.provider);
+  }
+
+  const after = await (await deskRuntime.open(cwd)).getSnapshot();
+  assert.equal(after.lastSequence, before.lastSequence);
+  assert.equal(Object.keys(after.integrationAttempts).length, 0);
+});
+
+test("slp_integration_attempt_record reports a controlled error for a nonexistent queue item", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { tools } = await makeTools(t, cwd);
+
+  const result = await executeTool(
+    tools,
+    "slp_integration_attempt_record",
+    attemptInput("merge-queue-item-missing", "failed", "missing queue item"),
+    agentFor(cwd, "lead"),
+  );
+  assert.equal(result.isError, true);
+  assert.equal(errorOf(result).code, "SLP_DESK_QUEUE_ITEM_NOT_FOUND");
+});
+
+test("trusted lead records running then succeeded with structured-only output and integrated assignment", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { tools, deskRuntime } = await makeTools(t, cwd);
+  const { assignment, queueItem, lead } = await createAcceptedQueue(tools, cwd);
+
+  const running = await executeTool(tools, "slp_integration_attempt_record", attemptInput(queueItem.id as string, "running"), lead);
+  assert.equal(running.isError, false, JSON.stringify(structured(running)));
+  assert.equal((running as { text?: unknown }).text, undefined);
+  const runningContent = structured(running);
+  assert.equal((runningContent.attempt as Record<string, unknown>).status, "running");
+  assert.equal((runningContent.attempt as Record<string, unknown>).finishedAt, null);
+  assert.equal((runningContent.queueItem as Record<string, unknown>).status, "running");
+  assert.deepEqual(runningContent.actor, { id: "seat-lead-1", role: "lead" });
+  assert.equal(runningContent.actorTrust, "slp-metadata");
+
+  const succeeded = await executeTool(tools, "slp_integration_attempt_record", attemptInput(queueItem.id as string, "succeeded"), lead);
+  assert.equal(succeeded.isError, false, JSON.stringify(structured(succeeded)));
+  assert.equal((succeeded as { text?: unknown }).text, undefined);
+  const succeededContent = structured(succeeded);
+  assert.equal((succeededContent.attempt as Record<string, unknown>).status, "succeeded");
+  assert.equal((succeededContent.attempt as Record<string, unknown>).attemptNumber, 2);
+  assert.equal((succeededContent.queueItem as Record<string, unknown>).status, "completed");
+
+  const snapshot = await (await deskRuntime.open(cwd)).getSnapshot();
+  assert.equal(snapshot.assignments[assignment.id as string]?.status, "integrated");
+});
+
+test("terminal failed integration attempt maps the queue item to failed", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { tools } = await makeTools(t, cwd);
+  const { queueItem, lead } = await createAcceptedQueue(tools, cwd);
+
+  const result = await executeTool(
+    tools,
+    "slp_integration_attempt_record",
+    attemptInput(queueItem.id as string, "failed", "gate failed"),
+    lead,
+  );
+  assert.equal(result.isError, false, JSON.stringify(structured(result)));
+  assert.equal((result as { text?: unknown }).text, undefined);
+  const content = structured(result);
+  assert.equal((content.attempt as Record<string, unknown>).status, "failed");
+  assert.equal((content.attempt as Record<string, unknown>).error, "gate failed");
+  assert.equal((content.queueItem as Record<string, unknown>).status, "failed");
 });

@@ -9,6 +9,7 @@ import {
   CapabilityGapInputSchema,
   HandoffInputSchema,
   IncidentRecordInputSchema,
+  IntegrationAttemptInputSchema,
   IntegrationEnqueueInputSchema,
   ReviewSubmitInputSchema,
   VerdictRecordInputSchema,
@@ -317,6 +318,37 @@ export function createSlpDeskTools(options: SlpDeskToolsOptions): AgentToolDefin
           (queueItem) => `Integration ${queueItem.id} queued.`,
           "queueItem",
         );
+      },
+    }),
+    defineAgentTool({
+      name: "slp_integration_attempt_record",
+      title: "Record SLP integration attempt",
+      description: "Record one integration attempt outcome in the durable SLP desk. This records desk state only and never runs shell commands, mutates git, merges, or pushes.",
+      input: IntegrationAttemptInputSchema,
+      async execute(input, context) {
+        try {
+          const prepared = await prepare(context);
+          requireTrustedRole(prepared.trusted, "lead", "SLP_DESK_AUTHORITY_LEAD_REQUIRED");
+          const deskStore = await store(prepared.cwd);
+          const attempt = await deskStore.recordIntegrationAttempt(prepared.trusted.actor, input);
+          const snapshot = await deskStore.getSnapshot();
+          const queueItem = snapshot.mergeQueue[attempt.queueItemId];
+          if (queueItem === undefined) {
+            throw new Error("recorded integration attempt queue item missing from desk snapshot");
+          }
+          return {
+            structuredContent: {
+              ok: true,
+              attempt,
+              queueItem,
+              actor: prepared.trusted.actor,
+              actorTrust: prepared.trusted.trust,
+            },
+            isError: false,
+          };
+        } catch (error) {
+          return fail(error);
+        }
       },
     }),
     defineAgentTool({
