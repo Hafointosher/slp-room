@@ -10,6 +10,8 @@
 - Focused: `node --test tests/plugin/attention-bridge.test.ts`
 
 ## Windows shell gotchas on this machine
+- NEVER use inline `node -e` — cmd quoting mangles it into shell-redirection artifacts (zero-byte junk files like `{x`). Write a script file and run that instead. Binding for all room agents.
+- Never `.trim()` captured `git status --porcelain` output — the leading status space of the first line is significant; trimming creates false "staged" positives.
 - Python file IO: always pass `encoding="utf-8"` (cp1252 default fails).
 - PowerShell `$_` gets mangled by bash expansion — use node for process probes.
 - Windows 8.3 short paths (HAFOCR~1) alias long paths; canonicalize with `realpathSync.native`.
