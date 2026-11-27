@@ -224,6 +224,7 @@ test("desk snapshot schema validates the materialized ledger shape", () => {
     handoffs: {},
     incidents: {},
     integrationAttempts: {},
+    integrationAttestations: {},
     mergeQueue: {},
     capabilityGaps: {},
   };

@@ -4,9 +4,9 @@ import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { AssignmentSchema, AssignmentCreateInputSchema, AssignmentUpdateInputSchema, CandidateSchema, CandidateRegisterInputSchema, CapabilityGapInputSchema, CapabilityGapSchema, DESK_EVENT_SCHEMA_VERSION, DeskActorSchema, DeskEventSchema, DeskSnapshotSchema, HandoffInputSchema, HandoffSchema, IncidentRecordInputSchema, IncidentSchema, IntegrationAttemptInputSchema, IntegrationAttemptSchema, MergeQueueItemSchema, ReviewSchema, ReviewSubmitInputSchema, CandidateVerdictSchema, VerdictRecordInputSchema, IntegrationEnqueueInputSchema } from "../../shared/desk-schema.ts";
+import { AssignmentSchema, AssignmentCreateInputSchema, AssignmentUpdateInputSchema, CandidateSchema, CandidateRegisterInputSchema, CapabilityGapInputSchema, CapabilityGapSchema, DESK_EVENT_SCHEMA_VERSION, DeskActorSchema, DeskEventSchema, DeskSnapshotSchema, HandoffInputSchema, HandoffSchema, IncidentRecordInputSchema, IncidentSchema, IncidentTransitionInputSchema, IntegrationAttemptInputSchema, IntegrationAttemptSchema, IntegrationAttestationInputSchema, IntegrationAttestationSchema, MergeQueueItemSchema, ReviewSchema, ReviewSubmitInputSchema, CandidateVerdictSchema, VerdictRecordInputSchema, IntegrationEnqueueInputSchema } from "../../shared/desk-schema.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import type { Assignment, AssignmentCreateInput, AssignmentStatus, AssignmentUpdateInput, Candidate, CandidateInvalidation, CandidateRegisterInput, CapabilityGap, CapabilityGapInput, CandidateVerdict, DeskActor, DeskEvent, DeskSnapshot, Handoff, HandoffInput, Incident, IncidentRecordInput, IntegrationAttempt, IntegrationAttemptInput, IntegrationEnqueueInput, MergeQueueItem, MergeQueueStatus, Review, ReviewSubmitInput, VerdictRecordInput } from "../../shared/desk-schema.ts";
+import type { Assignment, AssignmentCreateInput, AssignmentStatus, AssignmentUpdateInput, Candidate, CandidateInvalidation, CandidateRegisterInput, CapabilityGap, CapabilityGapInput, CandidateVerdict, DeskActor, DeskEvent, DeskSnapshot, Handoff, HandoffInput, Incident, IncidentRecordInput, IncidentTransitionInput, IntegrationAttempt, IntegrationAttemptInput, IntegrationAttestation, IntegrationAttestationInput, IntegrationEnqueueInput, MergeQueueItem, MergeQueueStatus, Review, ReviewSubmitInput, VerdictRecordInput } from "../../shared/desk-schema.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { assertCanEnqueueIntegration, assertCanMutateAssignment, assertCanRecordVerdict, assertCanRegisterCandidate, assertCanSubmitHandoff, assertCanSubmitReview } from "./authority.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
@@ -1001,6 +1001,34 @@ export class DeskStore {
     const actor = parseActor(actorInput);
     const parsedInput = parseSchema(IntegrationAttemptInputSchema, input, "integration attempt input");
     assertValidActorCanRecordIntegrationAttempt(actor);
+    // Idempotency pre-check (FIX-04, KI-12): the committed-or-error ambiguity of a
+    // distributed write cannot be eliminated — an error return never proves the
+    // event was not committed — so retries must CONVERGE instead. Same key plus
+    // same payload content returns the existing record without a new event; same
+    // key with different content is a conflicting-use error. Keys are scoped per
+    // queue item. Absent key means no dedup, by documentation. The reducer's
+    // key-uniqueness invariant is the replay-surviving backstop.
+    if (parsedInput.idempotencyKey !== undefined) {
+      const existingItem = this.snapshot.mergeQueue[parsedInput.queueItemId];
+      if (existingItem !== undefined) {
+        for (const existingId of existingItem.attemptIds) {
+          const existing = this.snapshot.integrationAttempts[existingId];
+          if (existing !== undefined && existing.idempotencyKey === parsedInput.idempotencyKey) {
+            const sameContent =
+              existing.status === parsedInput.status &&
+              existing.error === parsedInput.error &&
+              (existing.commitSha ?? null) === (parsedInput.commitSha ?? null);
+            if (sameContent) {
+              return structuredClone(existing);
+            }
+            throw new DeskError(DeskErrorCodes.SCHEMA_VALIDATION_FAILED, "idempotency key already used with different content", {
+              queueItemId: parsedInput.queueItemId,
+              idempotencyKey: parsedInput.idempotencyKey,
+            });
+          }
+        }
+      }
+    }
     return this.mutate(actor, "integration_attempt_recorded", (at) => {
       const item = this.snapshot.mergeQueue[parsedInput.queueItemId];
       if (item === undefined) {
@@ -1008,9 +1036,44 @@ export class DeskStore {
           queueItemId: parsedInput.queueItemId,
         });
       }
+      // Terminal guard at the write path (the reducer invariant is the replay
+      // backstop): completed and cancelled items accept no further attempts, so
+      // queue status can never regress. failed and interrupted stay retryable —
+      // re-attempt is exactly what attemptNumber progression is for.
+      if (item.status === "completed" || item.status === "cancelled") {
+        throw new DeskError(DeskErrorCodes.SCHEMA_VALIDATION_FAILED, "a terminal merge queue item accepts no further attempts", {
+          queueItemId: item.id,
+          status: item.status,
+        });
+      }
+      // Committed-or-error linearization (FIX-04): a terminal outcome is exactly
+      // committed-with-sha or error-with-reason — no ambiguous middle state.
+      // succeeded requires the real integration commit; error outcomes require
+      // the reason. running is an in-flight marker, not an outcome, and carries
+      // neither. Legacy zero-sha records in history predate this contract and
+      // are exactly what the backfill machinery reconstructs truthfully.
+      if (parsedInput.status === "succeeded" && typeof parsedInput.commitSha !== "string") {
+        throw new DeskError(DeskErrorCodes.SCHEMA_VALIDATION_FAILED, "a succeeded attempt must carry the integration commitSha — success without the commit is ambiguous middle state", {
+          queueItemId: item.id,
+        });
+      }
+      if (
+        (parsedInput.status === "failed" || parsedInput.status === "interrupted" || parsedInput.status === "conflicted") &&
+        parsedInput.error === null
+      ) {
+        throw new DeskError(DeskErrorCodes.SCHEMA_VALIDATION_FAILED, "an error-outcome attempt must carry the error reason", {
+          queueItemId: item.id,
+          status: parsedInput.status,
+        });
+      }
+      const startedAt = parsedInput.startedAt ?? at;
+      const finishedAt = parsedInput.status === "running" ? null : parsedInput.finishedAt ?? at;
+      if (finishedAt !== null && finishedAt < startedAt) {
+        throw new DeskError(DeskErrorCodes.SCHEMA_VALIDATION_FAILED, "finishedAt precedes startedAt", { queueItemId: item.id });
+      }
       const attempt = parseSchema(
         IntegrationAttemptSchema,
-        {
+        stripUndefinedObjectProperties({
           schemaVersion: 1,
           id: this.idFactory("integration-attempt"),
           queueItemId: item.id,
@@ -1019,16 +1082,113 @@ export class DeskStore {
           attemptNumber: item.attemptIds.length + 1,
           status: parsedInput.status,
           gateEvidenceRefs: parsedInput.gateEvidenceRefs,
-          startedAt: at,
-          finishedAt: parsedInput.status === "running" ? null : at,
+          startedAt,
+          finishedAt,
           error: parsedInput.error,
-        },
+          commitSha: parsedInput.commitSha ?? null,
+          idempotencyKey: parsedInput.idempotencyKey,
+          provenance: parsedInput.provenance,
+        }),
         "integration attempt",
       );
       return {
         payload: { attempt, queueItemStatus: queueStatusForAttempt(attempt.status) },
         result: attempt,
       };
+    });
+  }
+
+  async transitionIncident(actorInput: DeskActor, input: IncidentTransitionInput): Promise<Incident> {
+    const actor = parseActor(actorInput);
+    if (actor.role !== "lead" && actor.role !== "system") {
+      throw new DeskError(DeskErrorCodes.SCHEMA_VALIDATION_FAILED, "incident lifecycle transitions require Lead or system authority", {
+        actor: actor.id,
+      });
+    }
+    const parsedInput = parseSchema(IncidentTransitionInputSchema, input, "incident transition input");
+    return this.mutate(actor, "incident_transitioned", (at) => {
+      const incident = this.snapshot.incidents[parsedInput.incidentId];
+      if (incident === undefined) {
+        throw new DeskError(DeskErrorCodes.SCHEMA_VALIDATION_FAILED, "incident does not exist", { incidentId: parsedInput.incidentId });
+      }
+      const forward =
+        (incident.state === "open" && (parsedInput.to === "acknowledged" || parsedInput.to === "resolved" || parsedInput.to === "noise")) ||
+        (incident.state === "acknowledged" && (parsedInput.to === "resolved" || parsedInput.to === "noise"));
+      if (!forward) {
+        throw new DeskError(DeskErrorCodes.SCHEMA_VALIDATION_FAILED, "incident transition is not a valid lifecycle step; resolved and noise are terminal", {
+          incidentId: incident.id,
+          from: incident.state,
+          to: parsedInput.to,
+        });
+      }
+      return {
+        payload: {
+          incidentId: incident.id,
+          from: incident.state,
+          to: parsedInput.to,
+          reason: parsedInput.reason,
+          evidenceRefs: parsedInput.evidenceRefs,
+          transitionedAt: at,
+        },
+        result: { ...structuredClone(incident), state: parsedInput.to, updatedAt: at },
+      };
+    });
+  }
+
+  // Truthful explicit-operator backfill (FIX-04, KI-12): reconstruction tooling
+  // records what verifiably happened BEFORE the machinery existed — never
+  // automatic, never silent, always schema-distinguishable as
+  // reconstructed-historical, always evidence-backed. Queue items are never
+  // fabricated for the pre-machinery era: an attestation without queueItemId is
+  // the honest shape for integrations that happened before the queue existed.
+  async attestIntegration(actorInput: DeskActor, input: IntegrationAttestationInput): Promise<IntegrationAttestation> {
+    const actor = parseActor(actorInput);
+    if (actor.role !== "lead" && actor.role !== "system") {
+      throw new DeskError(DeskErrorCodes.SCHEMA_VALIDATION_FAILED, "integration attestation requires Lead or system authority", {
+        actor: actor.id,
+      });
+    }
+    const parsedInput = parseSchema(IntegrationAttestationInputSchema, input, "integration attestation input");
+    // Write-path validation ahead of the mutation (the reducer invariants are the
+    // replay backstop): evidence is mandatory — reconstruction without evidence
+    // is synthetic history — and reconstruction is unique per assignment/queue
+    // item, never an overwrite.
+    if (parsedInput.evidenceRefs.length === 0) {
+      throw new DeskError(DeskErrorCodes.SCHEMA_VALIDATION_FAILED, "integration attestation requires operator evidence — reconstruction without evidence is synthetic history", {
+        assignmentId: parsedInput.assignmentId,
+      });
+    }
+    const duplicate = Object.values(this.snapshot.integrationAttestations).find(
+      (existing) => existing.assignmentId === parsedInput.assignmentId || (parsedInput.queueItemId !== null && existing.queueItemId === parsedInput.queueItemId),
+    );
+    if (duplicate !== undefined) {
+      throw new DeskError(DeskErrorCodes.SCHEMA_VALIDATION_FAILED, "integration already attested for this assignment or queue item", {
+        assignmentId: parsedInput.assignmentId,
+        attestationId: duplicate.id,
+      });
+    }
+    return this.mutate(actor, "integration_attested", (at) => {
+      const attestation = parseSchema(
+        IntegrationAttestationSchema,
+        {
+          schemaVersion: 1,
+          id: this.idFactory("integration-attestation"),
+          queueItemId: parsedInput.queueItemId,
+          assignmentId: parsedInput.assignmentId,
+          candidateId: parsedInput.candidateId,
+          candidateRevision: parsedInput.candidateRevision,
+          lane: parsedInput.lane,
+          commitSha: parsedInput.commitSha,
+          integratedAt: parsedInput.integratedAt,
+          provenance: "reconstructed-historical",
+          evidenceRefs: parsedInput.evidenceRefs,
+          note: parsedInput.note,
+          createdBy: actor.id,
+          createdAt: at,
+        },
+        "integration attestation",
+      );
+      return { payload: { attestation }, result: attestation };
     });
   }
 

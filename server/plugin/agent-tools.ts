@@ -9,6 +9,7 @@ import {
   CapabilityGapInputSchema,
   HandoffInputSchema,
   IncidentRecordInputSchema,
+  IncidentTransitionInputSchema,
   IntegrationAttemptInputSchema,
   IntegrationEnqueueInputSchema,
   ReviewSubmitInputSchema,
@@ -361,6 +362,24 @@ export function createSlpDeskTools(options: SlpDeskToolsOptions): AgentToolDefin
           context,
           async ({ cwd, trusted }) => await (await store(cwd)).recordIncident(trusted.actor, input),
           (incident) => `Incident ${incident.id} recorded.`,
+          "incident",
+        );
+      },
+    }),
+    defineAgentTool({
+      name: "slp_incident_transition",
+      title: "Transition SLP incident",
+      description:
+        "Transition an incident through its lifecycle (open to acknowledged/resolved/noise; acknowledged to resolved/noise; resolved and noise are terminal). Requires Lead or system authority and carries reason plus evidence provenance. Never edits history — transitions are append-only events.",
+      input: IncidentTransitionInputSchema,
+      async execute(input, context) {
+        return await mutation(
+          context,
+          async ({ cwd, trusted }) => {
+            requireTrustedRole(trusted, "lead", "SLP_DESK_AUTHORITY_LEAD_REQUIRED");
+            return await (await store(cwd)).transitionIncident(trusted.actor, input);
+          },
+          (incident) => `Incident ${incident.id} transitioned to ${incident.state}.`,
           "incident",
         );
       },

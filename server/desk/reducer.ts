@@ -21,6 +21,7 @@ export function createEmptySnapshot(): DeskSnapshot {
     handoffs: {},
     incidents: {},
     integrationAttempts: {},
+    integrationAttestations: {},
     mergeQueue: {},
     capabilityGaps: {},
   };
@@ -330,6 +331,28 @@ export function applyDeskEvent(snapshot: DeskSnapshot, event: DeskEvent): void {
       invariant(queueItemStatus === terminalQueueStatusForAttempt(attempt.status), "queue item status mapping mismatch", {
         attemptId: attempt.id,
       });
+      // FIX-04 terminal guard (KI-12): completed and cancelled are terminal — no
+      // further attempt may ever be recorded, so queue status can never regress.
+      // failed and interrupted stay retryable: the attemptNumber contiguity
+      // invariant above is the multi-attempt design intent. Verified production-
+      // conformant first-hand: zero violations across the ledger before pinning.
+      invariant(
+        item.status !== "completed" && item.status !== "cancelled",
+        "a terminal merge queue item accepts no further attempts",
+        { attemptId: attempt.id, queueItemId: item.id, status: item.status },
+      );
+      // Idempotency-key uniqueness: when a key is present it may appear at most
+      // once per queue item — replay rebuilds the dedup surface exactly.
+      if (attempt.idempotencyKey !== undefined) {
+        invariant(
+          item.attemptIds.every((existingId) => {
+            const existing = snapshot.integrationAttempts[existingId];
+            return existing === undefined || existing.queueItemId !== attempt.queueItemId || existing.idempotencyKey !== attempt.idempotencyKey;
+          }),
+          "idempotency key already used for this queue item with different content",
+          { attemptId: attempt.id, idempotencyKey: attempt.idempotencyKey },
+        );
+      }
       snapshot.integrationAttempts[attempt.id] = structuredClone(attempt);
       item.attemptIds.push(attempt.id);
       item.status = queueItemStatus;
@@ -339,6 +362,83 @@ export function applyDeskEvent(snapshot: DeskSnapshot, event: DeskEvent): void {
         const assignment = requireAssignment(snapshot, candidate.assignmentId);
         assignment.status = "integrated";
         assignment.updatedAt = attempt.finishedAt ?? attempt.startedAt;
+      }
+      break;
+    }
+
+    case "incident_transitioned": {
+      invariant(event.actor.role === "lead" || event.actor.role === "system", "incident transition actor must be Lead or system", {
+        actor: event.actor,
+      });
+      const { incidentId, from, to, transitionedAt } = event.payload;
+      const incident = snapshot.incidents[incidentId];
+      invariant(incident !== undefined, "incident transition references a missing incident", { incidentId });
+      invariant(incident.state === from, "incident transition source state does not match current state", {
+        incidentId,
+        expected: incident.state,
+        supplied: from,
+      });
+      const forward =
+        (from === "open" && (to === "acknowledged" || to === "resolved" || to === "noise")) ||
+        (from === "acknowledged" && (to === "resolved" || to === "noise"));
+      invariant(forward, "incident transition is not a valid lifecycle step; resolved and noise are terminal", {
+        incidentId,
+        from,
+        to,
+      });
+      incident.state = to;
+      incident.updatedAt = transitionedAt;
+      break;
+    }
+
+    case "integration_attested": {
+      invariant(event.actor.role === "lead" || event.actor.role === "system", "integration attestation actor must be Lead or system", {
+        actor: event.actor,
+      });
+      const { attestation } = event.payload;
+      invariant(snapshot.integrationAttestations[attestation.id] === undefined, "integration attestation id already exists", {
+        attestationId: attestation.id,
+      });
+      invariant(attestation.provenance === "reconstructed-historical", "integration attestation is reconstruction tooling; witnessed truth flows through attempts", {
+        attestationId: attestation.id,
+      });
+      const candidate = requireCandidate(snapshot, attestation.candidateId);
+      const assignment = requireAssignment(snapshot, attestation.assignmentId);
+      invariant(candidate.assignmentId === assignment.id, "attestation candidate/assignment mismatch", {
+        attestationId: attestation.id,
+      });
+      invariant(candidate.revision === attestation.candidateRevision, "attestation candidate revision mismatch", {
+        attestationId: attestation.id,
+      });
+      // One attestation per queue item or assignment — reconstruction is idempotent
+      // by uniqueness, never by overwrite.
+      invariant(
+        Object.values(snapshot.integrationAttestations).every(
+          (existing) =>
+            existing.assignmentId !== attestation.assignmentId &&
+            (attestation.queueItemId === null || existing.queueItemId !== attestation.queueItemId),
+        ),
+        "integration already attested for this assignment or queue item",
+        { attestationId: attestation.id, assignmentId: attestation.assignmentId },
+      );
+      invariant(
+        attestation.evidenceRefs.length > 0,
+        "integration attestation requires operator evidence — reconstruction without evidence is synthetic history",
+        { attestationId: attestation.id },
+      );
+      snapshot.integrationAttestations[attestation.id] = structuredClone(attestation);
+      if (attestation.queueItemId !== null) {
+        const item = snapshot.mergeQueue[attestation.queueItemId];
+        invariant(item !== undefined, "attestation references a missing queue item", { queueItemId: attestation.queueItemId });
+        invariant(item.status !== "cancelled", "a cancelled queue item cannot be truthfully completed", {
+          queueItemId: attestation.queueItemId,
+        });
+        item.status = "completed";
+        item.updatedAt = attestation.integratedAt;
+      }
+      if (assignment.status !== "integrated") {
+        assignment.status = "integrated";
+        assignment.updatedAt = attestation.integratedAt;
       }
       break;
     }

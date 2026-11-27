@@ -93,3 +93,39 @@ export function assignmentInput(overrides: Partial<AssignmentCreateInput> = {}):
     ...overrides,
   };
 }
+
+// FIX-04: shared fixture chain — assignment → handoff → candidate → review →
+// accept verdict → enqueued queue item. Mirrors the production truth path so
+// semantic pins exercise realistic state, never synthetic shortcuts.
+export async function seedAcceptedQueueItem(store: DeskStore, lane = "main") {
+  const assignment = await store.createAssignment(leadActor, assignmentInput());
+  await store.submitHandoff(peerActor, {
+    assignmentId: assignment.id,
+    type: "ready",
+    summary: "Implementation is ready for independent review",
+    evidenceRefs: [evidence("handoff-summary")],
+    dependencyAssignmentId: null,
+  });
+  const candidate = await store.registerCandidate(peerActor, {
+    assignmentId: assignment.id,
+    worktree: "worktree with spaces",
+    commitSha: TEST_COMMIT_SHA,
+    evidenceRefs: [evidence("candidate-test-output")],
+  });
+  await store.submitReview(reviewerActor, {
+    candidateId: candidate.id,
+    verdict: "approve",
+    findings: [],
+    summary: "Exact candidate inspected",
+  });
+  await store.recordVerdict(leadActor, {
+    candidateId: candidate.id,
+    candidateRevision: candidate.revision,
+    decision: "accept",
+    inspectionEvidenceRefs: [evidence("git-diff", "diff"), evidence("gate-output", "gate")],
+    unresolvedUncertainty: null,
+    summary: "Accepted after diff and evidence inspection",
+  });
+  const queueItem = await store.enqueueIntegration(leadActor, { candidateId: candidate.id, lane });
+  return { assignment, candidate, queueItem };
+}

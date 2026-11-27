@@ -81,6 +81,9 @@ function attemptInput(queueItemId: string, status: "running" | "succeeded" | "fa
     status,
     gateEvidenceRefs: [evidence(`gate-${status}`, "gate")],
     error,
+    // FIX-04 linearization contract: succeeded carries the integration commitSha;
+    // error outcomes carry the reason. No ambiguous middle state.
+    ...(status === "succeeded" ? { commitSha: "a".repeat(40) } : {}),
   };
 }
 
@@ -159,6 +162,7 @@ test("required SLP desk tools are present with valid snake_case names and strict
       "slp_integration_enqueue",
       "slp_integration_attempt_record",
       "slp_incident_record",
+      "slp_incident_transition",
       "slp_capability_gap_record",
       "slp_probe_echo",
     ],
@@ -494,4 +498,59 @@ test("terminal failed integration attempt maps the queue item to failed", async 
   assert.equal((content.attempt as Record<string, unknown>).status, "failed");
   assert.equal((content.attempt as Record<string, unknown>).error, "gate failed");
   assert.equal((content.queueItem as Record<string, unknown>).status, "failed");
+});
+
+test("slp_incident_transition is tool-exercisable with provenance; peers are refused (acceptance 4)", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { tools } = await makeTools(t, cwd);
+  const lead = agentFor(cwd, "lead");
+  const peer = agentFor(cwd, "peer");
+
+  const recorded = await executeTool(
+    tools,
+    "slp_incident_record",
+    {
+      fingerprint: "integration-attempt-tool-missing",
+      severity: "warning",
+      sourceRefs: [evidence("register-entry")],
+      quote: "integration attempts could not be recorded before the machinery existed",
+    },
+    lead,
+  );
+  assert.equal(recorded.isError, false, JSON.stringify(structured(recorded)));
+  const incident = structured(recorded).incident as Record<string, unknown>;
+  assert.equal(incident.state, "open");
+
+  // Peer authority is refused — lifecycle transitions are Lead/system truth.
+  const forbidden = await executeTool(
+    tools,
+    "slp_incident_transition",
+    { incidentId: incident.id, to: "resolved", reason: "peer attempt", evidenceRefs: [] },
+    peer,
+  );
+  assert.equal(forbidden.isError, true);
+
+  const resolved = await executeTool(
+    tools,
+    "slp_incident_transition",
+    {
+      incidentId: incident.id,
+      to: "resolved",
+      reason: "machinery shipped; closure evidence attached",
+      evidenceRefs: [evidence("closure-evidence", "test")],
+    },
+    lead,
+  );
+  assert.equal(resolved.isError, false, JSON.stringify(structured(resolved)));
+  const transitioned = structured(resolved).incident as Record<string, unknown>;
+  assert.equal(transitioned.state, "resolved");
+
+  // Terminal: a post-resolution transition is refused through the tool surface.
+  const postTerminal = await executeTool(
+    tools,
+    "slp_incident_transition",
+    { incidentId: incident.id, to: "open", reason: "reopen attempt", evidenceRefs: [] },
+    lead,
+  );
+  assert.equal(postTerminal.isError, true);
 });

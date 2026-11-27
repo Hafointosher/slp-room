@@ -254,6 +254,8 @@ export const IntegrationAttemptStatusSchema = z.enum([
   "conflicted",
 ]);
 
+export const IntegrationAttemptProvenanceSchema = z.enum(["witnessed-live", "reconstructed-historical"]);
+
 export const IntegrationAttemptSchema = z
   .strictObject({
     schemaVersion: z.literal(DESK_SCHEMA_VERSION),
@@ -267,6 +269,35 @@ export const IntegrationAttemptSchema = z
     startedAt: IsoDateTimeSchema,
     finishedAt: IsoDateTimeSchema.nullable(),
     error: boundedString(DESK_LIMITS.text).nullable(),
+    // FIX-04 additive-optional evolution (KI-12): absent on legacy records means
+    // witnessed-live by documentation; reconstructed backfill MUST carry
+    // "reconstructed-historical" so reconstructed history is schema-distinguishable
+    // from witnessed-live forever.
+    commitSha: CommitShaSchema.nullable().optional(),
+    idempotencyKey: boundedString(DESK_LIMITS.shortText).optional(),
+    provenance: IntegrationAttemptProvenanceSchema.optional(),
+  })
+  .strict();
+
+export const IntegrationAttestationSchema = z
+  .strictObject({
+    schemaVersion: z.literal(DESK_SCHEMA_VERSION),
+    id: EntityIdSchema,
+    // Nullable because most pre-machinery integrations have no queue item at all;
+    // fabricating one would be synthetic truth. When the item genuinely exists
+    // (the KI-01 monument) the attestation links it and completes it truthfully.
+    queueItemId: EntityIdSchema.nullable(),
+    assignmentId: EntityIdSchema,
+    candidateId: EntityIdSchema,
+    candidateRevision: z.number().int().positive(),
+    lane: LaneSchema,
+    commitSha: CommitShaSchema,
+    integratedAt: IsoDateTimeSchema,
+    provenance: IntegrationAttemptProvenanceSchema,
+    evidenceRefs: EvidenceRefsSchema,
+    note: boundedString(DESK_LIMITS.text).nullable(),
+    createdBy: EntityIdSchema,
+    createdAt: IsoDateTimeSchema,
   })
   .strict();
 
@@ -428,6 +459,52 @@ export const IntegrationAttemptInputSchema = z
     status: IntegrationAttemptStatusSchema,
     gateEvidenceRefs: EvidenceRefsSchema,
     error: boundedString(DESK_LIMITS.text).nullable(),
+    // FIX-04 additive-optional (KI-12): operator-supplied truth for backfill and
+    // linearization. commitSha links the real integration commit; startedAt/
+    // finishedAt carry true timestamps instead of zero-duration synthetics;
+    // idempotencyKey makes ambiguous-outcome retries converge instead of
+    // duplicating. Reconstructed history requires all three truth fields plus
+    // explicit provenance so it stays schema-distinguishable from witnessed-live.
+    commitSha: CommitShaSchema.nullable().optional(),
+    startedAt: IsoDateTimeSchema.optional(),
+    finishedAt: IsoDateTimeSchema.optional(),
+    idempotencyKey: boundedString(DESK_LIMITS.shortText).optional(),
+    provenance: IntegrationAttemptProvenanceSchema.optional(),
+  })
+  .strict()
+  .refine(
+    (input) =>
+      input.provenance !== "reconstructed-historical" ||
+      (typeof input.commitSha === "string" &&
+        typeof input.startedAt === "string" &&
+        typeof input.finishedAt === "string" &&
+        input.gateEvidenceRefs.length > 0),
+    {
+      message:
+        "reconstructed-historical backfill requires commitSha, startedAt, finishedAt and evidence refs — reconstruction without structural truth links is synthetic history",
+    },
+  );
+
+export const IncidentTransitionInputSchema = z
+  .strictObject({
+    incidentId: EntityIdSchema,
+    to: IncidentStateSchema,
+    reason: boundedString(DESK_LIMITS.text),
+    evidenceRefs: EvidenceRefsSchema,
+  })
+  .strict();
+
+export const IntegrationAttestationInputSchema = z
+  .strictObject({
+    queueItemId: EntityIdSchema.nullable(),
+    assignmentId: EntityIdSchema,
+    candidateId: EntityIdSchema,
+    candidateRevision: z.number().int().positive(),
+    lane: LaneSchema,
+    commitSha: CommitShaSchema,
+    integratedAt: IsoDateTimeSchema,
+    evidenceRefs: EvidenceRefsSchema,
+    note: boundedString(DESK_LIMITS.text).nullable(),
   })
   .strict();
 
@@ -530,6 +607,23 @@ export const DeskEventSchema = z.discriminatedUnion("type", [
   }),
   z.strictObject({
     ...eventBase,
+    type: z.literal("incident_transitioned"),
+    payload: z.strictObject({
+      incidentId: EntityIdSchema,
+      from: IncidentStateSchema,
+      to: IncidentStateSchema,
+      reason: boundedString(DESK_LIMITS.text),
+      evidenceRefs: EvidenceRefsSchema,
+      transitionedAt: IsoDateTimeSchema,
+    }),
+  }),
+  z.strictObject({
+    ...eventBase,
+    type: z.literal("integration_attested"),
+    payload: z.strictObject({ attestation: IntegrationAttestationSchema }),
+  }),
+  z.strictObject({
+    ...eventBase,
     type: z.literal("capability_gap_recorded"),
     payload: z.strictObject({ capabilityGap: CapabilityGapSchema }),
   }),
@@ -554,6 +648,7 @@ export const DeskSnapshotSchema = z
     handoffs: z.record(z.string(), HandoffSchema),
     incidents: z.record(z.string(), IncidentSchema),
     integrationAttempts: z.record(z.string(), IntegrationAttemptSchema),
+    integrationAttestations: z.record(z.string(), IntegrationAttestationSchema),
     mergeQueue: z.record(z.string(), MergeQueueItemSchema),
     capabilityGaps: z.record(z.string(), CapabilityGapSchema),
   })
@@ -600,7 +695,9 @@ export type HandoffType = z.infer<typeof HandoffTypeSchema>;
 export type Handoff = z.infer<typeof HandoffSchema>;
 export type Incident = z.infer<typeof IncidentSchema>;
 export type IntegrationAttemptStatus = z.infer<typeof IntegrationAttemptStatusSchema>;
+export type IntegrationAttemptProvenance = z.infer<typeof IntegrationAttemptProvenanceSchema>;
 export type IntegrationAttempt = z.infer<typeof IntegrationAttemptSchema>;
+export type IntegrationAttestation = z.infer<typeof IntegrationAttestationSchema>;
 export type MergeQueueStatus = z.infer<typeof MergeQueueStatusSchema>;
 export type MergeQueueItem = z.infer<typeof MergeQueueItemSchema>;
 export type ProviderFamily = z.infer<typeof ProviderFamilySchema>;
@@ -617,6 +714,8 @@ export type ReviewSubmitInput = z.infer<typeof ReviewSubmitInputSchema>;
 export type VerdictRecordInput = z.infer<typeof VerdictRecordInputSchema>;
 export type IntegrationEnqueueInput = z.infer<typeof IntegrationEnqueueInputSchema>;
 export type IntegrationAttemptInput = z.infer<typeof IntegrationAttemptInputSchema>;
+export type IntegrationAttestationInput = z.infer<typeof IntegrationAttestationInputSchema>;
+export type IncidentTransitionInput = z.infer<typeof IncidentTransitionInputSchema>;
 export type IncidentRecordInput = z.infer<typeof IncidentRecordInputSchema>;
 export type CapabilityGapInput = z.infer<typeof CapabilityGapInputSchema>;
 export type DeskEvent = z.infer<typeof DeskEventSchema>;
