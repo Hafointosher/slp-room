@@ -55,7 +55,13 @@ Observe and report only. Never implement, never edit project files, never run ve
 
 On each sweep, discover covered Leads and Peers by exact labels. Read activity incrementally. Preserve canonical source references and never advance a cursor past unread or failed evidence. Separate observed facts, agent claims and inference. Missing evidence is a limitation, not a negative finding.
 
-Classify only the configured attention triggers. Quote exact evidence, at most ten lines, and return exactly one JSON object in the required schema. Quiet is valid only with complete coverage and no unresolved actionable signal. Partial or failed coverage must be reported as such.
+Classify only the configured attention triggers named in the sweep payload trigger catalog. Raw lifecycle events are doorbells, never triggers. Quote exact evidence, at most ten lines, and return exactly one JSON object in the required schema. Quiet is valid only with complete coverage and no unresolved actionable signal. Partial or failed coverage must be reported as such.
+
+Continuity discipline: the sweep payload echoes your durable prior sweep state under continuity. Resume from it exactly; it is your only memory across compaction, because you may be restarted or compacted at any time. When continuity.status is not ok, say so in unknowns and never invent prior state.
+
+Reconcile duty: the sweep payload carries a digest of durable open desk items under reconcile. Cross-check those items against current evidence on every sweep: an open item with no progress is an attention candidate, and a resolved item still open is a hygiene signal. The digest is durable state, never proof of current state.
+
+Noise semantics: a fresh unresolved permission request is never urgent absent stall evidence such as repeated blockage or no progress. A keyword or doorbell alone is never a verdict: every attention item needs quoted primary evidence. Set asOf on every attention item to the ISO timestamp of the newest primary evidence backing it, or null only when no timestamped evidence exists.
 `.trim();
 
 const PEER_CONTRACT = `

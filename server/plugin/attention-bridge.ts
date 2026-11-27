@@ -10,20 +10,33 @@
  * the watcher observing itself would be an infinite loop, and the
  * watcher's coverage contract is Leads and Peers only.
  */
-import { appendFile, mkdir } from "node:fs/promises";
+import { access, appendFile, mkdir, readFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import type { DoorbellInput } from "../attention/doorbell.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { RoomAttentionService, type DeliveryJournalEntry, type SendErrorEntry } from "../room/attention-service.ts";
+import {
+  RoomAttentionService,
+  advanceSweepContinuity,
+  buildReconcileDigest,
+  validateSweepContinuityState,
+  type ContinuityEcho,
+  type DeliveryJournalEntry,
+  type ReconcileDigest,
+  type SendErrorEntry,
+  type SweepContinuityState,
+  type SweepInputs,
+} from "../room/attention-service.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { liveSeatAgentId } from "../room/orchestrator.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import type { RoomState } from "../room/types.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import type { DeskRuntime } from "./desk-runtime.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { writeFileAtomic } from "../util/atomic-write.ts";
 
 export interface BridgeAgentLike {
   readonly id: string;
@@ -91,6 +104,7 @@ interface BridgeRoomEntry {
   workspaceId: string | null;
   roomSeen: boolean;
   unroutableDoorbells: number;
+  continuityWriteError: string | null;
 }
 
 const CONTROL_PLANE_ROLES = new Set(["watcher", "supervisor"]);
@@ -221,8 +235,117 @@ export class PluginAttentionBridge {
       return;
     }
     if (text === null) return;
-    entry.service.ingestWatcherText(text);
+    const ingested = entry.service.ingestWatcherText(text);
     await entry.service.flush();
+    if (ingested.ok && ingested.output !== null) {
+      await this.advanceContinuityState(entry, ingested.output);
+    }
+  }
+
+  private continuityPathFor(cwd: string): string {
+    return path.join(this.deskRuntime.deskDirFor(cwd), "attention-sweep-state.json");
+  }
+
+  private isoNow(): string {
+    return new Date(this.clock()).toISOString();
+  }
+
+  /**
+   * Read the durable continuity state for one workspace. Missing file is
+   * an honest absent (first sweep ever); corrupt or partial content is
+   * unavailable, never a false memory. Never throws.
+   */
+  private async readContinuityState(cwd: string): Promise<{ state: SweepContinuityState | null; readError: string | null }> {
+    let text: string;
+    try {
+      text = await readFile(this.continuityPathFor(cwd), "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: null, readError: null };
+      return { state: null, readError: error instanceof Error ? error.message : String(error) };
+    }
+    try {
+      const validated = validateSweepContinuityState(JSON.parse(text));
+      if (validated === null) return { state: null, readError: "continuity state file failed shape validation" };
+      return { state: validated, readError: null };
+    } catch (error) {
+      return { state: null, readError: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  /**
+   * Advance the durable continuity state after a validated watcher output.
+   * The prior state is re-read fresh so sequence increments are correct even
+   * when tick-time reads happened earlier. Malformed output and truncated
+   * coverage never reach this path's write - the file simply stays unchanged,
+   * which is the safe direction: the next sweep re-echoes the older state.
+   * Write failures are captured on the entry and surface in the next sweep
+   * echo notes; they never throw into the hook path.
+   */
+  private async advanceContinuityState(entry: BridgeRoomEntry, output: import("../attention/watcher-output.ts").WatcherOutput): Promise<void> {
+    const { state: prior } = await this.readContinuityState(entry.cwd);
+    const next = advanceSweepContinuity(prior, output, this.isoNow());
+    if (next === null) return;
+    try {
+      await writeFileAtomic(this.continuityPathFor(entry.cwd), `${JSON.stringify(next, null, 2)}\n`);
+      entry.continuityWriteError = null;
+    } catch (error) {
+      entry.continuityWriteError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  /**
+   * Gather the durable inputs for one sweep: the continuity echo from the
+   * state file and the reconcile digest from desk-durable open items. The
+   * desk read mirrors the DeskRuntime.status guard - events/ledger existence
+   * is checked before opening because DeskStore.open writes on open, and the
+   * read path must never create desk state. Never throws: every failure
+   * becomes explicit unavailable content instead.
+   */
+  private async gatherSweepInputs(entry: BridgeRoomEntry): Promise<SweepInputs> {
+    const { state, readError } = await this.readContinuityState(entry.cwd);
+    const notes: string[] = [];
+    let continuity: ContinuityEcho;
+    if (readError !== null) {
+      continuity = { status: "unavailable", prior: null, notes: [readError] };
+    } else if (state === null) {
+      continuity = { status: "absent", prior: null, notes };
+    } else {
+      continuity = { status: "ok", prior: state, notes };
+    }
+    if (entry.continuityWriteError !== null) {
+      notes.push(`continuity write previously failed: ${entry.continuityWriteError}`.slice(0, 256));
+    }
+
+    const deskDir = this.deskRuntime.deskDirFor(entry.cwd);
+    let persistentDeskExists = false;
+    try {
+      await access(path.join(deskDir, "events.jsonl"));
+      persistentDeskExists = true;
+    } catch {
+      try {
+        await access(path.join(deskDir, "ledger.json"));
+        persistentDeskExists = true;
+      } catch {
+        persistentDeskExists = false;
+      }
+    }
+    let reconcile: ReconcileDigest;
+    if (!persistentDeskExists) {
+      reconcile = buildReconcileDigest({ kind: "absent" });
+    } else {
+      try {
+        const store = await this.deskRuntime.open(entry.cwd);
+        const snapshot = await store.getSnapshot();
+        reconcile = buildReconcileDigest({
+          kind: "snapshot",
+          incidents: Object.values(snapshot.incidents),
+          capabilityGaps: Object.values(snapshot.capabilityGaps),
+        });
+      } catch (error) {
+        reconcile = buildReconcileDigest({ kind: "unavailable", error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return { continuity, reconcile };
   }
 
   /**
@@ -280,7 +403,8 @@ export class PluginAttentionBridge {
         entry.unroutableDoorbells += entry.service.dropPendingDoorbells();
         continue;
       }
-      entry.service.tick();
+      const inputs = await this.gatherSweepInputs(entry);
+      entry.service.tick(undefined, inputs);
       await entry.service.flush();
     }
   }
@@ -350,7 +474,7 @@ export class PluginAttentionBridge {
       resolveAgentId: (role) => (role === "watcher" ? seatCache.watcher : seatCache.supervisor),
     });
     const canonicalCwd = canonicalizeCwd(cwd);
-    const entry: BridgeRoomEntry = { cwd: canonicalCwd, service, seatCache, workspaceId, roomSeen: false, unroutableDoorbells: 0 };
+    const entry: BridgeRoomEntry = { cwd: canonicalCwd, service, seatCache, workspaceId, roomSeen: false, unroutableDoorbells: 0, continuityWriteError: null };
     this.rooms.set(key, entry);
     return entry;
   }

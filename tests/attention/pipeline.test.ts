@@ -46,6 +46,9 @@ describe("end-to-end composition of attention primitives (no Paseo, fake clock)"
     assert.equal(batches[0]!.count, 2);
 
     // 4. watcher observes and returns exact JSON; router ingests the raw text
+    // SLP-ATT-01 in-place update justification: attention items gain the required
+    // asOf key (staleness detectability). Fixtures gain valid ISO values; the
+    // routing behavior under test is unchanged and no assertion is weakened.
     const watcherJson = JSON.stringify({
       attention: [
         {
@@ -54,6 +57,7 @@ describe("end-to-end composition of attention primitives (no Paseo, fake clock)"
           summary: "peer-1 turn failed and is blocked on a schema decision",
           agents: ["peer-1"],
           refs: ["activity:peer-1:turn-7"],
+          asOf: "2026-01-01T00:00:07.000Z",
         },
         {
           class: "report",
@@ -61,6 +65,7 @@ describe("end-to-end composition of attention primitives (no Paseo, fake clock)"
           summary: "peer-1 raised a blocker",
           agents: ["peer-1"],
           refs: ["desk:blocker:b-1"],
+          asOf: "2026-01-01T00:00:07.000Z",
         },
       ],
       evidenceRefs: ["activity:peer-1:turn-7", "desk:blocker:b-1"],
@@ -106,7 +111,7 @@ describe("end-to-end composition of attention primitives (no Paseo, fake clock)"
     const router1 = new AttentionRouter({ clock, filter: filter1 });
     const report = JSON.stringify({
       attention: [
-        { class: "urgent", trigger: "desk.verdict", summary: "verdict recorded", agents: ["lead-1"], refs: ["desk:verdict:v-1"] },
+        { class: "urgent", trigger: "desk.verdict", summary: "verdict recorded", agents: ["lead-1"], refs: ["desk:verdict:v-1"], asOf: "2026-01-01T00:00:07.000Z" },
       ],
       evidenceRefs: ["desk:verdict:v-1"],
       quote: [],

@@ -59,6 +59,9 @@ test("composition: room seats drive attention routing through injected interface
           summary: "peer-agent-9 ran a destructive reset outside its lease",
           agents: ["peer-agent-9"],
           refs: ["activity:peer-agent-9:turn-3"],
+          // Required by the ATT-01 staleness contract: every attention item
+          // carries asOf (ISO 8601 timestamp of newest primary evidence, or null).
+          asOf: "2026-01-01T00:00:07Z",
         },
       ],
       evidenceRefs: ["activity:peer-agent-9:turn-3"],

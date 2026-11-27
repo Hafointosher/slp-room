@@ -32,6 +32,9 @@ function outputWith(items: Array<Partial<AttentionItem>>, extra: Record<string, 
       summary: "something happened",
       agents: ["peer-1"],
       refs: ["activity:peer-1:turn-7"],
+      // Required by the ATT-01 staleness contract: every attention item carries
+      // asOf (ISO 8601 timestamp of newest primary evidence, or explicit null).
+      asOf: "2026-01-01T00:00:07Z",
       ...i,
     })),
     evidenceRefs: ["activity:peer-1:turn-7"],

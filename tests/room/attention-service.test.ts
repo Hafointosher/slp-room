@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { RoomAttentionService } from "../../server/room/attention-service.ts";
+import {
+  RoomAttentionService,
+  advanceSweepContinuity,
+  buildReconcileDigest,
+  validateSweepContinuityState,
+} from "../../server/room/attention-service.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { ATTENTION_TRIGGER_CATALOG } from "../../server/attention/triggers.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { FakeHumanInbox, FakePromptSender, assertInstructionsAscii, extractJson, makeMsClock } from "./test-helpers.ts";
 
@@ -33,12 +40,16 @@ function watcherReport(items: Array<Record<string, unknown>>): string {
   });
 }
 
+// SLP-ATT-01 in-place update justification: attention items gain the required
+// asOf key (staleness detectability contract). Fixtures gain valid ISO values or
+// explicit null; no routing assertion is weakened or removed.
 const urgentItem = {
   class: "urgent",
   trigger: "agent.turn.failed",
   summary: "peer-1 turn failed with a type error",
   agents: ["peer-1"],
   refs: ["activity:peer-1:turn-7"],
+  asOf: "2026-01-01T00:00:07.000Z",
 };
 
 const reportItem = {
@@ -47,6 +58,7 @@ const reportItem = {
   summary: "peer-1 raised a blocker on schema decision",
   agents: ["peer-1"],
   refs: ["activity:peer-1:turn-7"],
+  asOf: "2026-01-01T00:00:07.000Z",
 };
 
 test("enqueueDoorbell is synchronous and never returns a promise - hooks cannot block", () => {
@@ -284,6 +296,7 @@ test("log-class items are never dispatched to any seat", async () => {
     summary: "peer-1 mentioned switching approach",
     agents: ["peer-1"],
     refs: ["activity:peer-1:turn-7"],
+    asOf: null,
   };
   const result = service.ingestWatcherText(watcherReport([logItem]));
   assert.equal(result.ok, true);
@@ -408,4 +421,208 @@ test("entries staged before seat resolution re-resolve the agent id at send time
   assert.equal(sender.sendsTo("supervisor-agent-late").length, 1, "retry re-resolves the seat once it exists");
   const payload = extractJson(sender.sendsTo("supervisor-agent-late")[0]?.text ?? "") as { kind: string };
   assert.equal(payload.kind, "direct-doorbells");
+});
+
+// --- SLP-ATT-01: semantic classification, continuity echo, reconciliation digest ---
+
+function fixtureContinuityState(overrides: Record<string, unknown> = {}) {
+  return {
+    version: 1,
+    sweepSequence: 3,
+    updatedAt: "2026-01-01T00:00:05.000Z",
+    coverage: { windowStart: "activity:peer-1:turn-1", windowEnd: "activity:peer-1:turn-7", agentsObserved: ["peer-1"], truncated: false },
+    unknowns: ["peer-2 timeline unreadable"],
+    ...overrides,
+  };
+}
+
+function fixtureSweepInputs() {
+  return {
+    continuity: { status: "ok" as const, prior: fixtureContinuityState(), notes: [] as string[] },
+    reconcile: {
+      status: "ok" as const,
+      incidents: [{ id: "incident-1", state: "open", severity: "warning", fingerprint: "fp-1" }],
+      capabilityGaps: [{ id: "capability-gap-1", status: "acknowledged", capability: "permission lease" }],
+      notes: [] as string[],
+    },
+  };
+}
+
+async function deliveredSweepPayload(
+  service: InstanceType<typeof RoomAttentionService>,
+  sender: FakePromptSender,
+  watcherId: string,
+  advance: (ms: number) => void,
+  inputs?: ReturnType<typeof fixtureSweepInputs>,
+) {
+  service.enqueueDoorbell({ event: "agent.turn.failed", workspaceId: "ws-1", agentId: "peer-1" });
+  advance(3_000);
+  service.tick(undefined, inputs === undefined ? undefined : (inputs as never));
+  await service.flush();
+  const sends = sender.sendsTo(watcherId);
+  assert.equal(sends.length, 1, "exactly one sweep request delivered");
+  return extractJson(sends[0]!.text) as Record<string, unknown>;
+}
+
+test("sweep payload carries the complete trigger catalog - the classified referent exists", async () => {
+  // KI-05 defect: the contract said "classify only the configured attention
+  // triggers" with no catalog in the payload - binding text with no referent.
+  const { advance, sender, service, watcherId } = setupService();
+  const payload = await deliveredSweepPayload(service, sender, watcherId as string, advance, fixtureSweepInputs());
+  const catalog = payload.triggerCatalog as Array<{ trigger: string; class: string; meaning: string; actor: string }> | undefined;
+  assert.ok(Array.isArray(catalog), "payload carries triggerCatalog");
+  assert.deepEqual(catalog, JSON.parse(JSON.stringify(ATTENTION_TRIGGER_CATALOG)), "payload catalog is the complete normalized catalog");
+  const names = catalog!.map((entry) => entry.trigger);
+  for (const required of ["destructive", "permission-blocked", "human-needed", "reopen-request", "dependency-request", "acceptance-gap", "stall"]) {
+    assert.equal(names.includes(required), true, `catalog in payload contains ${required}`);
+  }
+  const acceptanceGap = catalog!.find((entry) => entry.trigger === "acceptance-gap");
+  assert.equal(acceptanceGap?.class, "report");
+  assert.ok((acceptanceGap?.meaning ?? "").length > 0);
+});
+
+test("sweep payload echoes continuity state and reconcile digest exactly as provided", async () => {
+  const { advance, sender, service, watcherId } = setupService();
+  const inputs = fixtureSweepInputs();
+  const payload = await deliveredSweepPayload(service, sender, watcherId as string, advance, inputs);
+  assert.deepEqual(payload.continuity, JSON.parse(JSON.stringify(inputs.continuity)), "continuity echoed byte-faithfully");
+  assert.deepEqual(payload.reconcile, JSON.parse(JSON.stringify(inputs.reconcile)), "reconcile digest echoed byte-faithfully");
+});
+
+test("sweep payload without inputs marks continuity and reconcile explicitly unavailable - never silent omission", async () => {
+  const { advance, sender, service, watcherId } = setupService();
+  service.enqueueDoorbell({ event: "agent.turn.failed", workspaceId: "ws-1", agentId: "peer-1" });
+  advance(3_000);
+  service.tick();
+  await service.flush();
+  const payload = extractJson(sender.sendsTo(watcherId as string)[0]!.text) as {
+    continuity: { status: string; prior: unknown; notes: string[] };
+    reconcile: { status: string; incidents: unknown[]; capabilityGaps: unknown[]; notes: string[] };
+  };
+  assert.equal(payload.continuity.status, "unavailable", "continuity explicitly unavailable");
+  assert.equal(payload.continuity.prior, null);
+  assert.ok(payload.continuity.notes.length > 0, "continuity note explains the omission");
+  assert.equal(payload.reconcile.status, "unavailable", "reconcile explicitly unavailable");
+  assert.deepEqual(payload.reconcile.incidents, []);
+  assert.deepEqual(payload.reconcile.capabilityGaps, []);
+  assert.ok(payload.reconcile.notes.length > 0, "reconcile note explains the omission");
+});
+
+test("buildReconcileDigest keeps only open and acknowledged items, sorted, with exact field shape", () => {
+  const digest = buildReconcileDigest({
+    kind: "snapshot",
+    incidents: [
+      { id: "incident-b", state: "acknowledged", severity: "urgent", fingerprint: "fp-b" },
+      { id: "incident-a", state: "open", severity: "warning", fingerprint: "fp-a" },
+      { id: "incident-resolved", state: "resolved", severity: "info", fingerprint: "fp-r" },
+      { id: "incident-noise", state: "noise", severity: "info", fingerprint: "fp-n" },
+    ],
+    capabilityGaps: [
+      { id: "gap-b", status: "open", capability: "permission lease" },
+      { id: "gap-a", status: "acknowledged", capability: "watcher seat" },
+      { id: "gap-resolved", status: "resolved", capability: "old gap" },
+    ],
+  } as never);
+  assert.equal(digest.status, "ok");
+  assert.deepEqual(
+    digest.incidents.map((entry) => entry.id),
+    ["incident-a", "incident-b"],
+    "open+acknowledged only, sorted by id",
+  );
+  assert.deepEqual(digest.incidents[0], { id: "incident-a", state: "open", severity: "warning", fingerprint: "fp-a" });
+  assert.deepEqual(
+    digest.capabilityGaps.map((entry) => entry.id),
+    ["gap-a", "gap-b"],
+    "open+acknowledged only, sorted by id",
+  );
+  assert.deepEqual(digest.capabilityGaps[0], { id: "gap-a", status: "acknowledged", capability: "watcher seat" });
+  assert.deepEqual(digest.notes, []);
+});
+
+test("buildReconcileDigest is bounded: overflow surfaces as truncation notes, never silent drops", () => {
+  const incidents = Array.from({ length: 40 }, (_, index) => ({
+    id: `incident-${String(index).padStart(3, "0")}`,
+    state: "open",
+    severity: "info",
+    fingerprint: `fp-${index}`,
+  }));
+  const digest = buildReconcileDigest({ kind: "snapshot", incidents, capabilityGaps: [] } as never);
+  assert.equal(digest.status, "ok");
+  assert.ok(digest.incidents.length < incidents.length, "digest is capped");
+  assert.ok(
+    digest.notes.some((note) => /truncated/i.test(note) && /incident/i.test(note)),
+    "truncation surfaces in notes",
+  );
+});
+
+test("buildReconcileDigest absent and unavailable shapes are explicit, never empty-ok", () => {
+  const absent = buildReconcileDigest({ kind: "absent" } as never);
+  assert.equal(absent.status, "absent");
+  assert.deepEqual(absent.incidents, []);
+  assert.deepEqual(absent.capabilityGaps, []);
+  const unavailable = buildReconcileDigest({ kind: "unavailable", error: "ledger quarantined mid-read" } as never);
+  assert.equal(unavailable.status, "unavailable");
+  assert.deepEqual(unavailable.incidents, []);
+  assert.ok(unavailable.notes.some((note) => note.includes("ledger quarantined mid-read")), "error detail surfaces in notes");
+});
+
+test("advanceSweepContinuity advances on validated non-truncated output and carries coverage plus unknowns", () => {
+  const output = {
+    attention: [],
+    evidenceRefs: [],
+    quote: [],
+    coverage: { windowStart: "activity:peer-1:turn-1", windowEnd: "activity:peer-1:turn-9", agentsObserved: ["peer-1"], truncated: false },
+    confidence: "high",
+    unknowns: ["peer-2 timeline unreadable"],
+  };
+  const first = advanceSweepContinuity(null, output as never, "2026-01-01T00:00:10.000Z");
+  assert.ok(first !== null);
+  assert.equal(first!.version, 1);
+  assert.equal(first!.sweepSequence, 1, "first validated sweep starts the sequence");
+  assert.equal(first!.updatedAt, "2026-01-01T00:00:10.000Z");
+  assert.deepEqual(first!.coverage, output.coverage);
+  assert.deepEqual(first!.unknowns, output.unknowns);
+  const second = advanceSweepContinuity(first, output as never, "2026-01-01T00:00:20.000Z");
+  assert.equal(second!.sweepSequence, 2, "sequence increments per validated sweep");
+});
+
+test("advanceSweepContinuity never advances past unread evidence: truncated coverage returns null", () => {
+  const truncatedOutput = {
+    attention: [],
+    evidenceRefs: [],
+    quote: [],
+    coverage: { windowStart: null, windowEnd: "activity:peer-1:turn-9", agentsObserved: [], truncated: true },
+    confidence: "low",
+    unknowns: [],
+  };
+  const prior = advanceSweepContinuity(null, { ...truncatedOutput, coverage: { ...truncatedOutput.coverage, truncated: false } } as never, "2026-01-01T00:00:10.000Z");
+  const result = advanceSweepContinuity(prior, truncatedOutput as never, "2026-01-01T00:00:20.000Z");
+  assert.equal(result, null, "truncated coverage means unread evidence - no state advance");
+});
+
+test("validateSweepContinuityState accepts a well-formed state and rejects corrupt shapes", () => {
+  const valid = fixtureContinuityState();
+  const validated = validateSweepContinuityState(valid);
+  assert.deepEqual(validated, valid);
+  for (const corrupt of [
+    null,
+    "text",
+    { version: 2, sweepSequence: 1, updatedAt: "x", coverage: valid.coverage, unknowns: [] },
+    { version: 1, sweepSequence: "three", updatedAt: "x", coverage: valid.coverage, unknowns: [] },
+    { version: 1, sweepSequence: 1, updatedAt: "x", coverage: valid.coverage },
+    { version: 1, sweepSequence: 1, updatedAt: "x", coverage: null, unknowns: [] },
+  ]) {
+    assert.equal(validateSweepContinuityState(corrupt), null, JSON.stringify(corrupt).slice(0, 80));
+  }
+});
+
+test("ingestWatcherText exposes the validated output for continuity advance - or null when malformed", () => {
+  const { service } = setupService();
+  const ok = service.ingestWatcherText(watcherReport([reportItem]));
+  assert.equal(ok.ok, true);
+  assert.ok(ok.output !== null, "validated output exposed");
+  assert.equal(ok.output!.coverage.windowEnd, "activity:peer-1:turn-7");
+  const bad = service.ingestWatcherText("not json at all");
+  assert.equal(bad.ok, false);
+  assert.equal(bad.output, null, "malformed output exposes nothing");
 });

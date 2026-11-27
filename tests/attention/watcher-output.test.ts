@@ -17,6 +17,10 @@ function validOutput(): Record<string, unknown> {
         summary: "peer turn failed while implementing schema",
         agents: ["peer-1"],
         refs: ["activity:peer-1:turn-7"],
+        // SLP-ATT-01 in-place update justification: the output contract gains the
+        // required asOf key (staleness detectability, acceptance item 4). Fixtures
+        // gain the key with a valid ISO value; no assertion is weakened or removed.
+        asOf: "2026-01-01T00:00:07.000Z",
       },
     ],
     evidenceRefs: ["activity:peer-1:turn-7", "desk:handoff:hb-1"],
@@ -180,6 +184,7 @@ describe("watcher output validation — malformed inputs never pass", () => {
       summary: `item ${i}`,
       agents: [],
       refs: [],
+      asOf: null,
     }));
     assert.equal(validateWatcherOutput(v).ok, false, "51 attention items exceeds cap");
   });
@@ -304,5 +309,51 @@ describe("watcher output validation — diagnostics are typed and bounded", () =
     assert.equal(result.ok, false);
     assert.ok(result.diagnostics.length >= 1);
     assert.ok(result.diagnostics.length <= 50, "diagnostics bounded");
+  });
+});
+
+describe("watcher output validation — asOf staleness contract (SLP-ATT-01)", () => {
+  test("an attention item missing the asOf key is a schema violation and never passes", () => {
+    // Staleness detectability is structural: the key must be present even when null,
+    // so a batch can never silently mix stale and current items.
+    const v = validOutput();
+    delete (v.attention as Array<Record<string, unknown>>)[0]!.asOf;
+    const result = validateWatcherOutput(v);
+    assert.equal(result.ok, false);
+    assert.equal(result.diagnostics.some((d) => d.code === "schema-violation"), true);
+  });
+
+  test("asOf accepts ISO 8601 timestamps with zone, milliseconds or offset", () => {
+    for (const asOf of ["2026-01-01T00:00:07Z", "2026-01-01T00:00:07.000Z", "2026-01-01T09:00:07+09:00", "2026-01-01T00:00:07"]) {
+      const v = validOutput();
+      (v.attention as Array<Record<string, unknown>>)[0]!.asOf = asOf;
+      assert.equal(validateWatcherOutput(v).ok, true, asOf);
+    }
+  });
+
+  test("asOf null is valid - explicit absence of timestamped evidence", () => {
+    const v = validOutput();
+    (v.attention as Array<Record<string, unknown>>)[0]!.asOf = null;
+    const result = validateWatcherOutput(v);
+    assert.equal(result.ok, true);
+    if (result.ok) {
+      assert.equal(result.output.attention[0]!.asOf, null);
+    }
+  });
+
+  test("non-ISO asOf strings are rejected - staleness comparisons require a strict format", () => {
+    for (const asOf of ["yesterday", "01/01/2026", "2026-01-01", "turn-7", ""]) {
+      const v = validOutput();
+      (v.attention as Array<Record<string, unknown>>)[0]!.asOf = asOf;
+      assert.equal(validateWatcherOutput(v).ok, false, JSON.stringify(asOf));
+    }
+  });
+
+  test("wrong-typed asOf values are rejected", () => {
+    for (const asOf of [42, true, {}, []]) {
+      const v = validOutput();
+      (v.attention as Array<Record<string, unknown>>)[0]!.asOf = asOf;
+      assert.equal(validateWatcherOutput(v).ok, false, JSON.stringify(asOf));
+    }
   });
 });

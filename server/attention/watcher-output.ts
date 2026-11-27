@@ -46,12 +46,25 @@ const refSchema = z
 export const attentionClassSchema = z.enum(["urgent", "report", "log"]);
 export type AttentionClass = z.infer<typeof attentionClassSchema>;
 
+/**
+ * Staleness contract: every attention item carries an explicit `asOf` key —
+ * the ISO 8601 timestamp of the newest primary evidence backing the item,
+ * or null when no timestamped evidence exists. The key is required even
+ * when null so a batch can never silently mix stale and current items:
+ * every item's temporal positioning is visible by construction (KI-05).
+ */
+export const ASOF_MAX_CHARS = 64;
+export const ASOF_ISO_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?(Z|[+-]\d{2}:\d{2})?$/;
+
+export const asOfSchema = z.union([z.string().max(ASOF_MAX_CHARS).regex(ASOF_ISO_REGEX, "asOf must be an ISO 8601 timestamp"), z.null()]);
+
 export const attentionItemSchema = z.strictObject({
   class: attentionClassSchema,
   trigger: z.string().min(1).max(TRIGGER_MAX_CHARS),
   summary: z.string().min(1).max(SUMMARY_MAX_CHARS),
   agents: z.array(z.string().min(1).max(AGENT_ID_MAX_CHARS)).max(AGENTS_PER_ITEM_MAX),
   refs: z.array(refSchema).max(REFS_PER_ITEM_MAX),
+  asOf: asOfSchema,
 });
 export type AttentionItem = z.infer<typeof attentionItemSchema>;
 
