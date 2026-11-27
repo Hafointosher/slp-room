@@ -34,16 +34,38 @@ interface FakeWorkspaceState {
   metadata: Record<string, unknown>;
 }
 
-function fakePaseoFor(workspace: FakeWorkspaceState) {
+interface FakeListOptions {
+  pageSize?: number;
+  omitList?: boolean;
+  listError?: Error;
+}
+
+function fakePaseoFor(workspaces: FakeWorkspaceState | FakeWorkspaceState[], listOptions: FakeListOptions = {}) {
+  const all = Array.isArray(workspaces) ? workspaces : [workspaces];
   const metadataPatches: Array<Record<string, unknown>> = [];
+  const listCalls: Array<{ cursor: string | null; limit: number | null }> = [];
+  const list = async (input: unknown) => {
+    const record = typeof input === "object" && input !== null ? (input as Record<string, unknown>) : {};
+    const page = typeof record.page === "object" && record.page !== null ? (record.page as Record<string, unknown>) : {};
+    const cursor = typeof page.cursor === "string" ? page.cursor : null;
+    const limit = typeof page.limit === "number" ? page.limit : null;
+    listCalls.push({ cursor, limit });
+    if (listOptions.listError !== undefined) throw listOptions.listError;
+    const pageSize = listOptions.pageSize ?? 200;
+    const start = cursor === null ? 0 : Number(cursor);
+    const slice = all.slice(start, start + pageSize);
+    const nextCursor = start + pageSize < all.length ? String(start + pageSize) : null;
+    return { requestId: "fake-request", entries: slice, pageInfo: { nextCursor } };
+  };
   const paseo = {
     workspaces: {
       ref(id: string) {
-        assert.equal(id, workspace.id);
+        const workspace = all.find((candidate) => candidate.id === id) ?? null;
         return {
           current: () => workspace,
           refresh: async () => workspace,
           setMetadata: async (patch: Record<string, unknown>) => {
+            if (workspace === null) throw new Error(`setMetadata for unknown workspace ${id}`);
             metadataPatches.push(structuredClone(patch) as Record<string, unknown>);
             for (const [key, value] of Object.entries(patch)) {
               if (value === null) delete workspace.metadata[key];
@@ -52,9 +74,10 @@ function fakePaseoFor(workspace: FakeWorkspaceState) {
           },
         };
       },
+      ...(listOptions.omitList === true ? {} : { list }),
     },
   };
-  return { paseo, metadataPatches };
+  return { paseo, metadataPatches, listCalls };
 }
 
 function contextWithPaseo(paseo: unknown): PluginHandlerContext {
@@ -292,4 +315,109 @@ test("merge queue status is read-only and merge gate execution records evidence 
     assert.equal(stored.pushed, false);
   }
   assert.equal(gateCalls.length, 1);
+});
+
+test("status without selection enumerates the SLP registry with truthful mixed enabled states", async (t) => {
+  const enabledCwd = await makeTempWorkspace(t);
+  const disabledCwd = await makeTempWorkspace(t);
+  const plainCwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const enabledWs: FakeWorkspaceState = { id: "ws-enabled", workspaceDirectory: enabledCwd, metadata: {} };
+  const disabledWs: FakeWorkspaceState = { id: "ws-disabled", workspaceDirectory: disabledCwd, metadata: { "slp/enabled": false } };
+  const plainWs: FakeWorkspaceState = { id: "ws-plain", workspaceDirectory: plainCwd, metadata: {} };
+  const { paseo } = fakePaseoFor([enabledWs, disabledWs, plainWs]);
+  const handlers = createRpcHandlers(runtime);
+
+  const enabled = await handlers.workspaceEnable({ workspaceId: "ws-enabled" }, contextWithPaseo(paseo));
+  assert.equal(enabled.status, "enabled");
+
+  const status = await handlers.status({}, contextWithPaseo(paseo));
+  assert.equal(slpStatusRpc.output.safeParse(status).success, true, JSON.stringify(slpStatusRpc.output.safeParse(status).success ? {} : slpStatusRpc.output.safeParse(status).error?.issues));
+  assert.equal(status.selectedWorkspace, null, "no selection input means no selected workspace");
+
+  const ids = status.workspaces.map((entry) => entry.workspace.workspaceId);
+  assert.deepEqual(ids, ["ws-disabled", "ws-enabled"], "registry carries exactly the workspaces with slp/enabled metadata, sorted deterministically by workspace id");
+
+  const disabledEntry = status.workspaces[0];
+  assert.equal(disabledEntry?.enabled, false, "explicitly disabled workspace is enumerated with enabled false, not dropped or inverted");
+  assert.equal(disabledEntry?.desk.deskExists, false);
+
+  const enabledEntry = status.workspaces[1];
+  assert.equal(enabledEntry?.enabled, true);
+  assert.equal(enabledEntry?.desk.deskExists, true);
+  assert.equal(enabledEntry?.desk.error, null);
+
+  assert.equal(ids.includes("ws-plain"), false, "workspace without slp/enabled metadata is not in the registry");
+  try {
+    await access(join(plainCwd, ".paseo-slp"));
+    assert.fail("enumeration must not create .paseo-slp in any workspace");
+  } catch (error) {
+    assert.equal((error as NodeJS.ErrnoException).code, "ENOENT");
+  }
+  try {
+    await access(join(disabledCwd, ".paseo-slp"));
+    assert.fail("enumeration must not create .paseo-slp in any workspace");
+  } catch (error) {
+    assert.equal((error as NodeJS.ErrnoException).code, "ENOENT");
+  }
+});
+
+test("status enumeration paginates through every workspace page", async (t) => {
+  const firstCwd = await makeTempWorkspace(t);
+  const secondCwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const first: FakeWorkspaceState = { id: "ws-first", workspaceDirectory: firstCwd, metadata: { "slp/enabled": true } };
+  const second: FakeWorkspaceState = { id: "ws-second", workspaceDirectory: secondCwd, metadata: { "slp/enabled": true } };
+  const { paseo, listCalls } = fakePaseoFor([first, second], { pageSize: 1 });
+  const handlers = createRpcHandlers(runtime);
+
+  const status = await handlers.status({}, contextWithPaseo(paseo));
+  assert.deepEqual(
+    status.workspaces.map((entry) => entry.workspace.workspaceId).sort(),
+    ["ws-first", "ws-second"],
+  );
+  assert.equal(listCalls.length >= 2, true, "enumeration must follow pagination cursors");
+  assert.deepEqual(listCalls[0], { cursor: null, limit: 200 });
+  assert.equal(listCalls[1]?.cursor, "1", "second page request carries the cursor from the first page");
+});
+
+test("status fails honestly instead of returning false-empty data when host enumeration is unavailable or failing", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "ws-1", workspaceDirectory: cwd, metadata: { "slp/enabled": true } };
+  const handlers = createRpcHandlers(runtime);
+
+  const missing = fakePaseoFor([workspace], { omitList: true });
+  await assert.rejects(
+    handlers.status({}, contextWithPaseo(missing.paseo)),
+    /enumerate|list/,
+    "absent workspaces.list must not silently produce an empty registry",
+  );
+
+  const failing = fakePaseoFor([workspace], { listError: new Error("daemon connection lost") });
+  await assert.rejects(
+    handlers.status({}, contextWithPaseo(failing.paseo)),
+    /daemon connection lost/,
+    "list failure must propagate rather than masquerade as an empty registry",
+  );
+});
+
+test("status selection resolution is independent from registry enumeration", async (t) => {
+  const enabledCwd = await makeTempWorkspace(t);
+  const otherCwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const enabledWs: FakeWorkspaceState = { id: "ws-enabled", workspaceDirectory: enabledCwd, metadata: { "slp/enabled": true } };
+  const otherWs: FakeWorkspaceState = { id: "ws-other", workspaceDirectory: otherCwd, metadata: { "slp/enabled": false } };
+  const { paseo } = fakePaseoFor([enabledWs, otherWs]);
+  const handlers = createRpcHandlers(runtime);
+
+  const status = await handlers.status({ workspaceId: "ws-enabled" }, contextWithPaseo(paseo));
+  assert.equal(slpStatusRpc.output.safeParse(status).success, true);
+  assert.equal(status.selectedWorkspace?.workspace.workspaceId, "ws-enabled");
+  assert.equal(status.selectedWorkspace?.enabled, true);
+  assert.deepEqual(
+    status.workspaces.map((entry) => entry.workspace.workspaceId),
+    ["ws-enabled", "ws-other"],
+    "registry enumeration is the full truth even when a selection is resolved",
+  );
 });

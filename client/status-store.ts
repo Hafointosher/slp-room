@@ -87,6 +87,14 @@ export function createSlpStatusStore(deps: SlpStatusStoreDeps) {
 export type SlpStatusStore = ReturnType<typeof createSlpStatusStore>;
 export type SlpWorkspaceSummary = SlpStatusSnapshot["workspaces"][number];
 
+export function findWorkspaceSummary(
+  snapshot: SlpStatusSnapshot | null | undefined,
+  workspaceId: string | null | undefined,
+): SlpWorkspaceSummary | null {
+  if (snapshot == null || workspaceId == null) return null;
+  return snapshot.workspaces.find((entry) => entry.workspace.workspaceId === workspaceId) ?? null;
+}
+
 let sharedStore: SlpStatusStore | null = null;
 let latestFetch: (() => Promise<SlpStatusSnapshot>) | null = null;
 
@@ -116,9 +124,5 @@ export function useWorkspaceSlpSummary(workspaceId: string | null | undefined): 
   state: SlpStatusState;
 } {
   const { state } = useSlpGlobalStatus();
-  const summary =
-    workspaceId == null
-      ? null
-      : (state.data?.workspaces.find((entry) => entry.workspace.workspaceId === workspaceId) ?? null);
-  return { summary, state };
+  return { summary: findWorkspaceSummary(state.data, workspaceId), state };
 }

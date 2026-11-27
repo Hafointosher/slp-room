@@ -74,6 +74,58 @@ test("status and ping outputs parse the documented English runtime shape", () =>
     workspaces: [],
   });
   assert.equal(status.ok, true);
+
+  // The wire contract already carries a multi-workspace registry: enabled state and desk
+  // status per workspace, with selectedWorkspace as a separate concept. This shape is
+  // pinned exactly so the enumeration repair cannot drift the contract.
+  const desk = {
+    workspaceCwd: "C:\\Users\\Test User\\demo repo",
+    workspaceKey: "workspace-v1:" + "0".repeat(64),
+    deskDir: "C:\\Users\\Test User\\demo repo\\.paseo-slp\\desk",
+    protocolPath: "C:\\Users\\Test User\\demo repo\\.paseo-slp\\workspace-protocol.md",
+    deskExists: true,
+    protocolExists: true,
+    open: true,
+    lastSequence: 12,
+    counts: {
+      assignments: 2,
+      candidates: 1,
+      reviews: 1,
+      verdicts: 1,
+      handoffs: 0,
+      incidents: 0,
+      integrationAttempts: 0,
+      mergeQueue: 0,
+      capabilityGaps: 0,
+    },
+    error: null,
+  };
+  const populated = slpStatusRpc.output.parse({
+    ok: true,
+    plugin: { id: "slp-room", deskSchemaVersion: 1, deskEventSchemaVersion: 1 },
+    activation: { available: true },
+    selectedWorkspace: {
+      workspace: { workspaceId: "ws-enabled", cwd: "C:\\Users\\Test User\\demo repo", key: "workspace-v1:" + "0".repeat(64) },
+      enabled: true,
+      desk,
+    },
+    workspaces: [
+      {
+        workspace: { workspaceId: "ws-disabled", cwd: "C:\\Users\\Test User\\other repo", key: "workspace-v1:" + "1".repeat(64) },
+        enabled: false,
+        desk: { ...desk, deskExists: false, open: false, lastSequence: 0 },
+      },
+      {
+        workspace: { workspaceId: "ws-enabled", cwd: "C:\\Users\\Test User\\demo repo", key: "workspace-v1:" + "0".repeat(64) },
+        enabled: true,
+        desk,
+      },
+    ],
+  });
+  assert.equal(populated.workspaces.length, 2);
+  assert.equal(populated.workspaces[0]?.enabled, false);
+  assert.equal(populated.workspaces[1]?.enabled, true);
+  assert.equal(populated.selectedWorkspace?.workspace.workspaceId, "ws-enabled");
 });
 
 test("activation outputs include typed capability-gap branches", () => {

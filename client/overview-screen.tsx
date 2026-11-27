@@ -10,7 +10,9 @@ import {
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { describeRpcError, slpWorkspaceEnableRpc } from "./rpc.ts";
 // @ts-ignore
-import { useSlpGlobalStatus, type SlpWorkspaceSummary } from "./status-store.ts";
+import { useSlpGlobalStatus } from "./status-store.ts";
+// @ts-ignore
+import { buildOverviewModel, type OverviewRowView } from "./view-model.ts";
 // @ts-ignore
 import {
   ActionButton,
@@ -36,7 +38,7 @@ function formatLoadedAt(fetchedAt: number | null): string | null {
 
 function WorkspaceRow({
   workspaceRef,
-  summary,
+  row,
   busy,
   onEnable,
   onOpen,
@@ -44,7 +46,7 @@ function WorkspaceRow({
   theme,
 }: {
   workspaceRef: WorkspaceRef;
-  summary: SlpWorkspaceSummary | null;
+  row: OverviewRowView;
   busy: boolean;
   onEnable(): void;
   onOpen(): void;
@@ -56,27 +58,27 @@ function WorkspaceRow({
     title: current.title,
     directory: current.directory,
   }));
-  const deskError = summary?.desk.error ?? null;
-  const counts = summary?.desk.counts ?? null;
+  const deskError = row.summary?.desk.error ?? null;
+  const counts = row.summary?.desk.counts ?? null;
   return (
     <View style={styles.stackItem}>
       <View style={styles.rowBetween}>
         <Text style={styles.bodyText}>{workspace?.title ?? workspace?.name ?? "(workspace)"}</Text>
-        {summary?.enabled ? (
+        {row.enabled ? (
           <StatusPill label="Phòng SLP" tone={deskError ? "danger" : "success"} styles={styles} theme={theme} />
         ) : (
           <StatusPill label="Chưa bật" tone="muted" styles={styles} theme={theme} />
         )}
       </View>
-      {summary?.enabled && counts ? (
+      {row.enabled && counts ? (
         <Text style={styles.smallText}>
-          {`Bàn: ${counts.assignments} assignment · ${counts.verdicts} verdict · seq ${summary?.desk.lastSequence ?? 0}`}
+          {`Bàn: ${counts.assignments} assignment · ${counts.verdicts} verdict · seq ${row.summary?.desk.lastSequence ?? 0}`}
         </Text>
       ) : null}
       {deskError ? <Text style={styles.smallText}>{deskError.message}</Text> : null}
       <View style={styles.row}>
         <ActionButton label="Mở workspace" kind="secondary" onPress={onOpen} styles={styles} theme={theme} />
-        {!summary?.enabled ? (
+        {!row.enabled ? (
           <ActionButton label="Bật SLP" onPress={onEnable} pending={busy} styles={styles} theme={theme} />
         ) : null}
       </View>
@@ -93,8 +95,8 @@ export function OverviewScreen({ theme, layout, navigation }: PluginScreenProps)
   const [actionError, setActionError] = useState<string | null>(null);
 
   const activation = state.data?.activation ?? null;
-  const summaries = state.data?.workspaces ?? [];
-  const enabledCount = summaries.filter((entry) => entry.enabled).length;
+  const overview = buildOverviewModel(workspaceRefs.map((ref) => ref.id), state.data);
+  const rowsById = new Map(overview.rows.map((row) => [row.workspaceId, row]));
   const loadedAt = formatLoadedAt(state.fetchedAt);
 
   const enableWorkspace = async (workspaceId: string) => {
@@ -135,13 +137,13 @@ export function OverviewScreen({ theme, layout, navigation }: PluginScreenProps)
       >
         <View style={styles.row}>
           <StatusPill
-            label={activation?.available ? "Đang bật" : "Chưa kích hoạt"}
-            tone={activation?.available ? "success" : "warning"}
+            label={overview.activationEnabled ? "Đang bật" : "Chưa kích hoạt"}
+            tone={overview.activationEnabled ? "success" : "warning"}
             styles={styles}
             theme={theme}
           />
           <Text style={styles.smallText}>
-            {`${enabledCount} workspace có phòng`}
+            {`${overview.enabledCount} workspace có phòng`}
             {loadedAt ? ` · tải lúc ${loadedAt}` : ""}
           </Text>
         </View>
@@ -178,7 +180,7 @@ export function OverviewScreen({ theme, layout, navigation }: PluginScreenProps)
             <WorkspaceRow
               key={ref.id}
               workspaceRef={ref}
-              summary={summaries.find((entry) => entry.workspace.workspaceId === ref.id) ?? null}
+              row={rowsById.get(ref.id) ?? { workspaceId: ref.id, inRegistry: false, enabled: false, summary: null }}
               busy={pendingId === ref.id}
               onEnable={() => void enableWorkspace(ref.id)}
               onOpen={() => navigation?.openWorkspace({ workspaceId: ref.id })}

@@ -64,6 +64,44 @@ function paseoWorkspaces(context: PluginHandlerContext): Record<string, unknown>
   return asRecord(asRecord(context)?.paseo)?.workspaces as Record<string, unknown> | null ?? null;
 }
 
+const WORKSPACE_LIST_PAGE_LIMIT = 200;
+const WORKSPACE_LIST_MAX_PAGES = 64;
+
+function workspaceListPageFrom(value: unknown): { entries: unknown[]; nextCursor: string | null } {
+  const record = asRecord(value);
+  const entries = Array.isArray(record?.entries) ? record.entries : [];
+  const pageInfo = asRecord(record?.pageInfo);
+  const nextCursor = typeof pageInfo?.nextCursor === "string" && pageInfo.nextCursor.length > 0 ? pageInfo.nextCursor : null;
+  return { entries, nextCursor };
+}
+
+async function listAllHostWorkspaces(workspaces: Record<string, unknown>): Promise<unknown[]> {
+  const list = workspaces.list;
+  if (typeof list !== "function") {
+    throw new Error("host API cannot enumerate workspaces server-side: paseo.workspaces.list is unavailable");
+  }
+  const entries: unknown[] = [];
+  let cursor: string | null = null;
+  for (let page = 0; page < WORKSPACE_LIST_MAX_PAGES; page += 1) {
+    const input: { page: { limit: number; cursor?: string } } = { page: { limit: WORKSPACE_LIST_PAGE_LIMIT } };
+    if (cursor !== null) input.page.cursor = cursor;
+    const result = workspaceListPageFrom(await (list as (input: unknown) => Promise<unknown>).call(workspaces, input));
+    entries.push(...result.entries);
+    cursor = result.nextCursor;
+    if (cursor === null) return entries;
+  }
+  throw new Error(`host workspace enumeration exceeded ${WORKSPACE_LIST_MAX_PAGES} pages without completing`);
+}
+
+function hostWorkspaceIdFrom(value: unknown): string | null {
+  const id = asRecord(value)?.id;
+  return typeof id === "string" && id.length > 0 ? id : null;
+}
+
+function compareNullableStrings(left: string | null, right: string | null): number {
+  return (left ?? "").localeCompare(right ?? "");
+}
+
 async function resolveWorkspace(
   input: { workspaceId?: string | undefined; workspaceCwd?: string | undefined },
   context: PluginHandlerContext,
@@ -183,12 +221,37 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
           selectedWorkspace = null;
         }
       }
+
+      // The SLP registry is every host workspace carrying the `slp/enabled` metadata key
+      // (true or false), enumerated from the daemon workspace list independent of any
+      // selection input. Enumeration failure must propagate: returning a partial or empty
+      // registry here would display false absence-of-enablement as truth.
+      const workspacesApi = paseoWorkspaces(context) ?? {};
+      const hostEntries = await listAllHostWorkspaces(workspacesApi);
+      const registry = [];
+      for (const entry of hostEntries) {
+        const metadata = workspaceMetadataFrom(entry);
+        if (!("slp/enabled" in metadata)) continue;
+        const cwd = workspaceCwdFrom(entry);
+        if (cwd === null) continue;
+        const desk = await runtime.deskRuntime.status(cwd);
+        registry.push({
+          workspace: runtime.mergeAdapter.workspaceRef(cwd, hostWorkspaceIdFrom(entry)),
+          enabled: metadata["slp/enabled"] === true,
+          desk,
+        });
+      }
+      registry.sort((left, right) =>
+        compareNullableStrings(left.workspace.workspaceId, right.workspace.workspaceId) ||
+        left.workspace.cwd.localeCompare(right.workspace.cwd),
+      );
+
       return {
         ok: true,
         plugin: { id: "slp-room" as const, deskSchemaVersion: 1 as const, deskEventSchemaVersion: 1 as const },
         activation: activationAvailable(runtime.activation),
         selectedWorkspace,
-        workspaces: selectedWorkspace === null ? [] : [selectedWorkspace],
+        workspaces: registry,
       };
     },
 

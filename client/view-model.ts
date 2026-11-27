@@ -1,3 +1,7 @@
+import type { RpcOutput } from "@getpaseo/plugin";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import type { slpStatusRpc } from "../shared/rpc.ts";
+
 export interface Normalized<T> {
   value: T;
   issues: string[];
@@ -1298,6 +1302,67 @@ export function mergeRoomData(
     value: merged,
     issues: uniqueStrings([...status.issues, ...attention.issues, ...mergeQueue.issues]),
     recognized: status.recognized || attention.recognized || mergeQueue.recognized,
+  };
+}
+
+export type SlpOverviewStatus = RpcOutput<typeof slpStatusRpc>;
+export type SlpOverviewRegistryEntry = SlpOverviewStatus["workspaces"][number];
+
+export interface OverviewRowView {
+  workspaceId: string;
+  inRegistry: boolean;
+  enabled: boolean;
+  summary: SlpOverviewRegistryEntry | null;
+}
+
+export interface OverviewView {
+  rows: OverviewRowView[];
+  enabledCount: number;
+  orphanCount: number;
+  activationEnabled: boolean;
+  selectedWorkspaceId: string | null;
+}
+
+// Exact semantic definition, pinned by tests:
+// - The SLP registry (`status.workspaces`) is the authoritative enablement truth. A host
+//   workspace row is enabled exactly when a registry entry exists for its id AND that
+//   entry carries enabled true. Host workspaces absent from the registry are not enabled.
+// - `enabledCount` counts enabled registry entries, including orphan rooms missing from
+//   the host session snapshot; the selected workspace is a distinct concept and never
+//   contributes to rows or counts.
+// - The activation pill (`activationEnabled`) is true exactly when at least one workspace
+//   is genuinely enabled (enabledCount > 0). It never maps activation module registration
+//   (`activation.available`) — module registration is host capability, not enablement.
+export function buildOverviewModel(
+  hostWorkspaceIds: readonly string[],
+  status: SlpOverviewStatus | null,
+): OverviewView {
+  const registry = status?.workspaces ?? [];
+  const byId = new Map<string, SlpOverviewRegistryEntry>();
+  for (const entry of registry) {
+    const id = entry.workspace.workspaceId;
+    if (id !== null && !byId.has(id)) byId.set(id, entry);
+  }
+  const rows = hostWorkspaceIds.map((workspaceId) => {
+    const summary = byId.get(workspaceId) ?? null;
+    return {
+      workspaceId,
+      inRegistry: summary !== null,
+      enabled: summary?.enabled === true,
+      summary,
+    };
+  });
+  const hostIds = new Set(hostWorkspaceIds);
+  const enabledCount = registry.filter((entry) => entry.enabled).length;
+  const orphanCount = registry.filter(
+    (entry) => entry.workspace.workspaceId === null || !hostIds.has(entry.workspace.workspaceId),
+  ).length;
+  return {
+    rows,
+    enabledCount,
+    orphanCount,
+    activationEnabled: enabledCount > 0,
+    selectedWorkspaceId: status?.selectedWorkspace?.workspace.workspaceId ?? null,
   };
 }
 

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { createSlpStatusStore, type SlpStatusSnapshot } from "../../client/status-store.ts";
+import { createSlpStatusStore, findWorkspaceSummary, type SlpStatusSnapshot } from "../../client/status-store.ts";
 
 function snapshot(enabled: boolean): SlpStatusSnapshot {
   return {
@@ -135,4 +135,30 @@ test("subscribeRefresh wires refresh-bus events to invalidate", async () => {
   assert.equal(calls, 2);
   store.dispose();
   assert.equal(captured.listener, null);
+});
+
+test("findWorkspaceSummary resolves registry entries by exact workspace id and never conflates selection", () => {
+  const base = snapshot(true);
+  const selectedOnly: SlpStatusSnapshot = {
+    ...base,
+    selectedWorkspace: {
+      workspace: { workspaceId: "ws-selected", cwd: "C:\\selected", key: "selected" },
+      enabled: true,
+      desk: base.workspaces[0]!.desk,
+    },
+  };
+
+  const hit = findWorkspaceSummary(selectedOnly, "ws-1");
+  assert.equal(hit?.workspace.workspaceId, "ws-1");
+  assert.equal(hit?.enabled, true);
+
+  assert.equal(
+    findWorkspaceSummary(selectedOnly, "ws-selected"),
+    null,
+    "the selected workspace is a distinct concept: absent from the registry means no summary",
+  );
+  assert.equal(findWorkspaceSummary(selectedOnly, "ws-missing"), null);
+  assert.equal(findWorkspaceSummary(selectedOnly, null), null);
+  assert.equal(findWorkspaceSummary(selectedOnly, undefined), null);
+  assert.equal(findWorkspaceSummary(null, "ws-1"), null);
 });

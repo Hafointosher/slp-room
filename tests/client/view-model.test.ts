@@ -5,6 +5,7 @@ import test from "node:test";
 import {
   CORE_PROVIDER_FAMILIES,
   attentionValidationLabel,
+  buildOverviewModel,
   createEmptySlpStatus,
   formatDateTime,
   groupMergeQueueByLane,
@@ -19,6 +20,7 @@ import {
   redactForDisplay,
   redactedJson,
   type MergeQueueItemView,
+  type SlpOverviewStatus,
 } from "../../client/view-model.ts";
 
 function deskStatus(overrides: Record<string, unknown> = {}) {
@@ -548,4 +550,110 @@ test("display redaction removes secret values and secret-bearing keys", () => {
   const rendered = redactedJson({ credentials: { password: "correct horse" }, note: "Bearer abcdefgh12345678" });
   assert.doesNotMatch(rendered, /correct horse|abcdefgh12345678/);
   assert.match(rendered, /\[đã che\]/);
+});
+
+function overviewFixture(input: {
+  registry?: { id: string | null; enabled: boolean; cwd?: string }[];
+  selected?: { id: string | null; enabled: boolean } | null;
+  activationAvailable?: boolean;
+}): SlpOverviewStatus {
+  const entryFor = (id: string | null, enabled: boolean, cwd?: string) => ({
+    workspace: { workspaceId: id, cwd: cwd ?? `C:/repo/${id ?? "unknown"}`, key: `workspace-v1:${id ?? "unknown"}` },
+    enabled,
+    desk: {
+      workspaceCwd: cwd ?? `C:/repo/${id ?? "unknown"}`,
+      workspaceKey: `workspace-v1:${id ?? "unknown"}`,
+      deskDir: "C:/repo/.paseo-slp/desk",
+      protocolPath: "C:/repo/.paseo-slp/workspace-protocol.md",
+      deskExists: enabled,
+      protocolExists: enabled,
+      open: enabled,
+      lastSequence: enabled ? 5 : 0,
+      counts: {
+        assignments: enabled ? 3 : 0,
+        candidates: 0,
+        reviews: 0,
+        verdicts: enabled ? 2 : 0,
+        handoffs: 0,
+        incidents: 0,
+        integrationAttempts: 0,
+        mergeQueue: 0,
+        capabilityGaps: 0,
+      },
+      error: null,
+    },
+  });
+  return {
+    ok: true,
+    plugin: { id: "slp-room", deskSchemaVersion: 1, deskEventSchemaVersion: 1 },
+    activation: { available: input.activationAvailable ?? false },
+    selectedWorkspace: input.selected ? entryFor(input.selected.id, input.selected.enabled) : null,
+    workspaces: (input.registry ?? []).map((entry) => entryFor(entry.id, entry.enabled, entry.cwd)),
+  };
+}
+
+test("buildOverviewModel joins host workspaces with registry truth while keeping the three concepts distinct", () => {
+  const status = overviewFixture({
+    registry: [
+      { id: "ws-a", enabled: true },
+      { id: "ws-b", enabled: false },
+      { id: "ws-z", enabled: true },
+    ],
+    selected: { id: "ws-c", enabled: true },
+    activationAvailable: true,
+  });
+
+  const model = buildOverviewModel(["ws-a", "ws-b", "ws-c"], status);
+
+  assert.deepEqual(
+    model.rows.map((row) => row.workspaceId),
+    ["ws-a", "ws-b", "ws-c"],
+    "rows follow the host workspace order exactly",
+  );
+  const [a, b, c] = model.rows;
+  assert.equal(a?.inRegistry, true);
+  assert.equal(a?.enabled, true);
+  assert.equal(a?.summary?.desk.counts.assignments, 3);
+  assert.equal(b?.inRegistry, true);
+  assert.equal(b?.enabled, false, "explicitly disabled registry entry rows show not-enabled truth");
+  assert.equal(c?.inRegistry, false);
+  assert.equal(c?.enabled, false, "host workspace outside the registry is not enabled even when it is the selected workspace");
+  assert.equal(c?.summary, null, "selection is never conflated with registry membership");
+
+  assert.equal(model.enabledCount, 2, "enabled count is registry truth including orphan rooms, never selection");
+  assert.equal(model.orphanCount, 1, "ws-z is a known SLP room absent from the host snapshot");
+  assert.equal(model.selectedWorkspaceId, "ws-c", "selection stays visible as its own concept");
+  assert.equal(model.activationEnabled, true);
+});
+
+test("activation pill semantics derive from real enablement only, never bare module registration", () => {
+  const registeredButNothingEnabled = buildOverviewModel(
+    ["ws-a"],
+    overviewFixture({ registry: [{ id: "ws-a", enabled: false }], activationAvailable: true }),
+  );
+  assert.equal(registeredButNothingEnabled.enabledCount, 0);
+  assert.equal(registeredButNothingEnabled.activationEnabled, false, "module registration alone must never light the pill");
+
+  const unregisteredButEnabled = buildOverviewModel(
+    ["ws-a"],
+    overviewFixture({ registry: [{ id: "ws-a", enabled: true }], activationAvailable: false }),
+  );
+  assert.equal(unregisteredButEnabled.activationEnabled, true, "real enablement lights the pill even when the activation module is absent");
+
+  const empty = buildOverviewModel([], null);
+  assert.equal(empty.activationEnabled, false);
+  assert.equal(empty.enabledCount, 0);
+});
+
+test("buildOverviewModel with no server data treats every host workspace as not enabled without inventing registry entries", () => {
+  const model = buildOverviewModel(["ws-a", "ws-b"], null);
+  assert.deepEqual(
+    model.rows.map((row) => [row.workspaceId, row.inRegistry, row.enabled, row.summary === null]),
+    [
+      ["ws-a", false, false, true],
+      ["ws-b", false, false, true],
+    ],
+  );
+  assert.equal(model.selectedWorkspaceId, null);
+  assert.equal(model.orphanCount, 0);
 });
