@@ -17,6 +17,8 @@ import { DeskError, DeskErrorCodes } from "./errors.ts";
 import { applyDeskEvent, createEmptySnapshot } from "./reducer.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { canonicalizePath } from "../util/paths.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { acquireDeskWriteLock, type DeskWriteLock } from "./lock.ts";
 
 type EventType = DeskEvent["type"];
 type EventFor<TType extends EventType> = Extract<DeskEvent, { type: TType }>;
@@ -43,18 +45,18 @@ export interface DeskRecoveryAction {
   backupPath?: string;
 }
 
-interface ParsedEventLog {
+export interface ParsedEventLog {
   events: DeskEvent[];
   snapshot: DeskSnapshot;
 }
 
-interface EventLogFailure {
+export interface EventLogFailure {
   line: number;
   reason: string;
   details?: unknown;
 }
 
-type LedgerLoadResult =
+export type LedgerLoadResult =
   | { status: "missing" }
   | { status: "valid"; snapshot: DeskSnapshot }
   | { status: "corrupt"; reason: string; details?: unknown };
@@ -122,7 +124,7 @@ async function readTextIfExists(path: string): Promise<string | null> {
   }
 }
 
-async function writeFileAtomic(path: string, text: string): Promise<void> {
+export async function writeFileAtomic(path: string, text: string): Promise<void> {
   const tempPath = join(dirname(path), `${basename(path)}.${process.pid}.${randomUUID()}.tmp`);
   let handle: Awaited<ReturnType<typeof openFile>> | null = null;
   try {
@@ -165,7 +167,7 @@ function unsafeTimestampPart(value: string): string {
   return value.replace(/[^0-9A-Za-z_-]/g, "-");
 }
 
-async function quarantineFile(path: string, quarantineDir: string, clock: () => string): Promise<string> {
+export async function quarantineFile(path: string, quarantineDir: string, clock: () => string): Promise<string> {
   await mkdir(quarantineDir, { recursive: true });
   const backupPath = join(
     quarantineDir,
@@ -195,7 +197,7 @@ function expectedEventId(seq: number, hash: string): string {
   return `evt-${seq}-${hash.slice(0, 16)}`;
 }
 
-function parseEventLog(text: string): { parsed?: ParsedEventLog; failure?: EventLogFailure } {
+export function parseEventLog(text: string): { parsed?: ParsedEventLog; failure?: EventLogFailure } {
   if (text.length > 0 && !text.endsWith("\n")) {
     return {
       failure: {
@@ -281,7 +283,7 @@ function parseEventLog(text: string): { parsed?: ParsedEventLog; failure?: Event
   return { parsed: { events, snapshot } };
 }
 
-async function loadLedger(path: string): Promise<LedgerLoadResult> {
+export async function loadLedger(path: string): Promise<LedgerLoadResult> {
   const text = await readTextIfExists(path);
   if (text === null) {
     return { status: "missing" };
@@ -307,7 +309,7 @@ async function loadLedger(path: string): Promise<LedgerLoadResult> {
   return { status: "valid", snapshot: parsed.data };
 }
 
-function hashAtSequence(events: DeskEvent[], sequence: number): string | null {
+export function hashAtSequence(events: DeskEvent[], sequence: number): string | null {
   if (sequence === 0) {
     return null;
   }
@@ -389,6 +391,7 @@ export class DeskStore {
   private readonly clock: () => string;
   private readonly idFactory: (kind: string) => string;
   private readonly key: string;
+  private readonly writeLock: DeskWriteLock | undefined;
   private tail: Promise<void> = Promise.resolve();
   private closed = false;
   private closePromise: Promise<void> | null = null;
@@ -400,6 +403,7 @@ export class DeskStore {
     idFactory: (kind: string) => string,
     key: string,
     recoveryActions: DeskRecoveryAction[],
+    writeLock?: DeskWriteLock,
   ) {
     this.paths = paths;
     this.snapshot = snapshot;
@@ -407,6 +411,7 @@ export class DeskStore {
     this.idFactory = idFactory;
     this.key = key;
     this.recoveryActions = recoveryActions;
+    this.writeLock = writeLock;
   }
 
   static async open(options: DeskStoreOptions): Promise<DeskStore> {
@@ -417,6 +422,7 @@ export class DeskStore {
     const key = storeKeyFor(paths.deskDir);
     if (activeStores.has(key)) {
       throw new DeskError(DeskErrorCodes.STORE_ALREADY_OPEN, "a desk store for this path is already open in this process", {
+        reason: "already_open_in_process",
         deskDir: paths.deskDir,
       });
     }
@@ -440,6 +446,27 @@ export class DeskStore {
     const idFactory = options.idFactory ?? ((kind: string) => `${kind}-${randomUUID()}`);
     const recoveryActions: DeskRecoveryAction[] = [];
     await mkdir(paths.deskDir, { recursive: true });
+    // Cross-process exclusion (KI-16f): exactly one OS process may hold the desk
+    // open for write. Acquisition happens before any further mutation and is
+    // released on every failure path below; pure read paths never reach here.
+    const writeLock = await acquireDeskWriteLock(paths.deskDir);
+    try {
+      return await DeskStore.openUncachedWithLock(paths, key, options, clock, idFactory, recoveryActions, writeLock);
+    } catch (error) {
+      await writeLock.release().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private static async openUncachedWithLock(
+    paths: DeskStorePaths,
+    key: string,
+    options: DeskStoreOptions,
+    clock: () => string,
+    idFactory: (kind: string) => string,
+    recoveryActions: DeskRecoveryAction[],
+    writeLock: DeskWriteLock,
+  ): Promise<DeskStore> {
     for (const artifactDir of ["assignments", "candidates", "reviews", "handoffs", "incidents", "integrations"]) {
       await mkdir(join(paths.deskDir, artifactDir), { recursive: true });
     }
@@ -506,7 +533,7 @@ export class DeskStore {
         }
         recoveryActions.push({ kind: "ledger_rebuilt", path: paths.ledgerPath });
       }
-      return new DeskStore(paths, rebuiltSnapshot, clock, idFactory, key, recoveryActions);
+      return new DeskStore(paths, rebuiltSnapshot, clock, idFactory, key, recoveryActions, writeLock);
     }
 
     if (ledger.status === "valid" && ledger.snapshot.lastSequence > 0) {
@@ -538,7 +565,7 @@ export class DeskStore {
       }
       recoveryActions.push({ kind: "ledger_rebuilt", path: paths.ledgerPath });
     }
-    return new DeskStore(paths, empty, clock, idFactory, key, recoveryActions);
+    return new DeskStore(paths, empty, clock, idFactory, key, recoveryActions, writeLock);
   }
 
   async close(): Promise<void> {
@@ -549,6 +576,9 @@ export class DeskStore {
       this.closed = true;
       if (activeStores.get(this.key) === this) {
         activeStores.delete(this.key);
+      }
+      if (this.writeLock !== undefined) {
+        await this.writeLock.release().catch(() => undefined);
       }
     });
     this.tail = closing.then(

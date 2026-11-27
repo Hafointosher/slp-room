@@ -8,3 +8,5 @@ export { DeskError, DeskErrorCodes, isDeskError, type DeskErrorCode } from "./er
 export { applyDeskEvent, createEmptySnapshot } from "./reducer.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 export { DeskStore, type DeskRecoveryAction, type DeskStoreOptions, type DeskStorePaths } from "./store.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+export { analyzeDesk, repairDesk, type DeskAnalysis, type DeskRepairClass, type DeskRepairReport } from "./repair.ts";
