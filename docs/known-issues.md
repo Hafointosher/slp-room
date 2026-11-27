@@ -14,12 +14,6 @@ Trạng thái: `open` | `in-progress` | `blocked-external` | `closed`
 - Trạng thái repair: tool đã implement trong SLP-FIX-01 và được Human accept. Nhưng production plugin chưa reload nên tool chưa tồn tại trong live room.
 - Remediation: một operational step riêng, cần Human approval riêng: production plugin reload → dùng `slp_integration_attempt_record` qua controlled path để reconcile queue item. Không bao giờ reconcile bằng cách sửa tay ledger.
 
-### KI-02 — Production plugin chưa reload (open)
-
-- Live room đang chạy plugin code cũ. Mọi tool/fix đã integrate local (WIN-01, FIX-01, UI-01, ATT-01 — bốn integration, commit mới nhất `53faa3b8`) chưa có effect trong production.
-- Hệ quả: live verification, dashboard behavior, watcher sweep behavior và live reconciliation đều phản ánh code cũ. Digest vẫn phải tính tay (ba lần ordering/shape defect trong các vòng UI-01/ATT-01 là direct evidence của cost này).
-- Remediation: reload là operational step có Human approval riêng (`paseo plugin reload slp-room`, không reinstall). Có known hazard: reload có thể làm app webview đen — recovery đã ghi trong AGENTS.md. Một lần reload activate cả bốn integration cùng lúc và mở đường reconcile KI-01.
-
 ### KI-04 — Dashboard không tự cập nhật (open)
 
 - `client/status-store.ts` TTL 15s chỉ được kiểm tra khi subscribe/invalidate; không có timer hay event-driven invalidation. Refresh phần lớn là manual. Timestamp "tải lúc …" tạo cảm giác dữ liệu current trong khi là snapshot cũ.
@@ -79,7 +73,14 @@ Từ Human direction 2026-11-27. Watcher đúng thiết kế SLP phải:
 
 - Defect gốc: `status()` chỉ trả `workspaces` khi có `workspaceId`/`workspaceCwd`; overview gọi `call({})` nên `enabledCount` luôn 0, mọi row fallback "Chưa bật"; label "Đang bật" map từ module registration thay vì enablement thật.
 - Evidence đóng: SLP-UI-01 integrated commit `67ae5812f0e87ee35a1364be3220923a54afe33d` — `status()` enumerate real registry qua full cursor pagination của `workspaces.list`, honest failure thay false-empty, pill = `enabledCount > 0`, tách 3 concepts host/registry/selection. `verify:source` 483/483 tại thời điểm integrate.
-- Caveat: hiệu lực production chờ reload (KI-02); live `workspaces.list()` runtime behavior mới được evidence qua types/SDK implementation, first production exercise chưa verify.
+- Caveat: live `workspaces.list()` runtime behavior mới được evidence qua types/SDK implementation; first production exercise của dashboard enumeration chưa verify qua UI thật (reload đã xong — xem KI-02 — nhưng chưa ai đối chiếu UI live).
+
+### KI-02 — Production plugin chưa reload (closed 2026-11-27)
+
+- Defect gốc: live room chạy plugin code cũ; mọi integration local (WIN-01/FIX-01/UI-01/ATT-01) inert trong production; digest phải tính tay.
+- Evidence đóng: production reload đã execute 2026-11-27 (`paseo plugin reload slp-room`, Human-approved) — plugin `running` no error, 4/4 seats alive, desk ledger intact. Post-reload verification read-only qua Lead: **15 slp_* tools live** gồm `slp_snapshot_compute` + `slp_integration_attempt_record` (cả hai không tồn tại pre-reload); **live digest exercise PASS byte-exact** — tool reproduce `b951e8f8…`/1900 cho ATT-01 scope và tự sort code-unit bên trong bất kể input order (exact property đã cắn cả ba bên, exercised live và holding); zero errors trong mọi tool response post-reload.
+- Caveat còn lại: sweep đầu tiên dưới contract mới chưa xảy ra (attention-sweep-state.json chưa tồn tại — expected); live sweep behavior được quan sát passive qua các batch tới. Desk read tools render terse qua client text-only ("Listed 5 assignments") — không phải defect mới, đúng gap đã biết trong hardening plan (SLP-06 desk-tool-model-visibility).
+- Hand-rolled digest era kết thúc: candidate evidence từ nay phải đi qua `slp_snapshot_compute`.
 
 ### KI-05 — Watcher chưa là semantic attention classifier (closed 2026-11-27)
 
@@ -87,4 +88,4 @@ Từ Human direction 2026-11-27. Watcher đúng thiết kế SLP phải:
 - Evidence đóng: SLP-ATT-01 integrated commit `53faa3b8bc68355113b3b40139461424c55734d5` — `server/attention/triggers.ts` catalog 21 entries normalized từ design table inject vào mọi sweep payload; continuity echo durable per-workspace (`attention-sweep-state.json`) survive compaction, never advance qua malformed/failed/unread evidence; reconcile digest của durable open desk items inject vào sweep + watcher contract reconcile duty; noise semantics (fresh permission không bao giờ urgent nếu không có stall evidence); staleness contract `asOf` required key. `verify:source` 508/508 tại thời điểm integrate.
 - Governance artifacts đi kèm: reopen protocol chạy end-to-end lần đầu (scope revision 10→13 paths, fixture-additive-only); digest-ordering interception — lesson: `stableStringify` sort object keys nhưng arrays giữ order, files array order là digest-binding.
 - Honest boundary còn lại: watcher reconcile được **durable** open items; việc chuyển vấn đề nhắc-trong-conversation thành durable record vẫn là supervisor-lane practice (file này), không phải machinery.
-- Caveat: hiệu lực production chờ reload (KI-02); sweep contract mới chỉ verified in-process.
+- Caveat: sweep contract mới verified in-process; live sweep đầu tiên dưới contract mới chưa xảy ra tại thời điểm đóng — được quan sát passive, nếu live behavior lệch thiết kế sẽ mở KI mới.
