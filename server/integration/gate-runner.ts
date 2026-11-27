@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
+import { createSpawnSpec, type PreparedSpawn } from "../util/executable.ts";
 import type {
   ProcessOutputCapture,
   ProcessRunRequest,
@@ -157,20 +158,49 @@ export function gateCommandHash(command: NormalizedGateCommand): string {
   return sha256Text(command.type === "argv" ? JSON.stringify(command.argv) : command.command);
 }
 
-function processInvocation(command: NormalizedGateCommand): { executable: string; args: string[] } {
-  if (command.type === "argv") {
-    const [executable, ...args] = command.argv;
-    if (!executable) throw new Error("gate argv executable is required");
-    return { executable, args };
-  }
-  if (command.shell === "powershell") {
-    return { executable: "powershell.exe", args: ["-NoProfile", "-NonInteractive", "-Command", command.command] };
-  }
-  if (command.shell === "cmd") {
-    return { executable: "cmd.exe", args: ["/d", "/s", "/c", command.command] };
-  }
-  return { executable: "sh", args: ["-c", command.command] };
+interface ShellInvocation {
+  executable: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
 }
+
+/**
+ * Shell invocation construction with exit-code propagation (KI-16a) and cmd
+ * verbatim quoting (KI-16c).
+ *
+ * powershell.exe -Command exits 0 when the final statement is a PowerShell
+ * statement even if an earlier native command failed; appending
+ * `exit $LASTEXITCODE` propagates the last native exit code. The append sits on
+ * its own line so trailing `#` comments in the gate command cannot absorb it.
+ *
+ * cmd.exe /c exits with the errorlevel of the last executed command, and
+ * `%errorlevel%` expands at parse time — before anything runs. The truthful
+ * form needs delayed expansion (`/v:on` + `!errorlevel!`) evaluated when the
+ * append actually executes. The whole line is wrapped in one outer quote pair
+ * and passed with windowsVerbatimArguments so interior quoting (paths with
+ * spaces) survives cmd's quote-stripping parse unmangled.
+ *
+ * posix sh semantics are unchanged in this tranche.
+ */
+function shellInvocation(command: string, shell: ShellKind): ShellInvocation {
+  if (shell === "powershell") {
+    return {
+      executable: "powershell.exe",
+      args: ["-NoProfile", "-NonInteractive", "-Command", `${command}\nexit $LASTEXITCODE`],
+    };
+  }
+  if (shell === "cmd") {
+    return {
+      executable: "cmd.exe",
+      args: ["/d", "/s", "/v:on", "/c", `"${command} & exit /b !errorlevel!"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+  return { executable: "sh", args: ["-c", command] };
+}
+
+/** Factory seam matching createSpawnSpec; injectable so hermetic tests never hit the real filesystem. */
+export type SpawnSpecFactory = typeof createSpawnSpec;
 
 function redactOutput(text: string): { text: string; redactions: number } {
   let redactions = 0;
@@ -223,6 +253,7 @@ export class GateRunner {
   private readonly platform: string;
   private readonly maxOutputBytes: number;
   private readonly maxExcerptChars: number;
+  private readonly spawnSpecFactory: SpawnSpecFactory;
 
   constructor(options: {
     processRunner: ProcessRunner;
@@ -230,22 +261,70 @@ export class GateRunner {
     platform?: string | undefined;
     maxOutputBytes?: number | undefined;
     maxExcerptChars?: number | undefined;
+    spawnSpecFactory?: SpawnSpecFactory | undefined;
   }) {
     this.processRunner = options.processRunner;
     this.outputStore = options.outputStore;
     this.platform = options.platform ?? process.platform;
     this.maxOutputBytes = options.maxOutputBytes ?? 64 * 1024;
     this.maxExcerptChars = options.maxExcerptChars ?? 4_000;
+    this.spawnSpecFactory = options.spawnSpecFactory ?? createSpawnSpec;
   }
 
   async run(input: GateRunInput): Promise<GateEvidence> {
     if (!Number.isFinite(input.timeoutMs) || input.timeoutMs <= 0) throw new Error("gate timeoutMs must be positive");
     if (!nonEmptyString(input.cwd)) throw new Error("gate cwd is required");
     const command = normalizeGateCommand(input.command, this.platform);
-    const invocation = processInvocation(command);
     const cwd = path.resolve(input.cwd);
     const startedAt = new Date();
     const started = performance.now();
+
+    // argv gates resolve the executable through PATH/PATHEXT semantics (KI-16d):
+    // .cmd/.bat shims route through a verbatim-quoted cmd host, and a missing
+    // executable produces distinct command-not-found evidence instead of an
+    // ambiguous spawn ENOENT. Resolution failure never reaches the process runner.
+    let invocation: ShellInvocation;
+    if (command.type === "argv") {
+      const [argvExecutable, ...argvRest] = command.argv;
+      let spec: PreparedSpawn;
+      try {
+        spec = this.spawnSpecFactory(argvExecutable ?? "", argvRest, {
+          platform: this.platform as NodeJS.Platform,
+          cwd,
+          env: (input.env ?? process.env) as NodeJS.ProcessEnv,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const [stdout, stderr] = await Promise.all([
+          this.outputRef({ text: "", bytes: 0, truncated: false }, "stdout", input.artifactPrefix),
+          this.outputRef({ text: "", bytes: 0, truncated: false }, "stderr", input.artifactPrefix),
+        ]);
+        const completedAt = new Date();
+        const failed: GateEvidence = {
+          schemaVersion: 1,
+          outcome: "error",
+          invocation: { mode: "argv", argv: [...command.argv], commandHash: gateCommandHash(command) },
+          cwd,
+          exitCode: null,
+          durationMs: Math.max(0, Math.round(performance.now() - started)),
+          stdout,
+          stderr,
+          timedOut: false,
+          killed: false,
+          startedAt: startedAt.toISOString(),
+          completedAt: completedAt.toISOString(),
+          error: `command not found: ${message}`,
+        };
+        return failed;
+      }
+      invocation = {
+        executable: spec.executable,
+        args: spec.args,
+        ...(spec.windowsVerbatimArguments === true ? { windowsVerbatimArguments: true } : {}),
+      };
+    } else {
+      invocation = shellInvocation(command.command, command.shell);
+    }
     const abortController = new AbortController();
     let timeoutFired = false;
     const timeout = setTimeout(() => {
@@ -266,6 +345,7 @@ export class GateRunner {
         signal: abortController.signal,
         env: input.env,
         maxOutputBytes: this.maxOutputBytes,
+        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
       };
       result = await this.processRunner.run(request);
     } finally {

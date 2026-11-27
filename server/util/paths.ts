@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 
 export interface CanonicalizePathOptions {
@@ -44,18 +45,61 @@ function normalizeWindowsInput(input: string): string {
   return unwrapExtendedWindowsPath(input.normalize("NFC"));
 }
 
+/**
+ * Best-effort realpath: resolves filesystem aliasing (8.3 short names, symlinks,
+ * junctions) for the longest existing prefix of an already-absolute path.
+ * Never throws and never creates anything: nonexistent leaves are re-appended
+ * verbatim onto the realpath-canonical form of their deepest existing ancestor,
+ * and a wholly unresolvable path falls back to its resolved form.
+ */
+function realpathBestEffort(resolved: string): string {
+  try {
+    return realpathSync.native(resolved);
+  } catch {
+    // Fall through to ancestor walk.
+  }
+  const missing: string[] = [];
+  let current = resolved;
+  for (let depth = 0; depth < 128; depth += 1) {
+    const parent = path.dirname(current);
+    if (parent === current) {
+      break;
+    }
+    missing.unshift(path.basename(current));
+    current = parent;
+    try {
+      const realAncestor = realpathSync.native(current);
+      return path.join(realAncestor, ...missing);
+    } catch {
+      // Keep walking up.
+    }
+  }
+  return resolved;
+}
+
 export function canonicalizePath(input: string, options: CanonicalizePathOptions = {}): string {
   assertUsablePath(input, "path");
   const platform = options.platform ?? process.platform;
   const api = windowsPathApi(platform) ? path.win32 : path.posix;
   const normalizedInput = windowsPathApi(platform) ? normalizeWindowsInput(input) : input.normalize("NFC");
 
+  let resolved: string;
   if (options.cwd === undefined) {
-    return api.resolve(normalizedInput).normalize("NFC");
+    resolved = api.resolve(normalizedInput);
+  } else {
+    assertUsablePath(options.cwd, "cwd");
+    const normalizedCwd = windowsPathApi(platform) ? normalizeWindowsInput(options.cwd) : options.cwd.normalize("NFC");
+    resolved = api.resolve(normalizedCwd, normalizedInput);
   }
-  assertUsablePath(options.cwd, "cwd");
-  const normalizedCwd = windowsPathApi(platform) ? normalizeWindowsInput(options.cwd) : options.cwd.normalize("NFC");
-  return api.resolve(normalizedCwd, normalizedInput).normalize("NFC");
+
+  // Filesystem-aware canonicalization applies only to host-default usage: an
+  // explicit platform injection selects cross-platform shape semantics and
+  // stays pure-string, machine-independent, and free of filesystem probes.
+  if (options.platform === undefined) {
+    const real = realpathBestEffort(resolved);
+    resolved = windowsPathApi(platform) ? unwrapExtendedWindowsPath(real) : real;
+  }
+  return resolved.normalize("NFC");
 }
 
 function defaultCaseInsensitive(platform: NodeJS.Platform): boolean {
@@ -81,7 +125,10 @@ function workspaceKeyMaterial(canonicalPath: string, platform: NodeJS.Platform, 
 export function workspaceIdentity(input: string, options: CanonicalizePathOptions = {}): WorkspaceIdentity {
   const platform = options.platform ?? process.platform;
   const caseInsensitive = options.caseInsensitive ?? defaultCaseInsensitive(platform);
-  const canonicalPath = canonicalizePath(input, { ...options, platform });
+  // Options pass through verbatim: an explicit caller platform injection must
+  // reach canonicalizePath intact, because it selects pure-string cross-platform
+  // shape semantics there, while host-default usage stays filesystem-aware.
+  const canonicalPath = canonicalizePath(input, options);
   const material = workspaceKeyMaterial(canonicalPath, platform, caseInsensitive);
   const digest = createHash("sha256").update(material, "utf8").digest("hex");
   return {
@@ -120,8 +167,8 @@ export function isPathWithinWorkspace(
 ): boolean {
   const platform = options.platform ?? process.platform;
   const caseInsensitive = options.caseInsensitive ?? defaultCaseInsensitive(platform);
-  const root = comparisonPath(canonicalizePath(workspaceRoot, { ...options, platform }), platform, caseInsensitive);
-  const candidate = comparisonPath(canonicalizePath(candidatePath, { ...options, platform }), platform, caseInsensitive);
+  const root = comparisonPath(canonicalizePath(workspaceRoot, options), platform, caseInsensitive);
+  const candidate = comparisonPath(canonicalizePath(candidatePath, options), platform, caseInsensitive);
   if (candidate === root) {
     return true;
   }

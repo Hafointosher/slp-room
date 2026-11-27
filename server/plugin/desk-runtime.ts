@@ -123,6 +123,17 @@ Every handback must include exact candidate/base, changed paths, commands actual
 `;
 }
 
+/**
+ * Operator-facing path reporting uses the absolutized input form, not the
+ * realpath-canonical identity form: identity keys are canonical (KI-16b repair)
+ * so aliased opens unify, but reported paths preserve the operator-visible form
+ * the runtime was given. Both forms address the same physical location; this is
+ * a display boundary, never key computation.
+ */
+function reportingPathFor(workspaceCwd: string): string {
+  return path.resolve(workspaceCwd);
+}
+
 export class DeskRuntime {
   private readonly clock: (() => string) | undefined;
   private readonly idFactory: ((kind: string) => string) | undefined;
@@ -141,11 +152,11 @@ export class DeskRuntime {
   }
 
   deskDirFor(workspaceCwd: string): string {
-    return path.join(this.identityFor(workspaceCwd).canonicalPath, ".paseo-slp", "desk");
+    return path.join(reportingPathFor(workspaceCwd), ".paseo-slp", "desk");
   }
 
   protocolPathFor(workspaceCwd: string): string {
-    return path.join(this.identityFor(workspaceCwd).canonicalPath, ".paseo-slp", "workspace-protocol.md");
+    return path.join(reportingPathFor(workspaceCwd), ".paseo-slp", "workspace-protocol.md");
   }
 
   integrationDirFor(workspaceCwd: string): string {
@@ -167,7 +178,7 @@ export class DeskRuntime {
     const pending = this.opening.get(identity.key);
     if (pending !== undefined) return pending;
     const opening = (async () => {
-      const options: DeskStoreOptions = { deskDir: this.deskDirFor(identity.canonicalPath) };
+      const options: DeskStoreOptions = { deskDir: this.deskDirFor(workspaceCwd) };
       if (this.clock !== undefined) options.clock = this.clock;
       if (this.idFactory !== undefined) options.idFactory = this.idFactory;
       const store = await this.openStore(options);
@@ -213,20 +224,20 @@ export class DeskRuntime {
 
   async status(workspaceCwd: string): Promise<DeskWorkspaceStatus> {
     const identity = this.identityFor(workspaceCwd);
-    const deskDir = this.deskDirFor(identity.canonicalPath);
-    const protocolPath = this.protocolPathFor(identity.canonicalPath);
+    const deskDir = this.deskDirFor(workspaceCwd);
+    const protocolPath = this.protocolPathFor(workspaceCwd);
     const eventsExist = await pathExists(path.join(deskDir, "events.jsonl"));
     const ledgerExist = await pathExists(path.join(deskDir, "ledger.json"));
     const protocolExists = await pathExists(protocolPath);
     const persistentDeskExists = eventsExist || ledgerExist;
     const base = {
-      workspaceCwd: identity.canonicalPath,
+      workspaceCwd: reportingPathFor(workspaceCwd),
       workspaceKey: identity.key,
       deskDir,
       protocolPath,
       deskExists: persistentDeskExists,
       protocolExists,
-      open: this.isOpen(identity.canonicalPath),
+      open: this.isOpen(workspaceCwd),
       lastSequence: 0,
       counts: EMPTY_COUNTS,
       error: null,
@@ -234,7 +245,7 @@ export class DeskRuntime {
     if (!persistentDeskExists) return base;
 
     try {
-      const store = await this.open(identity.canonicalPath);
+      const store = await this.open(workspaceCwd);
       const snapshot = await store.getSnapshot();
       return {
         ...base,
@@ -258,12 +269,11 @@ export class DeskRuntime {
   }
 
   async ensureWorkspaceProtocol(workspaceCwd: string, projectName = "workspace"): Promise<{ path: string; created: boolean }> {
-    const identity = this.identityFor(workspaceCwd);
-    const details = await stat(identity.canonicalPath).catch(() => null);
+    const details = await stat(reportingPathFor(workspaceCwd)).catch(() => null);
     if (details?.isDirectory() !== true) {
-      throw new Error(`workspace directory does not exist: ${identity.canonicalPath}`);
+      throw new Error(`workspace directory does not exist: ${reportingPathFor(workspaceCwd)}`);
     }
-    const target = this.protocolPathFor(identity.canonicalPath);
+    const target = this.protocolPathFor(workspaceCwd);
     if (await pathExists(target)) return { path: target, created: false };
     await writeFileAtomic(target, workspaceProtocolTemplate(projectName));
     return { path: target, created: true };

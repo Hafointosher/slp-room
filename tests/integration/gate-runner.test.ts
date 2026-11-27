@@ -9,8 +9,29 @@ import {
   type ProcessRunRequest,
   type ProcessRunResult,
   type ProcessRunner,
+  type SpawnSpecFactory,
 } from "../../server/integration/gate-runner.ts";
 import { outputCapture } from "./helpers.ts";
+
+// Hermetic seam: fake-runner tests must never hit the real filesystem, so argv
+// resolution is stubbed to a passthrough spec. Real resolution behavior is
+// covered by the real-shell suite (tests/integration/gate-runner-real-shell.test.ts).
+const passthroughSpawnSpec: SpawnSpecFactory = (command, args = []) => ({
+  executable: command,
+  args: [...args],
+  shell: false,
+  resolution: {
+    requested: command,
+    resolvedPath: command,
+    extension: "",
+    source: "explicit",
+    requiresShellHost: false,
+  },
+});
+
+function hermeticGateRunner(options: ConstructorParameters<typeof GateRunner>[0]): GateRunner {
+  return new GateRunner({ spawnSpecFactory: passthroughSpawnSpec, ...options });
+}
 
 class FakeProcessRunner implements ProcessRunner {
   readonly requests: ProcessRunRequest[] = [];
@@ -42,7 +63,7 @@ test("argv gate evidence records argv, hash, cwd, exit, duration, and redacted o
     successfulResult(`ok token=${secret}\n`, "warning: token=ghp_abcdefghijklmnopqrstuvwxyz123456\n"),
   );
   const outputs = new MemoryGateOutputStore();
-  const runner = new GateRunner({ processRunner, outputStore: outputs, platform: "win32" });
+  const runner = hermeticGateRunner({ processRunner, outputStore: outputs, platform: "win32" });
   const cwd = path.resolve("fixture repo with spaces");
 
   const evidence = await runner.run({
@@ -99,7 +120,7 @@ test("shell fallback uses declared shell, records shell kind and command hash, a
   const command = "Write-Output gate-ok; exit 0";
   const processRunner = new FakeProcessRunner(() => successfulResult("gate-ok"));
   const outputs = new MemoryGateOutputStore();
-  const runner = new GateRunner({ processRunner, outputStore: outputs, platform: "win32" });
+  const runner = hermeticGateRunner({ processRunner, outputStore: outputs, platform: "win32" });
 
   const evidence = await runner.run({
     itemId: "item-shell",
@@ -114,7 +135,10 @@ test("shell fallback uses declared shell, records shell kind and command hash, a
   assert.ok(request);
   assert.equal(request.executable, "powershell.exe");
   assert.deepEqual(request.args.slice(0, 3), ["-NoProfile", "-NonInteractive", "-Command"]);
-  assert.equal(request.args[3], command);
+  // KI-16a repair: exit propagation is appended on its own line so trailing
+  // comments in the gate command cannot absorb it; evidence hashing still
+  // covers only the operator-declared command text, never the wrapper.
+  assert.equal(request.args[3], `${command}\nexit $LASTEXITCODE`);
   assert.equal(evidence.outcome, "green");
   if (evidence.invocation.mode !== "shell") throw new Error("expected shell invocation");
   assert.equal(evidence.invocation.shell, "powershell");
@@ -124,7 +148,7 @@ test("shell fallback uses declared shell, records shell kind and command hash, a
 
 test("shell fallback defaults to PowerShell on Windows", async () => {
   const processRunner = new FakeProcessRunner(() => successfulResult());
-  const runner = new GateRunner({
+  const runner = hermeticGateRunner({
     processRunner,
     outputStore: new MemoryGateOutputStore(),
     platform: "win32",
@@ -143,6 +167,87 @@ test("shell fallback defaults to PowerShell on Windows", async () => {
   assert.equal(evidence.invocation.shell, "powershell");
 });
 
+test("cmd shell gates use verbatim quoting with delayed-expansion exit propagation", async () => {
+  const command = `"fixture dir with spaces\\script.cmd" --flag`;
+  const processRunner = new FakeProcessRunner(() => successfulResult());
+  const runner = hermeticGateRunner({
+    processRunner,
+    outputStore: new MemoryGateOutputStore(),
+    platform: "win32",
+  });
+
+  const evidence = await runner.run({
+    itemId: "item-cmd-shape",
+    artifactPrefix: "item-cmd-shape",
+    command: { type: "shell", command, shell: "cmd" },
+    cwd: process.cwd(),
+    timeoutMs: 500,
+  });
+
+  assert.equal(evidence.outcome, "green");
+  const request = processRunner.requests[0];
+  assert.ok(request);
+  assert.equal(request.executable, "cmd.exe");
+  // KI-16a/c repair shape: /v:on enables delayed expansion, the line carries one
+  // outer quote pair, interior quoting is preserved verbatim, and !errorlevel!
+  // is evaluated when the append executes rather than at parse time.
+  assert.deepEqual(request.args.slice(0, 4), ["/d", "/s", "/v:on", "/c"]);
+  assert.equal(request.args[4], `"${command} & exit /b !errorlevel!"`);
+  assert.equal(request.windowsVerbatimArguments, true);
+  if (evidence.invocation.mode !== "shell") throw new Error("expected shell invocation");
+  assert.equal(evidence.invocation.commandHash, createHash("sha256").update(command, "utf8").digest("hex"));
+});
+
+test("argv gates route spawn specs through the injectable resolution seam", async () => {
+  const processRunner = new FakeProcessRunner(() => successfulResult());
+  const runner = hermeticGateRunner({
+    processRunner,
+    outputStore: new MemoryGateOutputStore(),
+    platform: "win32",
+  });
+
+  const evidence = await runner.run({
+    itemId: "item-argv-seam",
+    artifactPrefix: "item-argv-seam",
+    command: { type: "argv", argv: ["some-tool", "arg one"] },
+    cwd: process.cwd(),
+    timeoutMs: 500,
+  });
+
+  assert.equal(evidence.outcome, "green");
+  const request = processRunner.requests[0];
+  assert.ok(request);
+  assert.equal(request.executable, "some-tool");
+  assert.deepEqual(request.args, ["arg one"]);
+});
+
+test("argv resolution failure is command-not-found error evidence without spawning", async () => {
+  const processRunner = new FakeProcessRunner(() => successfulResult());
+  const throwingFactory: SpawnSpecFactory = () => {
+    throw new Error("executable not found: missing-tool");
+  };
+  const runner = new GateRunner({
+    processRunner,
+    outputStore: new MemoryGateOutputStore(),
+    platform: "win32",
+    spawnSpecFactory: throwingFactory,
+  });
+
+  const evidence = await runner.run({
+    itemId: "item-argv-missing",
+    artifactPrefix: "item-argv-missing",
+    command: { type: "argv", argv: ["missing-tool"] },
+    cwd: process.cwd(),
+    timeoutMs: 500,
+  });
+
+  assert.equal(processRunner.requests.length, 0, "resolution failure must never reach the process runner");
+  assert.equal(evidence.outcome, "error");
+  assert.equal(evidence.exitCode, null);
+  assert.match(evidence.error ?? "", /command not found/i);
+  assert.match(evidence.error ?? "", /missing-tool/);
+});
+
 test("timeout result is timeout evidence with kill status and no green outcome", async () => {
   const processRunner = new FakeProcessRunner(() => ({
     exitCode: null,
@@ -152,7 +257,7 @@ test("timeout result is timeout evidence with kill status and no green outcome",
     killed: true,
     signal: "SIGTERM",
   }));
-  const runner = new GateRunner({
+  const runner = hermeticGateRunner({
     processRunner,
     outputStore: new MemoryGateOutputStore(),
     platform: "win32",
@@ -193,7 +298,7 @@ test("gate runner enforces timeout through the process abort signal", async () =
         setTimeout(() => resolve(successfulResult("late")), 100);
       }),
   );
-  const runner = new GateRunner({
+  const runner = hermeticGateRunner({
     processRunner,
     outputStore: new MemoryGateOutputStore(),
     platform: "win32",
@@ -222,7 +327,7 @@ test("spawn or process-runner error is error evidence rather than a green gate",
     killed: false,
     error: "spawn node ENOENT",
   }));
-  const runner = new GateRunner({
+  const runner = hermeticGateRunner({
     processRunner,
     outputStore: new MemoryGateOutputStore(),
     platform: "win32",
@@ -250,7 +355,7 @@ test("an aborted gate is cancellation evidence even when the runner reports abor
     killed: true,
     error: "aborted before process start",
   }));
-  const runner = new GateRunner({
+  const runner = hermeticGateRunner({
     processRunner,
     outputStore: new MemoryGateOutputStore(),
     platform: "win32",
@@ -278,7 +383,7 @@ test("artifact persistence failure downgrades a zero exit to error evidence", as
       throw new Error("disk full");
     },
   };
-  const runner = new GateRunner({ processRunner, outputStore, platform: "win32" });
+  const runner = hermeticGateRunner({ processRunner, outputStore, platform: "win32" });
 
   const evidence = await runner.run({
     itemId: "item-artifact-error",
@@ -306,7 +411,7 @@ test("artifact prefixes that sanitize to the same text still receive distinct re
 
 test("invalid command shapes are rejected before any process starts", async () => {
   const processRunner = new FakeProcessRunner(() => successfulResult());
-  const runner = new GateRunner({
+  const runner = hermeticGateRunner({
     processRunner,
     outputStore: new MemoryGateOutputStore(),
     platform: "win32",

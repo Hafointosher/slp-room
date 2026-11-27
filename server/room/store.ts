@@ -15,6 +15,8 @@ import { z } from "zod";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { writeFileAtomic } from "../util/atomic-write.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { canonicalizePath } from "../util/paths.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { RoomError, RoomErrorCodes } from "./errors.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { ROOM_SCHEMA_VERSION, RoomRegistrySchema, RoomStateSchema, type RoomRegistry, type RoomState } from "./types.ts";
@@ -46,8 +48,8 @@ function isNodeError(error: unknown): error is NodeJS.ErrnoException {
 }
 
 function storeKeyFor(deskDir: string): string {
-  const resolved = resolve(deskDir);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  const canonical = canonicalizePath(deskDir);
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 }
 
 function pathsFor(deskDir: string): RoomStorePaths {

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import {
@@ -99,4 +102,63 @@ test("workspace containment remains case-sensitive on posix unless overridden", 
 test("empty paths and NUL bytes are rejected instead of being silently canonicalized", () => {
   assert.throws(() => canonicalizePath("", { platform: "win32", cwd: "C:\\" }), /empty/i);
   assert.throws(() => canonicalizePath("C:\\bad\0path", { platform: "win32" }), /NUL/i);
+});
+
+// --- KI-16b canonicalization unification: realpath-native semantics ---
+
+test("canonicalizePath unifies 8.3-aliased and long-form paths on win32", () => {
+  if (process.platform !== "win32") return;
+  const shortForm = tmpdir();
+  const longForm = realpathSync.native(shortForm);
+  const canonicalShort = canonicalizePath(shortForm);
+  const canonicalLong = canonicalizePath(longForm);
+  assert.equal(canonicalShort, canonicalLong, "aliased and long-form must canonicalize identically");
+  assert.equal(workspaceKey(shortForm), workspaceKey(longForm), "workspace keys must unify");
+  assert.equal(canonicalShort.includes("~"), false, "canonical form must not retain 8.3 tilde aliases");
+});
+
+test("canonicalizePath never throws for nonexistent paths and never creates them", () => {
+  if (process.platform !== "win32") return;
+  const base = mkdtempSync(join(tmpdir(), "slp-fix02-paths-"));
+  try {
+    const missing = join(base, "does-not-exist", "deeper leaf");
+    const canonical = canonicalizePath(missing);
+    assert.equal(typeof canonical, "string");
+    assert.ok(canonical.length > 0);
+    assert.equal(existsSync(missing), false, "canonicalization must never create directories");
+    assert.equal(existsSync(join(base, "does-not-exist")), false);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("canonicalizePath canonicalizes the existing ancestor of a nonexistent leaf", () => {
+  if (process.platform !== "win32") return;
+  const shortForm = tmpdir();
+  const longForm = realpathSync.native(shortForm);
+  if (shortForm === longForm) return; // no aliasing on this machine — vacuous
+  const leafName = "slp-fix02-missing-leaf-" + String(process.pid);
+  const viaShort = canonicalizePath(join(shortForm, leafName));
+  const viaLong = canonicalizePath(join(longForm, leafName));
+  assert.equal(viaShort, viaLong, "nonexistent leaf under aliased ancestor must unify");
+  assert.equal(viaShort.includes("~"), false, "ancestor must be realpath-canonical even when leaf is missing");
+});
+
+test("canonicalizePath strips extended-length prefixes from realpath results", () => {
+  if (process.platform !== "win32") return;
+  const canonical = canonicalizePath(tmpdir());
+  assert.equal(canonical.startsWith("\\\\?\\"), false, "realpath extended prefix must be unwrapped");
+});
+
+test("workspace keys for a spaced long-name directory equal its realpath-canonical form", () => {
+  if (process.platform !== "win32") return;
+  const base = mkdtempSync(join(tmpdir(), "slp fix02 spaced dir "));
+  try {
+    const canonical = realpathSync.native(base)
+      .replace(/^\\\\\?\\UNC\\/, "\\\\")
+      .replace(/^\\\\\?\\/, "");
+    assert.equal(workspaceKey(base), workspaceKey(canonical));
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
 });

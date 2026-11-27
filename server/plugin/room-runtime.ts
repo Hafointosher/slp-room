@@ -6,6 +6,8 @@ import { RoomStore } from "../room/store.ts";
 import type { LivenessAnswer, RoomActor, RoomState } from "../room/types.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import type { DeskRuntime } from "./desk-runtime.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { canonicalizePath } from "../util/paths.ts";
 
 interface AgentCreateHandle {
   readonly id: string;
@@ -114,7 +116,8 @@ interface RuntimeEntry {
 }
 
 function runtimeKey(cwd: string): string {
-  return process.platform === "win32" ? cwd.toLowerCase() : cwd;
+  const canonical = canonicalizePath(cwd);
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 }
 
 export class PluginRoomRuntime {

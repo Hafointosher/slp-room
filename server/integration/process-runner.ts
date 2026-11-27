@@ -8,6 +8,7 @@ export interface ProcessRunRequest {
   signal?: AbortSignal | undefined;
   env?: Record<string, string> | undefined;
   maxOutputBytes?: number | undefined;
+  windowsVerbatimArguments?: boolean | undefined;
 }
 
 export interface ProcessOutputCapture {
@@ -191,6 +192,7 @@ export class LocalProcessRunner implements ProcessRunner {
           env: request.env ?? process.env,
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
+          windowsVerbatimArguments: request.windowsVerbatimArguments === true,
           detached: process.platform !== "win32",
         });
       } catch (error) {

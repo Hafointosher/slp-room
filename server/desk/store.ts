@@ -15,6 +15,8 @@ import { canonicalSha256, stableStringify, stripUndefinedObjectProperties } from
 import { DeskError, DeskErrorCodes } from "./errors.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { applyDeskEvent, createEmptySnapshot } from "./reducer.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { canonicalizePath } from "../util/paths.ts";
 
 type EventType = DeskEvent["type"];
 type EventFor<TType extends EventType> = Extract<DeskEvent, { type: TType }>;
@@ -94,8 +96,8 @@ function parseActor(actor: DeskActor): DeskActor {
 }
 
 function storeKeyFor(deskDir: string): string {
-  const resolved = resolve(deskDir);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  const canonical = canonicalizePath(deskDir);
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 }
 
 function pathsFor(deskDir: string): DeskStorePaths {

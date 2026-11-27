@@ -104,7 +104,12 @@ function candidateNames(command: string, windows: boolean, pathExtensions: strin
   if (!windows || path.win32.extname(command).length > 0) {
     return [command];
   }
-  return [command, ...pathExtensions.map((extension) => `${command}${extension}`)];
+  // win32 resolution order: PATHEXT-extension candidates before the bare
+  // extensionless name. An extensionless file (for example the posix shell
+  // script npm ships beside npm.cmd) is not CreateProcess-executable, and
+  // cmd.exe resolves through PATHEXT first; preferring the bare name shadows
+  // the executable shim and fails spawn with ENOENT.
+  return [...pathExtensions.map((extension) => `${command}${extension}`), command];
 }
 
 function shellHostForExtension(extension: string, windows: boolean): ExecutableShellHost | undefined {

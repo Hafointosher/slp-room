@@ -568,3 +568,41 @@ test("Windows paths with spaces work and a case-variant second writer is rejecte
     DeskErrorCodes.STORE_ALREADY_OPEN,
   );
 });
+
+test("KI-16b split-brain regression: 8.3-aliased and long-form paths yield exactly one DeskStore", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("8.3 aliasing is a win32 defect class");
+    return;
+  }
+  const repoRoot = await makeTempRepo(t);
+  const shortFormRoot = repoRoot; // mkdtemp under tmpdir() is 8.3-aliased on this machine class
+  const { realpathSync } = await import("node:fs");
+  const longFormRoot = realpathSync.native(repoRoot).replace(/^\\\\\?\\UNC\\/, "\\\\").replace(/^\\\\\?\\/, "");
+
+  const shortDesk = deskDirFor(shortFormRoot);
+  const longDesk = deskDirFor(longFormRoot);
+
+  const first = await DeskStore.open({ deskDir: shortDesk, clock: makeClock(), idFactory: makeIdFactory() });
+  t.after(async () => {
+    await first.close().catch(() => undefined);
+  });
+
+  if (shortDesk !== longDesk) {
+    // Aliasing present: the long-form open of the same physical desk must bind
+    // to the same store slot — a second instance would fork sequence/hash and
+    // brick the desk with SLP_DESK_CORRUPT_EVENT_LOG.
+    await assertDeskRejection(
+      DeskStore.open({ deskDir: longDesk, clock: makeClock(), idFactory: makeIdFactory() }),
+      DeskErrorCodes.STORE_ALREADY_OPEN,
+    );
+  }
+
+  // Sequence continuity proof through the single physical store: writes via the
+  // aliased handle land in one coherent event log readable from either form.
+  const assignment = await first.createAssignment(leadActor, assignmentInput());
+  assert.equal(assignment.revision, 1);
+  const eventsPath = join(longDesk, "events.jsonl");
+  await access(eventsPath);
+  const lines = await readJsonLines(eventsPath);
+  assert.ok(lines.length > 0, "single physical event log must be readable through the long-form path");
+});
