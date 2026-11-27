@@ -745,3 +745,24 @@ These must not be silently folded into the eight PRs above. If the Human wants t
 ## Execution handoff
 
 Use SLP itself to execute this plan once the Human approves. Each PR id becomes one bounded assignment. The Lead owns decomposition, integration, verification, and technical verdicts. The Supervisor watches authority boundaries and evidence quality. Peers implement only one assignment at a time. No execution starts from this plan alone.
+
+## FIX-02 program decomposition (Lead shaping, overnight autonomous authority 2026-11-28)
+
+Input: KI-16 cluster (interrogate-verified), KI-12 truth requirements, KI-17, queue-ordering observation, viability-assessment roadmap. Severity ordering per Supervisor directive. Assignments are created lazily as implementation capacity frees — scopes pinned at creation time against the then-current integrated tree, because several tranches touch the same files and MUST integrate serially.
+
+**Tranche 1 — SLP-FIX-02 (created assignment-265e2b79, in flight): evidence-foundation repair.**
+KI-16a gate exit-code semantics + KI-16b canonicalization unification + wiring KI-16c/d dead machinery. Rationale first: these falsify the evidence every other verification depends on. Scope: gate-runner/process-runner/shell-command/executable/paths + canonicalization points (desk/store, room/store, room-runtime, attention-bridge, desk-runtime) + real-shell test coverage (KI-16k applied to gates intrinsically).
+
+**Tranche 2 — SLP-FIX-03 (shaped, not yet created): desk durability operability.**
+KI-16f cross-process lockfile + repair tool + crash-mid-write/concurrent-write test coverage. Scope overlaps FIX-02's desk/store.ts — MUST create after FIX-02 integrates, scope re-pinned then. Design space: lockfile acquisition with stale-lock recovery; repair tool semantics (quarantine-aware event-log rebuild) need care — repair of a fail-closed corruption is exactly the operation an adversary would love, so repair must be explicit-operator-invoked, never automatic.
+
+**Tranche 3 — SLP-FIX-04 (shaped, not yet created): integration-attempt + incident semantics.**
+KI-12 in full: completed-terminal guard, idempotency, truthful backfill schema (commitSha/startedAt/finishedAt), incident lifecycle transitions + tool, committed-or-error linearization. Includes the queue-ordering question raised at UX-02 integration (position-2 completion past position-1 monument — correct semantics or gap, decide and pin). Endgame unlock: truthful KI-01 reconciliation + incident-4adba686 closure.
+
+**Tranche 4 — SLP-FIX-05 (shaped, not yet created): truth perimeter.**
+KI-16h evidence verification-at-input (owner resolvability, commit SHA existence, evidence artifact binding) + KI-16j authority periphery (observe-only write guards, system-actor provenance, incident dedup). Includes the creation-time owner-validation gap from the UX-02 incident.
+
+**Flagged for Human direction (NOT autonomously decidable — recorded for morning audit):**
+- KI-16e forgery resistance: structural redesign, binding only under adversarial-seats threat model. Lead recommendation: honest-but-confused is the realistic model; skip for now, revisit if peer provenance ever exceeds operator-controlled seats.
+- KI-16g reviewer instantiation: the Supervisor's ordering includes it in tranche 3+, but the viability assessment flags it as design-direction. Lead position: reviewer is in the EXISTING design's metadata model — implementing it completes the design rather than changing it. Lean implement as its own assignment after tranche 4, but the Human should confirm since it changes room topology in practice.
+- KI-16i attention reliability: SLP-02/SLP-03 already describe the fixes; schedule after the FIX program.
