@@ -8,7 +8,7 @@
 
 **Tech Stack:** TypeScript strict mode, Node 24 type stripping, node:test, Zod, Paseo 0.17.4 plugin APIs, Windows path semantics.
 
-**Spec:** `C:/Users/Hafo Creative/slp-research/design/03-slp-room-windows-spec.md`, `C:/Users/Hafo Creative/slp-research/design/04-rules-and-protocol-templates.md`, and the investigation findings discussed with the Human on 2026-11-26.
+**Spec:** `%USERPROFILE%/slp-research/design/03-slp-room-windows-spec.md`, `%USERPROFILE%/slp-research/design/04-rules-and-protocol-templates.md`, and the investigation findings discussed with the Human on 2026-11-26.
 
 ## Global constraints
 
@@ -62,7 +62,7 @@ Review-gated before merge: SLP-02, SLP-03, SLP-05, and SLP-08 because they chang
 
 - [ ] **Step 1: Confirm the existing failures**
 
-Run from `C:/Users/Hafo Creative/slp-room`:
+Run from `%USERPROFILE%/slp-room`:
 
 ```bash
 npm run typecheck
@@ -722,7 +722,7 @@ Expected: isolated daemon starts, plugin installs, reloads, and `slp_ping` passe
 Use the documented command shape:
 
 ```bash
-npm run verify:live -- --home "C:\Users\Hafo Creative\.paseo" --host 127.0.0.1:6767 --workspace "C:\Users\Hafo Creative\slp-room"
+npm run verify:live -- --home "%USERPROFILE%\.paseo" --host 127.0.0.1:6767 --workspace "%USERPROFILE%\slp-room"
 ```
 
 Expected: read-only checks pass. Do not apply, reload, restart, or mutate production state.
