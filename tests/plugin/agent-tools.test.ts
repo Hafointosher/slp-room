@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
 import type { AgentToolContext, AgentToolDefinition, PluginHookAgent } from "@getpaseo/plugin/server";
 
@@ -553,4 +556,89 @@ test("slp_incident_transition is tool-exercisable with provenance; peers are ref
     lead,
   );
   assert.equal(postTerminal.isError, true);
+});
+
+// FIX-05 KI-16h implementable slice: evidence verification hardening under
+// honest-but-confused assumptions. Zero-evidence attestation is impossible, and
+// a sha256 claim is artifact-BINDING — the artifact must exist inside the
+// candidate worktree and hash-match. sha256-less refs remain self-report by
+// documented residual (adversarial forgery resistance is parked KI-16e).
+test("candidate registration rejects zero evidence refs — zero-verification attestation is impossible (KI-16h)", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { tools } = await makeTools(t, cwd);
+  const lead = agentFor(cwd, "lead");
+
+  const created = await executeTool(tools, "slp_assignment_create", assignmentInput("seat-peer-1"), lead);
+  const assignment = structured(created).assignment as Record<string, unknown>;
+
+  const result = await executeTool(
+    tools,
+    "slp_candidate_register",
+    {
+      assignmentId: assignment.id,
+      worktree: "worktree with spaces",
+      commitSha: TEST_COMMIT_SHA,
+      evidenceRefs: [],
+    },
+    lead,
+  );
+  assert.equal(result.isError, true, "zero-evidence candidate registration must refuse");
+});
+
+test("candidate registration artifact binding: sha256 claims verify against real worktree files (KI-16h)", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { tools } = await makeTools(t, cwd);
+  const lead = agentFor(cwd, "lead");
+
+  const created = await executeTool(tools, "slp_assignment_create", assignmentInput("seat-peer-1"), lead);
+  const assignment = structured(created).assignment as Record<string, unknown>;
+
+  // A real artifact inside the worktree (the workspace itself plays the worktree).
+  const artifactContent = "gate output: 570/570 passed\n";
+  await writeFile(join(cwd, "gate-output.txt"), artifactContent, "utf8");
+  const correctSha = createHash("sha256").update(artifactContent, "utf8").digest("hex");
+
+  const base = {
+    assignmentId: assignment.id as string,
+    worktree: cwd,
+    commitSha: TEST_COMMIT_SHA,
+  };
+
+  // Correct binding is accepted — verification passes silently when truth matches.
+  const honest = await executeTool(
+    tools,
+    "slp_candidate_register",
+    { ...base, evidenceRefs: [{ kind: "test", ref: "gate-output.txt", sha256: correctSha }] },
+    lead,
+  );
+  assert.equal(honest.isError, false, `honest binding must register: ${JSON.stringify(structured(honest))}`);
+
+  // Hash mismatch is the honest-confusion catch: wrong artifact, stale copy,
+  // transposed digits — rejected with explanation.
+  const mismatch = await executeTool(
+    tools,
+    "slp_candidate_register",
+    { ...base, evidenceRefs: [{ kind: "test", ref: "gate-output.txt", sha256: "0".repeat(64) }] },
+    lead,
+  );
+  assert.equal(mismatch.isError, true, "sha256 mismatch must refuse");
+
+  // Missing artifact: the claim references nothing that exists — rejected.
+  const missing = await executeTool(
+    tools,
+    "slp_candidate_register",
+    { ...base, evidenceRefs: [{ kind: "test", ref: "never-existed.txt", sha256: correctSha }] },
+    lead,
+  );
+  assert.equal(missing.isError, true, "sha256 against a missing artifact must refuse");
+
+  // sha256-less refs remain self-report by documented residual — no false
+  // rejection of legitimate label-style evidence.
+  const selfReport = await executeTool(
+    tools,
+    "slp_candidate_register",
+    { ...base, evidenceRefs: [{ kind: "test", ref: "npm test output tail reviewed inline" }] },
+    lead,
+  );
+  assert.equal(selfReport.isError, false, "sha256-less self-report stays accepted within the documented residual");
 });

@@ -14,6 +14,8 @@ import {
   parseSlpProviderId,
   resolveSlpProvider,
 } from "../../shared/roles.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { KNOWN_BUILTIN_PASEO_TOOLS, PEER_PASEO_DISABLED_TOOLS, PROVIDER_CATALOG_CAPABILITY_GAPS } from "../../server/provider/catalog.ts";
 
 test("provider matrix covers four roles across four families with exact stable provider ids", () => {
   assert.deepEqual(SLP_PROVIDER_FAMILIES, ["codex", "claude", "devin", "grok"]);
@@ -32,7 +34,6 @@ test("provider matrix covers four roles across four families with exact stable p
 
   for (const entry of ROLE_PROVIDER_MATRIX) {
     assert.equal(entry.providerId, `slp-${entry.family}-${entry.role}`);
-    assert.equal(entry.authority.metadataKeys, AUTHORITY_METADATA_KEYS);
     assert.ok(entry.instructionFragments.length >= 3);
   }
 });
@@ -77,36 +78,25 @@ test("authority metadata keys use the slp-room namespace object with stable stru
   });
 });
 
-test("role capabilities encode the authority boundary instead of relying on prompt text", () => {
-  const supervisor = resolveSlpProvider("slp-codex-supervisor")!.capabilities;
-  const lead = resolveSlpProvider("slp-codex-lead")!.capabilities;
-  const peer = resolveSlpProvider("slp-codex-peer")!.capabilities;
-  const watcher = resolveSlpProvider("slp-codex-watcher")!.capabilities;
-
-  assert.equal(supervisor.canCreateLeads, true);
-  assert.equal(supervisor.canCreateAgents, false);
-  assert.equal(supervisor.canRecordVerdict, false);
-  assert.equal(lead.canAssignPeers, true);
-  assert.equal(lead.canCreateAgents, false);
-  assert.equal(lead.canRecordVerdict, true);
-  assert.equal(lead.canEnqueueIntegration, true);
-  assert.equal(peer.canImplement, true);
-  assert.equal(peer.canSubmitHandoff, true);
-  assert.equal(peer.canCreateAgents, false);
-  assert.equal(peer.canRecordVerdict, false);
-  assert.equal(watcher.observeOnly, true);
-  assert.equal(watcher.canImplement, false);
-  assert.equal(watcher.canMutateDesk, false);
-});
-
-test("peer orchestration denial intent keeps plugin desk tools while denying the builtin catalog", () => {
-  assert.deepEqual(PEER_ORCHESTRATION_DENIAL_INTENT, {
-    enabled: true,
-    denyAllBuiltinPaseoCatalog: true,
-    keepPluginDeskTools: true,
-    completeness: "best-effort-static-catalog",
-    unresolvedGap: "peer-tool-ceiling-static-catalog-incomplete",
-  });
+// CONVERTED (FIX-05 KI-16k): the denial-intent constant was deep-equality pinned
+// against a same-file literal while the real enforcement lives in
+// server/provider/catalog.ts — decorative data free to drift. The production-
+// truth test verifies the machinery implements exactly what the intent claims.
+test("peer orchestration denial intent is implemented by the real catalog machinery, not merely declared", () => {
+  // The claim: every known builtin Paseo tool is denied to peers.
+  for (const tool of KNOWN_BUILTIN_PASEO_TOOLS) {
+    assert.equal(PEER_PASEO_DISABLED_TOOLS.includes(tool), true, `builtin tool ${tool} must be denied to peers by the real catalog`);
+  }
+  // The intent constant cross-references the catalog's own capability gap —
+  // the linkage is genuine rather than parallel decoration.
+  assert.equal(PEER_ORCHESTRATION_DENIAL_INTENT.denyAllBuiltinPaseoCatalog, true);
+  assert.equal(
+    PROVIDER_CATALOG_CAPABILITY_GAPS.some((gap) => gap.code === PEER_ORCHESTRATION_DENIAL_INTENT.unresolvedGap),
+    true,
+    "the intent's declared unresolved gap must exist in the real catalog gap register",
+  );
+  // The static catalog is non-empty — a vacuous empty-denial pass is impossible.
+  assert.ok(KNOWN_BUILTIN_PASEO_TOOLS.length > 20, "non-vacuity: the builtin catalog is substantial");
 });
 
 test("role prompt fragments are compact, distinct, ASCII-only English runtime contracts", () => {

@@ -416,6 +416,16 @@ export const CandidateRegisterInputSchema = z
         message: "candidate requires commitSha or snapshotSha",
       });
     }
+    // FIX-05 KI-16h shape discipline: zero-evidence attestation is impossible.
+    // Input-level only — entity/replay schemas are untouched, so historical
+    // ledgers replay exactly.
+    if (input.evidenceRefs.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["evidenceRefs"],
+        message: "candidate registration requires at least one evidence ref — zero-verification attestation is not admissible",
+      });
+    }
   });
 
 export const ReviewFindingInputSchema = z

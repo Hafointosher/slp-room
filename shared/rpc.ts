@@ -2,7 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { IncidentSchema, MergeQueueItemSchema as DeskMergeQueueItemSchema } from "./desk-schema.ts";
+import { IncidentSchema, IntegrationAttemptSchema, IntegrationAttestationSchema, MergeQueueItemSchema as DeskMergeQueueItemSchema } from "./desk-schema.ts";
 
 const workspaceId = z.string().min(1).max(256);
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
@@ -607,6 +607,13 @@ export const slpMergeQueueStatusRpc = defineRpc({
       error: ErrorShapeSchema.nullable(),
     }),
     deskItems: z.array(DeskMergeQueueItemSchema).max(256),
+    // FIX-05 (KI-12 finding 5): integration truth exposure. The contract EVOLVES
+    // by declaring the fields — strictness is unweakened (unknown keys stay
+    // rejected, pinned by test). The desk schemas are reused verbatim so the wire
+    // truth is exactly the ledger truth: commitSha, true timestamps and
+    // provenance included.
+    deskAttempts: z.array(IntegrationAttemptSchema).max(1024),
+    deskAttestations: z.array(IntegrationAttestationSchema).max(1024),
     declaredGateCommand: z
       .strictObject({ source: z.enum(["workspace-protocol", "none"]), command: z.string().nullable() })
       .nullable(),

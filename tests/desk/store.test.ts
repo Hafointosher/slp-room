@@ -346,7 +346,7 @@ test("role authority is enforced by mutations: supervisor cannot mutate, peer ca
     assignmentId: assignment.id,
     worktree: "worktree with spaces",
     commitSha: TEST_COMMIT_SHA,
-    evidenceRefs: [],
+    evidenceRefs: [evidence("candidate-test-output")],
   });
   const sequenceBeforeRejections = (await store.getSnapshot()).lastSequence;
 
@@ -391,7 +391,7 @@ test("candidate registration follows the Lead/owner-Peer ownership rule", async 
       assignmentId: assignment.id,
       worktree: "other worktree",
       commitSha: TEST_COMMIT_SHA,
-      evidenceRefs: [],
+      evidenceRefs: [evidence("candidate-test-output")],
     }),
     DeskErrorCodes.AUTHORITY_OWNER_REQUIRED,
   );
@@ -400,7 +400,7 @@ test("candidate registration follows the Lead/owner-Peer ownership rule", async 
     assignmentId: assignment.id,
     worktree: "lead worktree",
     commitSha: TEST_COMMIT_SHA,
-    evidenceRefs: [],
+    evidenceRefs: [evidence("candidate-test-output")],
   });
   assert.equal(leadCandidate.createdBy, leadActor.id);
 });
@@ -414,7 +414,7 @@ test("material assignment updates invalidate active candidates and stale candida
     assignmentId: assignment.id,
     worktree: "worktree with spaces",
     commitSha: TEST_COMMIT_SHA,
-    evidenceRefs: [],
+    evidenceRefs: [evidence("candidate-test-output")],
   });
 
   const updated = await store.updateAssignment(leadActor, assignment.id, {
@@ -469,7 +469,7 @@ test("manual candidate invalidation returns the committed stale candidate state"
     assignmentId: assignment.id,
     worktree: "worktree with spaces",
     commitSha: TEST_COMMIT_SHA,
-    evidenceRefs: [],
+    evidenceRefs: [evidence("candidate-test-output")],
   });
 
   const invalidated = await store.invalidateCandidate(leadActor, candidate.id, "manual_lead_invalidation");
@@ -495,7 +495,7 @@ test("dependency reopen invalidates downstream active candidates", async (t) => 
     assignmentId: dependent.id,
     worktree: "dependent worktree",
     commitSha: TEST_COMMIT_SHA,
-    evidenceRefs: [],
+    evidenceRefs: [evidence("candidate-test-output")],
   });
 
   await store.submitHandoff(peerActor, {
@@ -523,7 +523,7 @@ test("concurrent integration enqueue is deterministic FIFO per lane", async (t) 
       assignmentId: assignment.id,
       worktree: `worktree ${index}`,
       commitSha: TEST_COMMIT_SHA,
-      evidenceRefs: [],
+      evidenceRefs: [evidence("candidate-test-output")],
     });
     await store.recordVerdict(leadActor, {
       candidateId: candidate.id,

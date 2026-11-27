@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { isAbsolute, relative, resolve } from "node:path";
+
 import { defineAgentTool, type AgentToolContext, type AgentToolDefinition, type AgentToolResult } from "@getpaseo/plugin/server";
 import { z } from "zod";
 
@@ -75,6 +79,45 @@ class ToolAuthorizationError extends Error {
   constructor(code: string, message: string) {
     super(message);
     this.code = code;
+  }
+}
+
+// FIX-05 KI-16h implementable slice — evidence artifact binding under
+// honest-but-confused assumptions. A sha256 claim is a binding claim: the
+// artifact must exist inside the candidate worktree and hash-match, verified at
+// registration time. Refs WITHOUT sha256 remain free-text self-report — the
+// documented residual boundary, since determining their truth requires
+// adversarial-seat threat modeling (parked KI-16e). Containment within the
+// worktree is required for determinability: a binding claim pointing outside
+// the claimed worktree is not verifiable in this trust domain.
+async function verifyEvidenceArtifactBinding(input: { worktree: string; evidenceRefs: Array<{ kind: string; ref: string; sha256?: string | undefined }> }, workspaceCwd: string): Promise<void> {
+  const worktreeAbs = isAbsolute(input.worktree) ? input.worktree : resolve(workspaceCwd, input.worktree);
+  for (const ref of input.evidenceRefs) {
+    if (ref.sha256 === undefined) continue;
+    const artifactPath = resolve(worktreeAbs, ref.ref);
+    const rel = relative(worktreeAbs, artifactPath);
+    if (rel.startsWith("..") || isAbsolute(rel)) {
+      throw new ToolAuthorizationError(
+        "SLP_EVIDENCE_ARTIFACT_UNRESOLVABLE",
+        `evidence ref ${ref.ref} escapes the candidate worktree — artifact binding is only verifiable within the claimed worktree`,
+      );
+    }
+    let content: Buffer;
+    try {
+      content = await readFile(artifactPath);
+    } catch {
+      throw new ToolAuthorizationError(
+        "SLP_EVIDENCE_ARTIFACT_UNRESOLVABLE",
+        `evidence ref ${ref.ref} carries a sha256 binding claim but no such artifact exists in the worktree`,
+      );
+    }
+    const actual = createHash("sha256").update(content).digest("hex");
+    if (actual !== ref.sha256) {
+      throw new ToolAuthorizationError(
+        "SLP_EVIDENCE_ARTIFACT_MISMATCH",
+        `evidence ref ${ref.ref} sha256 mismatch: claimed ${ref.sha256.slice(0, 16)}… but the worktree artifact hashes ${actual.slice(0, 16)}…`,
+      );
+    }
   }
 }
 
@@ -259,6 +302,7 @@ export function createSlpDeskTools(options: SlpDeskToolsOptions): AgentToolDefin
             if (trusted.trust !== "slp-metadata" || (trusted.actor.role !== "peer" && trusted.actor.role !== "lead")) {
               throw new ToolAuthorizationError("SLP_DESK_AUTHORITY_OWNER_REQUIRED", "only a trusted Lead or owning Peer may register a candidate");
             }
+            await verifyEvidenceArtifactBinding(input, cwd);
             return await (await store(cwd)).registerCandidate(trusted.actor, input);
           },
           (candidate) => `Candidate ${candidate.id} registered.`,

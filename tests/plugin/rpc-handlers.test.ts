@@ -28,6 +28,8 @@ import {
 } from "../../shared/rpc.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { evidence, makeMsClock, makeTempWorkspace } from "./test-helpers.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { leadActor, seedAcceptedQueueItem } from "../desk/test-helpers.ts";
 
 interface FakeWorkspaceState {
   id: string;
@@ -640,4 +642,76 @@ test("slp_room_status without a room exposes empty seats honestly", async (t) =>
   const parsed = slpRoomStatusRpc.output.safeParse(result);
   assert.equal(parsed.success, true, JSON.stringify(parsed.success ? {} : parsed.error?.issues));
   assert.deepEqual(result.seats, []);
+});
+
+test("merge queue status exposes integration truth fields through the strict output schema (FIX-05, KI-12 finding 5)", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: {} };
+  const { paseo } = fakePaseoFor(workspace);
+  const handlers = createRpcHandlers(runtime);
+
+  // Seed real integration truth: one witnessed attempt carrying commitSha and one
+  // reconstruction attestation. The FIX-04 proof was that these fields broke the
+  // strict output schema; the FIX-05 contract is that they flow through it.
+  const store = await runtime.deskRuntime.open(cwd);
+  const { assignment, candidate, queueItem } = await seedAcceptedQueueItem(store);
+  await store.recordIntegrationAttempt(leadActor, {
+    queueItemId: queueItem.id,
+    status: "failed",
+    gateEvidenceRefs: [],
+    error: "gate red: typecheck exit 2",
+  });
+  const attestation = await store.attestIntegration(leadActor, {
+    queueItemId: null,
+    assignmentId: assignment.id,
+    candidateId: candidate.id,
+    candidateRevision: candidate.revision,
+    lane: "main",
+    commitSha: "a".repeat(40),
+    integratedAt: "2026-11-25T09:30:00.000Z",
+    evidenceRefs: [{ kind: "command", ref: "operator-git-show" }],
+    note: null,
+  });
+
+  const result = await handlers.mergeQueueStatus({ workspaceId: "workspace-1" }, contextWithPaseo(paseo));
+  const parsed = slpMergeQueueStatusRpc.output.safeParse(result);
+  assert.equal(parsed.success, true, `strict output schema must accept truth exposure: ${JSON.stringify(parsed.success ? {} : parsed.error?.issues)}`);
+
+  const attempts = (result as { deskAttempts?: Array<Record<string, unknown>> }).deskAttempts;
+  assert.equal(Array.isArray(attempts), true, "deskAttempts must be present in the wire shape");
+  assert.equal(attempts?.length, 1);
+  assert.equal(attempts?.[0]?.status, "failed");
+  assert.equal(typeof attempts?.[0]?.startedAt, "string");
+
+  const attestations = (result as { deskAttestations?: Array<Record<string, unknown>> }).deskAttestations;
+  assert.equal(attestations?.length, 1);
+  assert.equal(attestations?.[0]?.id, attestation.id);
+  assert.equal(attestations?.[0]?.commitSha, "a".repeat(40));
+  assert.equal(attestations?.[0]?.provenance, "reconstructed-historical");
+  assert.equal(attestations?.[0]?.integratedAt, "2026-11-25T09:30:00.000Z");
+});
+
+test("merge queue status strict schema still rejects unknown keys — strictness unweakened by exposure evolution", () => {
+  const validEmpty = {
+    ok: true,
+    workspace: { workspaceId: "workspace-1", cwd: "x", key: "k" },
+    integrationStore: { exists: false, root: "r", queueFile: "q", items: [], error: null },
+    deskItems: [],
+    deskAttempts: [],
+    deskAttestations: [],
+    declaredGateCommand: null,
+    mergeExecution: { autoMerge: false, push: false },
+  };
+  assert.equal(slpMergeQueueStatusRpc.output.safeParse(validEmpty).success, true, "the evolved contract accepts the exposure shape");
+  assert.equal(
+    slpMergeQueueStatusRpc.output.safeParse({ ...validEmpty, unknownSmuggledField: true }).success,
+    false,
+    "unknown keys remain rejected — evolution declared the new fields, it did not weaken strictness",
+  );
+  assert.equal(
+    slpMergeQueueStatusRpc.output.safeParse({ ...validEmpty, deskItems: undefined }).success,
+    false,
+    "pre-existing required fields remain required — existing consumers are unbroken",
+  );
 });

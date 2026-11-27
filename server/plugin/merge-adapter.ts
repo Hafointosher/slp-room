@@ -3,7 +3,7 @@ import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import type { MergeQueueItem as DeskMergeQueueItem } from "../../shared/desk-schema.ts";
+import type { IntegrationAttempt, IntegrationAttestation, MergeQueueItem as DeskMergeQueueItem } from "../../shared/desk-schema.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import type { GateCommand, GateEvidence, GateRunInput } from "../integration/gate-runner.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
@@ -74,6 +74,11 @@ export interface MergeQueueAdapterStatus {
     readonly error: { code: string; message: string } | null;
   };
   readonly deskItems: DeskMergeQueueItem[];
+  // FIX-05 (KI-12 finding 5): integration truth exposure — attempts and
+  // reconstruction attestations flow verbatim from the ledger so backfilled
+  // truth is verifiable through the RPC surface, not merely recorded.
+  readonly deskAttempts: IntegrationAttempt[];
+  readonly deskAttestations: IntegrationAttestation[];
   readonly declaredGateCommand: { source: "workspace-protocol" | "none"; command: string | null } | null;
   readonly mergeExecution: { autoMerge: false; push: false };
 }
@@ -145,13 +150,19 @@ export class MergeIntegrationAdapter {
     }
 
     let deskItems: DeskMergeQueueItem[] = [];
+    let deskAttempts: IntegrationAttempt[] = [];
+    let deskAttestations: IntegrationAttestation[] = [];
     const deskStatus = await this.deskRuntime.status(workspace.cwd);
     if (deskStatus.deskExists && deskStatus.error === null) {
       try {
         const snapshot = await (await this.deskRuntime.open(workspace.cwd)).getSnapshot();
         deskItems = Object.values(snapshot.mergeQueue);
+        deskAttempts = Object.values(snapshot.integrationAttempts);
+        deskAttestations = Object.values(snapshot.integrationAttestations);
       } catch {
         deskItems = [];
+        deskAttempts = [];
+        deskAttestations = [];
       }
     }
 
@@ -161,6 +172,8 @@ export class MergeIntegrationAdapter {
       workspace,
       integrationStore: { exists: queueExists, root, queueFile, items, error: readError },
       deskItems,
+      deskAttempts,
+      deskAttestations,
       declaredGateCommand: declared === null
         ? { source: "none", command: null }
         : { source: "workspace-protocol", command: declared.type === "shell" ? declared.command : declared.argv.join(" ") },
