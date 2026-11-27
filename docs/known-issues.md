@@ -158,6 +158,14 @@ Multi-agent adversarial review (3 seats, pstack interrogate) của thesis Window
 - **Contributing causes honestly documented:** peer direct-open write pattern (frozen permanently post-incident — reads/analysis only); reload deferral batching decision đã documented là cost-inverted bởi incident này (repairs source-verified nhưng chưa live trong khi production mang defect).
 - **Process learning:** reload deferral cho truth/robustness repairs có risk profile inverted — defer cost không phải chỉ là KI-17 disruption, mà là exposure window của chính các defects đã repair trong source.
 
+### KI-19 — Operator write tools architecturally locked out of a live desk (open — discovered 2026-11-27 trong endgame execution)
+
+- **Discovery first-hand:** post-reload daemon plugin process (pid observed trong write.lock holder provenance, acquired ngay sau reload) giữ write lock **continuously** theo đúng FIX-03 design — serialization guarantee hoạt động đúng. Hệ quả không ai anticipate: `scripts/slp-integration-backfill.mjs` — sanctioned operator path của FIX-04 cho KI-01 reconciliation — **không thể chạy against live desk** (refusal verified first-hand, exit 2, fail-closed đúng thiết kế). Mọi operator write-script đều bị lock-out tương tự.
+- **Design tension:** continuous lock-hold là đúng cho daemon-as-single-writer, nhưng operator tooling được thiết kế theo mô hình direct-open của pre-lock era. FIX-04 tests chạy against temp desks — không có test nào cover interaction với live daemon-held desk (cùng shape với KI-16k distribution gap: đúng class operational interaction chưa ai nghĩ tới).
+- **Workaround đã chọn cho endgame execution:** operator window — `paseo plugin disable slp-room` → lock released (graceful close hoặc FIX-03 stale-recovery trên dead pid, cả hai paths đều rehearsed) → backfills execute → `enable` → KI-17 restoration cycle cho seats. Cost: một plugin outage ngắn + một KI-17 cycle nữa, cùng cost shape với reload đã rehearsed.
+- **Remediation direction (long-term):** daemon-mediated operator mutation path — attestation có thể expose qua restricted agent tool hoặc plugin RPC với lead/system authority, giống pattern `slp_incident_transition` đã làm cho incident lifecycle. Operator scripts direct-open nên thu hẹp còn disaster-repair territory (desk repair tool đúng là phải direct — nó repair cả khi daemon không chạy).
+- **Sequencing note:** execution cố ý đợi quiescent window (sau khi FIX-05 integrate xong) để outage không cắt ngang in-flight evidence-chain work — lesson trực tiếp từ incident-e7cebd36 về concurrent-write cost.
+
 ## Watcher continuity requirement (design note — đã implement trong SLP-ATT-01, commit `53faa3b8`; inert trong production tới khi reload, xem KI-02)
 
 Từ Human direction 2026-11-27. Watcher đúng thiết kế SLP phải:
