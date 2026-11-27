@@ -150,6 +150,14 @@ Multi-agent adversarial review (3 seats, pstack interrogate) của thesis Window
 
 **Implication cho FIX-02 shaping:** semantic hardening scope phải mở rộng — gate exit-code semantics (16a) + canonicalization unification (16b) là falsify-evidence-foundation, priority trên cùng; 16f/16h/16i/16j theo sau; 16e/16g là design decisions cần Human direction (threat model + independent-review commitment), không phải implementation.
 
+### KI-18 — Mutation sequence computed from in-memory snapshot, not re-validated against log tail (open — production-proven 2026-11-27, incident `incident-e7cebd36-91d2-420d-b34e-916b05bee72d`)
+
+- **Production incident 21:17Z:** peer reopen handoff committed seq 96 qua direct-open write; Lead re-pin committed 28s sau đó as **duplicate seq 96** qua daemon stale in-memory store — production lúc đó chạy pre-FIX-02/03/04 code, chưa có lock discipline. Hash chain forked tại line 97; ledger snapshot regressed mất reopen handoff khỏi derived truth.
+- **Detection worked exactly as designed:** FIX-03 machinery fail-closed `CORRUPT_EVENT_LOG` tại digest attempt, originals quarantined byte-exact. Repair executed same night: truncate to valid chain 1-96, store-open events-forward rebuild (zero hand-built truth), orphan preserved trong quarantine, re-pin re-committed bởi rightful author post-reload — verified 97 events contiguous.
+- **Root defect (vẫn open):** mutation sequence numbers computed từ store's in-memory snapshot, không re-validate against log tail under write lock at append time. Post-reload daemon là single writer qua lock discipline nên practical hole đã đóng — nhưng defense-in-depth tail-revalidation chưa implement: bất kỳ writer nào bypass được lock (operator surgery, future tooling bugs) vẫn có thể fork chain mà store không phát hiện tại append time. Remediation direction: re-read tail + validate contiguity under write lock trước mọi append.
+- **Contributing causes honestly documented:** peer direct-open write pattern (frozen permanently post-incident — reads/analysis only); reload deferral batching decision đã documented là cost-inverted bởi incident này (repairs source-verified nhưng chưa live trong khi production mang defect).
+- **Process learning:** reload deferral cho truth/robustness repairs có risk profile inverted — defer cost không phải chỉ là KI-17 disruption, mà là exposure window của chính các defects đã repair trong source.
+
 ## Watcher continuity requirement (design note — đã implement trong SLP-ATT-01, commit `53faa3b8`; inert trong production tới khi reload, xem KI-02)
 
 Từ Human direction 2026-11-27. Watcher đúng thiết kế SLP phải:
