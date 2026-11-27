@@ -100,6 +100,26 @@ test("status and ping outputs parse the documented English runtime shape", () =>
     },
     error: null,
   };
+  // SLP-UX-02 fixture-shape update: WorkspaceStatusSchema now requires the
+  // per-workspace operations truth section; fixtures carry it exactly as the
+  // handler projects it. No assertion is weakened - the parse contract pins
+  // the extended shape.
+  const operationsOk = {
+    status: "ok" as const,
+    activeAssignment: { id: "assignment-1", status: "in_progress", revision: 2 },
+    latestCandidate: { id: "candidate-1", assignmentId: "assignment-1", revision: 1, status: "active", createdAt: "2026-01-01T00:00:00.000Z" },
+    latestVerdict: null,
+    mergeQueue: { depth: 0, queued: 0, running: 0 },
+    notes: [],
+  };
+  const operationsAbsent = {
+    status: "absent" as const,
+    activeAssignment: null,
+    latestCandidate: null,
+    latestVerdict: null,
+    mergeQueue: { depth: 0, queued: 0, running: 0 },
+    notes: [],
+  };
   const populated = slpStatusRpc.output.parse({
     ok: true,
     plugin: { id: "slp-room", deskSchemaVersion: 1, deskEventSchemaVersion: 1 },
@@ -108,17 +128,20 @@ test("status and ping outputs parse the documented English runtime shape", () =>
       workspace: { workspaceId: "ws-enabled", cwd: "C:\\Users\\Test User\\demo repo", key: "workspace-v1:" + "0".repeat(64) },
       enabled: true,
       desk,
+      operations: operationsOk,
     },
     workspaces: [
       {
         workspace: { workspaceId: "ws-disabled", cwd: "C:\\Users\\Test User\\other repo", key: "workspace-v1:" + "1".repeat(64) },
         enabled: false,
         desk: { ...desk, deskExists: false, open: false, lastSequence: 0 },
+        operations: operationsAbsent,
       },
       {
         workspace: { workspaceId: "ws-enabled", cwd: "C:\\Users\\Test User\\demo repo", key: "workspace-v1:" + "0".repeat(64) },
         enabled: true,
         desk,
+        operations: operationsOk,
       },
     ],
   });
@@ -164,6 +187,10 @@ test("attention list output schema accepts all watcher states, deliveries and de
       unroutableDoorbells: 0,
       journal: [],
       incidents: [],
+      // SLP-UX-02 fixture-shape update: the output now requires semantic
+      // attention items plus explicit source truth. No assertion weakened.
+      items: [],
+      itemsSource: { state: "absent", coverage: "human-inbox-urgent", parseErrors: 0, notes: [] },
     });
     assert.equal(parsed.success, true, `${watcher.status}: ${JSON.stringify(parsed.success ? {} : parsed.error?.issues)}`);
   }
@@ -178,6 +205,8 @@ test("attention list output schema accepts all watcher states, deliveries and de
     unroutableDoorbells: 0,
     journal: [],
     incidents: [],
+    items: [],
+    itemsSource: { state: "absent", coverage: "human-inbox-urgent", parseErrors: 0, notes: [] },
   });
   assert.equal(invalid.success, false, "active status requires watcher-verified mode");
 });

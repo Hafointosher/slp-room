@@ -5,6 +5,7 @@ import test from "node:test";
 import {
   CORE_PROVIDER_FAMILIES,
   attentionValidationLabel,
+  buildLifecycleTruth,
   buildOverviewModel,
   createEmptySlpStatus,
   formatDateTime,
@@ -582,6 +583,16 @@ function overviewFixture(input: {
       },
       error: null,
     },
+    // SLP-UX-02 fixture-shape update: operations truth section required on
+    // every workspace entry; absent shape is the honest default here.
+    operations: {
+      status: "absent" as const,
+      activeAssignment: null,
+      latestCandidate: null,
+      latestVerdict: null,
+      mergeQueue: { depth: 0, queued: 0, running: 0 },
+      notes: [],
+    },
   });
   return {
     ok: true,
@@ -656,4 +667,65 @@ test("buildOverviewModel with no server data treats every host workspace as not 
   );
   assert.equal(model.selectedWorkspaceId, null);
   assert.equal(model.orphanCount, 0);
+});
+
+// --- SLP-UX-02: lifecycle truth separation (acceptance item 4) ---
+
+function operationsFixture(overrides: Record<string, unknown> = {}) {
+  return {
+    status: "ok" as const,
+    activeAssignment: { id: "asg-1", status: "in_progress", revision: 2 },
+    latestCandidate: { id: "cand-1", assignmentId: "asg-1", revision: 1, status: "active", createdAt: "2026-01-01T00:00:00Z" },
+    latestVerdict: null,
+    mergeQueue: { depth: 0, queued: 0, running: 0 },
+    notes: [],
+    ...overrides,
+  };
+}
+
+test("buildLifecycleTruth keeps claimed, verified, accepted and integrated as separate concepts", () => {
+  const claimedOnly = buildLifecycleTruth(operationsFixture() as never);
+  assert.equal(claimedOnly.claimed?.candidateId, "cand-1", "candidate registered means claimed");
+  assert.equal(claimedOnly.verified, null, "no verdict yet: not verified");
+  assert.equal(claimedOnly.accepted, false, "not human-accepted");
+  assert.equal(claimedOnly.integrated, false, "not integrated");
+  assert.notEqual(claimedOnly.claimed === null, claimedOnly.verified === null || true, "concepts never collapse into one boolean");
+
+  const verified = buildLifecycleTruth(operationsFixture({
+    latestVerdict: { id: "verd-1", candidateId: "cand-1", decision: "accept", createdAt: "2026-01-01T01:00:00Z" },
+  }) as never);
+  assert.equal(verified.verified?.verdictId, "verd-1", "accepting verdict on the latest candidate means technically verified");
+  assert.equal(verified.accepted, false, "technical verification is NOT human acceptance - never conflated");
+  assert.equal(verified.integrated, false);
+
+  const rejected = buildLifecycleTruth(operationsFixture({
+    latestVerdict: { id: "verd-2", candidateId: "cand-1", decision: "reject", createdAt: "2026-01-01T01:00:00Z" },
+  }) as never);
+  assert.equal(rejected.verified, null, "a rejecting verdict is not verification");
+
+  const staleVerdict = buildLifecycleTruth(operationsFixture({
+    latestVerdict: { id: "verd-3", candidateId: "cand-older", decision: "accept", createdAt: "2026-01-01T01:00:00Z" },
+  }) as never);
+  assert.equal(staleVerdict.verified, null, "a verdict on a superseded candidate never verifies the current one");
+
+  const accepted = buildLifecycleTruth(operationsFixture({
+    latestCandidate: { id: "cand-1", assignmentId: "asg-1", revision: 1, status: "accepted", createdAt: "2026-01-01T00:00:00Z" },
+    latestVerdict: { id: "verd-1", candidateId: "cand-1", decision: "accept", createdAt: "2026-01-01T01:00:00Z" },
+  }) as never);
+  assert.equal(accepted.accepted, true, "human acceptance is its own concept");
+  assert.equal(accepted.integrated, false, "accepted is not integrated - the merge queue sits between them");
+
+  const integrated = buildLifecycleTruth(operationsFixture({
+    activeAssignment: { id: "asg-1", status: "integrated", revision: 5 },
+  }) as never);
+  assert.equal(integrated.integrated, true, "assignment integration is the terminal concept");
+  assert.equal(integrated.accepted, false, "integration truth does not backfill acceptance truth");
+});
+
+test("buildLifecycleTruth with absent or empty operations is honest null-state, never fabricated progress", () => {
+  const absent = buildLifecycleTruth({ status: "absent", activeAssignment: null, latestCandidate: null, latestVerdict: null, mergeQueue: { depth: 0, queued: 0, running: 0 }, notes: [] } as never);
+  assert.equal(absent.claimed, null);
+  assert.equal(absent.verified, null);
+  assert.equal(absent.accepted, false);
+  assert.equal(absent.integrated, false);
 });

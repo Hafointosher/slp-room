@@ -74,10 +74,53 @@ const ActivationInfoSchema = z.strictObject({
   reason: z.string().max(4096).optional(),
 });
 
+const AssignmentRefSchema = z.strictObject({
+  id: z.string().min(1).max(256),
+  status: z.string().min(1).max(64),
+  revision: z.number().int().positive(),
+});
+
+const CandidateRefSchema = z.strictObject({
+  id: z.string().min(1).max(256),
+  assignmentId: z.string().min(1).max(256),
+  revision: z.number().int().positive(),
+  status: z.string().min(1).max(64),
+  createdAt: z.string().min(1).max(128),
+});
+
+const VerdictRefSchema = z.strictObject({
+  id: z.string().min(1).max(256),
+  candidateId: z.string().min(1).max(256),
+  decision: z.string().min(1).max(64),
+  createdAt: z.string().min(1).max(128),
+});
+
+const MergeQueueDepthSchema = z.strictObject({
+  depth: z.number().int().nonnegative(),
+  queued: z.number().int().nonnegative(),
+  running: z.number().int().nonnegative(),
+});
+
+/**
+ * Per-workspace desk operational truth. Tri-state status: ok means the
+ * projection reflects a real desk snapshot; absent means no persistent
+ * desk exists (never created by reading); unavailable means the desk
+ * exists but could not be read - never silently empty in either case.
+ */
+const WorkspaceOperationsSchema = z.strictObject({
+  status: z.enum(["ok", "absent", "unavailable"]),
+  activeAssignment: AssignmentRefSchema.nullable(),
+  latestCandidate: CandidateRefSchema.nullable(),
+  latestVerdict: VerdictRefSchema.nullable(),
+  mergeQueue: MergeQueueDepthSchema,
+  notes: z.array(z.string().max(512)).max(8),
+});
+
 const WorkspaceStatusSchema = z.strictObject({
   workspace: WorkspaceIdentitySchema,
   enabled: z.boolean(),
   desk: DeskStatusSchema,
+  operations: WorkspaceOperationsSchema,
 });
 
 const GateCommandSchema = z.discriminatedUnion("type", [
@@ -356,6 +399,35 @@ export const slpActivationApplyRpc = defineRpc({
   output: ActivationApplyResultSchema,
 });
 
+const AttentionItemQuoteSchema = z.strictObject({
+  ref: z.string().max(1024),
+  text: z.string().max(8192),
+});
+
+/**
+ * One validated watcher attention item as delivered to the Human inbox,
+ * re-projected from the durable journal. Semantic fields come from the
+ * validated watcher output contract, never re-derived.
+ */
+const AttentionItemExposureSchema = z.strictObject({
+  at: z.string().min(1).max(128),
+  class: z.enum(["urgent", "report", "log"]),
+  trigger: z.string().min(1).max(256),
+  summary: z.string().min(1).max(1024),
+  agents: z.array(z.string().max(256)).max(32),
+  refs: z.array(z.string().max(1024)).max(32),
+  asOf: z.string().max(64).nullable(),
+  evidenceRefs: z.array(z.string().max(1024)).max(64),
+  quotes: z.array(AttentionItemQuoteSchema).max(32),
+});
+
+const AttentionItemsSourceSchema = z.strictObject({
+  state: z.enum(["ok", "absent", "unavailable"]),
+  coverage: z.literal("human-inbox-urgent"),
+  parseErrors: z.number().int().nonnegative(),
+  notes: z.array(z.string().max(512)).max(8),
+});
+
 export const slpAttentionListRpc = defineRpc({
   name: "slp_attention_list",
   input: SlpWorkspaceSelectorSchema.extend({ limit: z.number().int().min(1).max(100).optional() }).strict(),
@@ -370,6 +442,8 @@ export const slpAttentionListRpc = defineRpc({
     unroutableDoorbells: z.number().int().nonnegative(),
     journal: z.array(AttentionJournalSchema).max(500),
     incidents: z.array(IncidentSchema).max(100),
+    items: z.array(AttentionItemExposureSchema).max(100),
+    itemsSource: AttentionItemsSourceSchema,
   }),
 });
 
@@ -489,6 +563,25 @@ export const slpRoomStartRpc = defineRpc({
   ]),
 });
 
+const SeatPermissionItemSchema = z.strictObject({
+  id: z.string().min(1).max(256),
+  name: z.string().min(1).max(256),
+  kind: z.string().min(1).max(64),
+  title: z.string().max(512).nullable(),
+});
+
+const SeatPermissionsSchema = z.strictObject({
+  state: z.enum(["ok", "unavailable"]),
+  pending: z.array(SeatPermissionItemSchema).max(64),
+  error: z.string().max(1024).nullable(),
+});
+
+const RoomSeatExposureSchema = z.strictObject({
+  role: z.string().min(1).max(64),
+  agentId: z.string().max(256).nullable(),
+  permissions: SeatPermissionsSchema,
+});
+
 export const slpRoomStatusRpc = defineRpc({
   name: "slp_room_status",
   input: SlpWorkspaceSelectorSchema,
@@ -496,6 +589,7 @@ export const slpRoomStatusRpc = defineRpc({
     ok: z.boolean(),
     workspace: WorkspaceIdentitySchema,
     room: RoomStateWireSchema.nullable(),
+    seats: z.array(RoomSeatExposureSchema).max(64),
   }),
 });
 

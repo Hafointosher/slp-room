@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, type ComponentType } from "react";
 import { Text, View } from "react-native";
 import { useRpc, useWorkspace, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import { describeRpcError, slpAttentionListRpc, slpMergeQueueStatusRpc, slpStatusRpc } from "./rpc.ts";
+import { describeRpcError, slpAttentionListRpc, slpMergeQueueStatusRpc, slpRoomStatusRpc, slpStatusRpc } from "./rpc.ts";
 import { requestSlpRefresh, subscribeSlpRefresh } from "./refresh-bus.ts";
 import { useResource, type Resource } from "./use-resource.ts";
 import {
@@ -10,21 +10,25 @@ import {
   mergeRoomData,
   normalizeAttentionList,
   normalizeMergeQueueStatus,
+  normalizeRoomStatusSeats,
   normalizeSlpStatus,
   type AttentionItemView,
   type MergeQueueItemView,
   type Normalized,
+  type RoomStatusSeats,
   type SlpStatusView,
 } from "./view-model.ts";
 import {
   ActionButton,
   CollapsibleRawData,
   DataQualityNotes,
+  EmptyState,
   ErrorBox,
   Hero,
   LoadingState,
   ScreenScroll,
   Section,
+  StatusPill,
   useUiStyles,
   type Theme,
   type UiStyles,
@@ -108,16 +112,25 @@ export function RoomPanel({
     const raw = await callMergeQueue({ workspaceId });
     return { raw, normalized: normalizeMergeQueueStatus(raw) };
   }, [callMergeQueue, workspaceId]);
+  const callRoomStatus = useRpc(slpRoomStatusRpc);
+  const loadRoomStatus = useCallback(async (): Promise<Loaded<RoomStatusSeats>> => {
+    const raw = await callRoomStatus({ workspaceId });
+    return { raw, normalized: normalizeRoomStatusSeats(raw) };
+  }, [callRoomStatus, workspaceId]);
 
-  const [status, reloadStatus] = useResource(loadStatus);
-  const [attention, reloadAttention] = useResource(loadAttention);
-  const [mergeQueue, reloadMergeQueue] = useResource(loadMergeQueue);
+  // KI-04 freshness: panel resources self-revalidate on an interval while
+  // mounted; manual refresh-bus invalidation stays intact alongside.
+  const [status, reloadStatus] = useResource(loadStatus, { refreshIntervalMs: 15_000 });
+  const [attention, reloadAttention] = useResource(loadAttention, { refreshIntervalMs: 15_000 });
+  const [mergeQueue, reloadMergeQueue] = useResource(loadMergeQueue, { refreshIntervalMs: 15_000 });
+  const [roomStatus, reloadRoomStatus] = useResource(loadRoomStatus, { refreshIntervalMs: 15_000 });
 
   const refreshAll = useCallback(() => {
     reloadStatus();
     reloadAttention();
     reloadMergeQueue();
-  }, [reloadStatus, reloadAttention, reloadMergeQueue]);
+    reloadRoomStatus();
+  }, [reloadStatus, reloadAttention, reloadMergeQueue, reloadRoomStatus]);
 
   useEffect(
     () =>
@@ -177,6 +190,37 @@ export function RoomPanel({
       <ProviderMatrix rows={room.providers} styles={styles} theme={theme} />
       <DeskHealthSection desk={room.desk} styles={styles} theme={theme} />
       <AttentionList items={room.attention} styles={styles} theme={theme} />
+      <Section
+        title="Permissions đang chờ"
+        description="Trạng thái permission từng seat qua host agent path; lỗi đọc hiển thị riêng, không bao giờ giả làm trống."
+        styles={styles}
+      >
+        {(roomStatus.data?.normalized.value ?? []).length === 0 ? (
+          <EmptyState title="Không có seat nào hoặc chưa có room cho workspace này." styles={styles} />
+        ) : (
+          (roomStatus.data?.normalized.value ?? []).map((seat) => (
+            <View key={seat.role} style={styles.stackItem}>
+              <View style={styles.rowBetween}>
+                <Text style={styles.bodyText}>{seat.role}</Text>
+                <StatusPill
+                  label={seat.state === "ok" ? `${seat.pending.length} chờ` : "không đọc được"}
+                  tone={seat.state === "ok" ? (seat.pending.length > 0 ? "warning" : "success") : "danger"}
+                  styles={styles}
+                  theme={theme}
+                />
+              </View>
+              {seat.state === "unavailable" && seat.error !== null ? (
+                <Text style={styles.smallText}>{seat.error}</Text>
+              ) : null}
+              {seat.pending.map((permission) => (
+                <Text key={permission.id} style={styles.smallText}>
+                  {`· ${permission.name} (${permission.kind})${permission.title !== null ? ` — ${permission.title}` : ""}`}
+                </Text>
+              ))}
+            </View>
+          ))
+        )}
+      </Section>
       <MergeQueueView items={room.mergeQueue} styles={styles} theme={theme} />
       <AcceptanceSection items={room.acceptance} styles={styles} theme={theme} />
       <CapabilityGapsSection gaps={room.capabilityGaps} styles={styles} theme={theme} />

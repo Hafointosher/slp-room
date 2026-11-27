@@ -1,4 +1,6 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import type { ActivationApplyPayload, ActivationPlanPayload } from "../../shared/rpc.ts";
@@ -165,6 +167,237 @@ function activationAvailable(activation: SlpActivationModule | undefined) {
     : { available: true };
 }
 
+function emptyOperations(status: "absent" | "unavailable", notes: string[]) {
+  return {
+    status,
+    activeAssignment: null,
+    latestCandidate: null,
+    latestVerdict: null,
+    mergeQueue: { depth: 0, queued: 0, running: 0 },
+    notes,
+  };
+}
+
+/**
+ * Per-workspace desk operational truth projection. Never-create-on-read:
+ * the existence guard runs before any open, mirroring the incidents read
+ * in attentionList. "activeAssignment" is the most recently updated
+ * assignment in any status - the status field exists precisely because
+ * the lifecycle varies (open through integrated); null only when the
+ * desk holds no assignments at all.
+ */
+async function buildWorkspaceOperations(runtime: RpcHandlerRuntime, cwd: string) {
+  const deskStatus = await runtime.deskRuntime.status(cwd);
+  if (!deskStatus.deskExists) return emptyOperations("absent", []);
+  if (deskStatus.error !== null) return emptyOperations("unavailable", [deskStatus.error.message.slice(0, 512)]);
+  try {
+    const store = await runtime.deskRuntime.open(cwd);
+    const snapshot = await store.getSnapshot();
+    const assignments = Object.values(snapshot.assignments).sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+    const active = assignments[0] ?? null;
+    const candidates = Object.values(snapshot.candidates).sort(
+      (left, right) => right.createdAt.localeCompare(left.createdAt) || right.revision - left.revision,
+    );
+    const candidate = candidates[0] ?? null;
+    const verdicts = Object.values(snapshot.verdicts).sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+    const verdict = verdicts[0] ?? null;
+    const queueItems = Object.values(snapshot.mergeQueue);
+    const queued = queueItems.filter((item) => item.status === "queued").length;
+    const running = queueItems.filter((item) => item.status === "running").length;
+    return {
+      status: "ok" as const,
+      activeAssignment: active === null ? null : { id: active.id, status: active.status, revision: active.revision },
+      latestCandidate: candidate === null
+        ? null
+        : { id: candidate.id, assignmentId: candidate.assignmentId, revision: candidate.revision, status: candidate.status, createdAt: candidate.createdAt },
+      latestVerdict: verdict === null
+        ? null
+        : { id: verdict.id, candidateId: verdict.candidateId, decision: verdict.decision, createdAt: verdict.createdAt },
+      mergeQueue: { depth: queued + running, queued, running },
+      notes: [],
+    };
+  } catch (error) {
+    return emptyOperations("unavailable", [(error instanceof Error ? error.message : String(error)).slice(0, 512)]);
+  }
+}
+
+const INBOX_JSON_BEGIN = "---BEGIN-SLP-JSON---";
+const INBOX_JSON_END = "---END-SLP-JSON---";
+
+function extractFencedJson(text: string): string | null {
+  const start = text.indexOf(INBOX_JSON_BEGIN);
+  if (start < 0) return null;
+  const end = text.indexOf(INBOX_JSON_END, start + INBOX_JSON_BEGIN.length);
+  if (end < 0) return null;
+  return text.slice(start + INBOX_JSON_BEGIN.length, end).trim();
+}
+
+interface AttentionItemExposure {
+  at: string;
+  class: "urgent" | "report" | "log";
+  trigger: string;
+  summary: string;
+  agents: string[];
+  refs: string[];
+  asOf: string | null;
+  evidenceRefs: string[];
+  quotes: Array<{ ref: string; text: string }>;
+}
+
+/**
+ * Re-projects validated watcher attention items from the durable Human
+ * inbox journal (attention-inbox.jsonl inside the workspace desk
+ * directory). Coverage is urgent-class items delivered to the inbox -
+ * report-class batches route to the supervisor seat only, and this
+ * surface never implies otherwise. Malformed lines count as parse
+ * errors and are never fatal; the file missing is an honest absent.
+ */
+async function readInboxAttentionItems(
+  runtime: RpcHandlerRuntime,
+  cwd: string,
+  limit: number,
+): Promise<{ state: "ok" | "absent" | "unavailable"; items: AttentionItemExposure[]; parseErrors: number; notes: string[] }> {
+  const filePath = join(runtime.deskRuntime.deskDirFor(cwd), "attention-inbox.jsonl");
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { state: "absent", items: [], parseErrors: 0, notes: [] };
+    }
+    return { state: "unavailable", items: [], parseErrors: 0, notes: [(error instanceof Error ? error.message : String(error)).slice(0, 512)] };
+  }
+  const items: AttentionItemExposure[] = [];
+  let parseErrors = 0;
+  for (const line of raw.split("\n")) {
+    if (line.trim().length === 0) continue;
+    try {
+      const entry = JSON.parse(line) as { at?: unknown; text?: unknown };
+      if (typeof entry.at !== "string" || typeof entry.text !== "string") {
+        parseErrors += 1;
+        continue;
+      }
+      const fenced = extractFencedJson(entry.text);
+      if (fenced === null) {
+        parseErrors += 1;
+        continue;
+      }
+      const payload = JSON.parse(fenced) as { kind?: unknown; items?: unknown };
+      if (payload.kind !== "urgent-attention" || !Array.isArray(payload.items)) continue;
+      for (const envelope of payload.items as Array<Record<string, unknown>>) {
+        const item = envelope?.item as Record<string, unknown> | undefined;
+        if (item === undefined || item === null) continue;
+        items.push({
+          at: entry.at,
+          class: item.class as AttentionItemExposure["class"],
+          trigger: String(item.trigger),
+          summary: String(item.summary),
+          agents: Array.isArray(item.agents) ? (item.agents as string[]) : [],
+          refs: Array.isArray(item.refs) ? (item.refs as string[]) : [],
+          asOf: typeof item.asOf === "string" ? item.asOf : null,
+          evidenceRefs: Array.isArray(envelope.evidenceRefs) ? (envelope.evidenceRefs as string[]) : [],
+          quotes: Array.isArray(envelope.quotes)
+            ? (envelope.quotes as Array<{ ref: string; text: string }>).map((quote) => ({ ref: String(quote.ref), text: String(quote.text) }))
+            : [],
+        });
+      }
+    } catch {
+      parseErrors += 1;
+    }
+  }
+  items.reverse();
+  return { state: "ok", items: items.slice(0, limit), parseErrors, notes: [] };
+}
+
+function asArrayOfRecords(value: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(value)) return value.filter((entry): entry is Record<string, unknown> => asRecord(entry) !== null);
+  const record = asRecord(value);
+  if (record === null) return [];
+  const out: Array<Record<string, unknown>> = [];
+  for (const entry of Object.values(record)) {
+    const entryRecord = asRecord(entry);
+    if (entryRecord !== null && typeof entryRecord.role === "string") {
+      out.push(entryRecord);
+    } else if (Array.isArray(entry)) {
+      for (const nested of entry) {
+        const nestedRecord = asRecord(nested);
+        if (nestedRecord !== null && typeof nestedRecord.role === "string") out.push(nestedRecord);
+      }
+    }
+  }
+  return out;
+}
+
+interface SeatPermissionWire {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: string;
+  readonly title: string | null;
+}
+
+interface SeatExposureWire {
+  readonly role: string;
+  readonly agentId: string | null;
+  readonly permissions: {
+    readonly state: "ok" | "unavailable";
+    readonly pending: SeatPermissionWire[];
+    readonly error: string | null;
+  };
+}
+
+/**
+ * Per-seat pending-permission truth. The host read path is
+ * paseo.agents.ref(agentId).refresh() then snapshot.pendingPermissions
+ * (PaseoAgentHandle, @getpaseo/client index.d.ts:341). Every failure -
+ * missing API, missing agent, refresh rejection - is explicit
+ * unavailable state, never silent empty.
+ */
+async function buildSeatExposure(context: PluginHandlerContext, room: unknown): Promise<SeatExposureWire[]> {
+  if (room === null || room === undefined) return [];
+  const seats = asArrayOfRecords(asRecord(room)?.seats);
+  const agentsApi = asRecord(asRecord(context)?.paseo)?.agents as Record<string, unknown> | null ?? null;
+  const out: SeatExposureWire[] = [];
+  for (const seat of seats) {
+    const role = typeof seat.role === "string" ? seat.role : "unknown";
+    const agentId = typeof seat.agentId === "string" ? seat.agentId : null;
+    let permissions: { state: "ok" | "unavailable"; pending: SeatPermissionWire[]; error: string | null };
+    if (agentId === null) {
+      permissions = { state: "unavailable", pending: [], error: "seat has no live agent bound" };
+    } else if (agentsApi === null || typeof agentsApi.ref !== "function") {
+      permissions = { state: "unavailable", pending: [], error: "host agents API is unavailable" };
+    } else {
+      try {
+        const ref = (agentsApi.ref as (id: string) => { refresh?: () => Promise<unknown>; current?: () => unknown }).call(agentsApi, agentId);
+        let snapshot = typeof ref.current === "function" ? ref.current() : null;
+        if (snapshot === null && typeof ref.refresh === "function") {
+          snapshot = await ref.refresh();
+        }
+        const snapshotRecord = asRecord(snapshot) ?? asRecord((snapshot as { snapshot?: unknown }) ?? null);
+        const pendingRaw = snapshotRecord !== null && Array.isArray(snapshotRecord.pendingPermissions) ? snapshotRecord.pendingPermissions : null;
+        if (pendingRaw === null && snapshot === null) {
+          permissions = { state: "unavailable", pending: [], error: "agent snapshot unavailable" };
+        } else {
+          const pending = (pendingRaw ?? []).slice(0, 64).map((entry) => {
+            const record = asRecord(entry) ?? {};
+            return {
+              id: String(record.id ?? ""),
+              name: String(record.name ?? ""),
+              kind: String(record.kind ?? "other"),
+              title: typeof record.title === "string" ? record.title.slice(0, 512) : null,
+            };
+          });
+          permissions = { state: "ok", pending, error: null };
+        }
+      } catch (error) {
+        permissions = { state: "unavailable", pending: [], error: (error instanceof Error ? error.message : String(error)).slice(0, 1024) };
+      }
+    }
+    out.push({ role, agentId, permissions });
+  }
+  out.sort((left, right) => String(left.role).localeCompare(String(right.role)));
+  return out;
+}
+
 async function writeWorkspaceMetadata(
   resolution: WorkspaceResolution,
   patch: Record<string, unknown>,
@@ -212,10 +445,12 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
         try {
           const resolution = await resolveWorkspace(input, context);
           const desk = await runtime.deskRuntime.status(resolution.cwd);
+          const operations = await buildWorkspaceOperations(runtime, resolution.cwd);
           selectedWorkspace = {
             workspace: workspaceRef(runtime, resolution),
             enabled: resolution.metadata["slp/enabled"] === true,
             desk,
+            operations,
           };
         } catch {
           selectedWorkspace = null;
@@ -235,10 +470,12 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
         const cwd = workspaceCwdFrom(entry);
         if (cwd === null) continue;
         const desk = await runtime.deskRuntime.status(cwd);
+        const operations = await buildWorkspaceOperations(runtime, cwd);
         registry.push({
           workspace: runtime.mergeAdapter.workspaceRef(cwd, hostWorkspaceIdFrom(entry)),
           enabled: metadata["slp/enabled"] === true,
           desk,
+          operations,
         });
       }
       registry.sort((left, right) =>
@@ -344,6 +581,7 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
           incidents = [];
         }
       }
+      const inbox = await readInboxAttentionItems(runtime, resolution.cwd, limit);
       return {
         ok: true,
         workspaceId: resolution.workspaceId,
@@ -355,6 +593,13 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
         unroutableDoorbells: snapshot.unroutableDoorbells,
         journal: snapshot.journal.slice(-limit).reverse(),
         incidents,
+        items: inbox.items,
+        itemsSource: {
+          state: inbox.state,
+          coverage: "human-inbox-urgent" as const,
+          parseErrors: inbox.parseErrors,
+          notes: inbox.notes,
+        },
       };
     },
 
@@ -403,10 +648,11 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
       const resolution = await resolveWorkspace(input, context);
       const workspace = workspaceRef(runtime, resolution);
       if (runtime.roomRuntime === undefined || resolution.workspaceId === null) {
-        return { ok: true, workspace, room: null };
+        return { ok: true, workspace, room: null, seats: [] };
       }
       const room = await runtime.roomRuntime.findRoomForWorkspace(resolution.cwd, resolution.workspaceId, context.paseo as unknown as PaseoRoomApi);
-      return { ok: true, workspace, room: room as unknown as Record<string, unknown> | null };
+      const seats = await buildSeatExposure(context, room);
+      return { ok: true, workspace, room: room as unknown as Record<string, unknown> | null, seats };
     },
 
     async mergeQueueStatus(

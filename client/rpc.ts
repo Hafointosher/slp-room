@@ -4,6 +4,7 @@ export {
   slpActivationPlanRpc,
   slpAttentionListRpc,
   slpMergeQueueStatusRpc,
+  slpRoomStatusRpc,
   slpStatusRpc,
   slpWorkspaceEnableRpc,
 } from "../shared/rpc.ts";

@@ -20,14 +20,19 @@ export interface SlpStatusStoreDeps {
   now?(): number;
   ttlMs?: number;
   subscribeRefresh?(listener: () => void): () => void;
+  setIntervalFn?(callback: () => void, ms: number): unknown;
+  clearIntervalFn?(handle: unknown): void;
 }
 
 export function createSlpStatusStore(deps: SlpStatusStoreDeps) {
   const ttlMs = deps.ttlMs ?? 15_000;
   const now = deps.now ?? Date.now;
+  const setIntervalFn = deps.setIntervalFn ?? ((callback: () => void, ms: number) => setInterval(callback, ms));
+  const clearIntervalFn = deps.clearIntervalFn ?? ((handle: unknown) => clearInterval(handle as Parameters<typeof clearInterval>[0]));
   let state: SlpStatusState = { status: "idle", data: null, error: null, fetchedAt: null };
   let inflight: Promise<void> | null = null;
   const listeners = new Set<() => void>();
+  let timerHandle: unknown | null = null;
 
   const emit = () => {
     for (const listener of [...listeners]) listener();
@@ -56,11 +61,31 @@ export function createSlpStatusStore(deps: SlpStatusStoreDeps) {
     return fresh ? Promise.resolve() : runFetch();
   }
 
+  // KI-04 repair: while anyone watches, a timer re-evaluates freshness so an
+  // open dashboard self-refreshes. The TTL check inside ensureFresh means the
+  // timer never refetches fresh data; the inflight guard inside runFetch means
+  // overlapping ticks never double-fetch. Timer ownership follows subscribers:
+  // started on the first, released when the last leaves or the store disposes.
+  function startTimer(): void {
+    if (timerHandle !== null) return;
+    timerHandle = setIntervalFn(() => {
+      void ensureFresh();
+    }, ttlMs);
+  }
+
+  function stopTimer(): void {
+    if (timerHandle === null) return;
+    clearIntervalFn(timerHandle);
+    timerHandle = null;
+  }
+
   function subscribe(listener: () => void): () => void {
     listeners.add(listener);
+    startTimer();
     void ensureFresh();
     return () => {
       listeners.delete(listener);
+      if (listeners.size === 0) stopTimer();
     };
   }
 
@@ -78,6 +103,7 @@ export function createSlpStatusStore(deps: SlpStatusStoreDeps) {
     ensureFresh,
     invalidate,
     dispose() {
+      stopTimer();
       detachRefresh?.();
       listeners.clear();
     },

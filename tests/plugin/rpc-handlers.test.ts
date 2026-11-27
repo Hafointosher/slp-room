@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, readFile } from "node:fs/promises";
+import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -21,6 +21,7 @@ import {
   slpMergeGateRunRpc,
   slpMergeQueueStatusRpc,
   slpPingRpc,
+  slpRoomStatusRpc,
   slpStatusRpc,
   slpWorkspaceDisableRpc,
   slpWorkspaceEnableRpc,
@@ -420,4 +421,223 @@ test("status selection resolution is independent from registry enumeration", asy
     ["ws-enabled", "ws-other"],
     "registry enumeration is the full truth even when a selection is resolved",
   );
+});
+
+// --- SLP-UX-02: operator truth surface ---
+
+async function buildDeskFixture(cwd: string, deskRuntime: DeskRuntime) {
+  const store = await deskRuntime.open(cwd);
+  const actor = { id: "lead-1", role: "lead" } as never;
+  const assignment = await store.createAssignment(actor, {
+    title: "fixture assignment",
+    goal: "fixture goal",
+    acceptance: ["a1"],
+    scope: { paths: ["server/x.ts"], worktree: cwd },
+    owner: { agentId: "peer-1", role: "peer" },
+    dependencies: [],
+  });
+  await store.updateAssignment(actor, assignment.id, { status: "in_progress" });
+  const candidate = await store.registerCandidate(actor, {
+    assignmentId: assignment.id,
+    worktree: cwd,
+    commitSha: "a".repeat(40),
+    snapshotSha: "b".repeat(64),
+    evidenceRefs: [{ kind: "command", ref: "npm test" }],
+  });
+  const verdict = await store.recordVerdict(actor, {
+    candidateId: candidate.id,
+    candidateRevision: candidate.revision,
+    decision: "accept",
+    inspectionEvidenceRefs: [{ kind: "review", ref: "review-1" }],
+    unresolvedUncertainty: null,
+    summary: "verified",
+  });
+  const queueItem = await store.enqueueIntegration(actor, { candidateId: candidate.id, lane: "main" });
+  const readback = await store.getSnapshot();
+  const finalAssignment = readback.assignments[assignment.id]!;
+  const finalCandidate = readback.candidates[candidate.id]!;
+  return { store, assignment, candidate, verdict, queueItem, finalAssignment, finalCandidate };
+}
+
+test("slp_status exposes desk operations truth per workspace without creating desk state", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: { "slp/enabled": true } };
+  const { paseo } = fakePaseoFor(workspace);
+  const handlers = createRpcHandlers(runtime);
+
+  const status = await handlers.status({ workspaceId: "workspace-1" }, contextWithPaseo(paseo));
+  const parsed = slpStatusRpc.output.safeParse(status);
+  assert.equal(parsed.success, true, JSON.stringify(parsed.success ? {} : parsed.error?.issues));
+  const operations = status.selectedWorkspace?.operations;
+  assert.ok(operations !== null && operations !== undefined, "operations section must exist");
+  assert.equal(operations.status, "absent", "no desk yet: honest absent");
+  assert.equal(operations.activeAssignment, null);
+  assert.equal(operations.latestCandidate, null);
+  assert.equal(operations.latestVerdict, null);
+  assert.equal(operations.mergeQueue.depth, 0);
+  try {
+    await access(join(cwd, ".paseo-slp"));
+    assert.fail("operations read must not create .paseo-slp");
+  } catch (error) {
+    assert.equal((error as NodeJS.ErrnoException).code, "ENOENT");
+  }
+});
+
+test("operations truth reflects fixture ledger: active assignment, latest candidate and verdict, queue depth", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: { "slp/enabled": true } };
+  const { paseo } = fakePaseoFor(workspace);
+  const handlers = createRpcHandlers(runtime);
+  const fixture = await buildDeskFixture(cwd, runtime.deskRuntime);
+
+  const status = await handlers.status({ workspaceId: "workspace-1" }, contextWithPaseo(paseo));
+  const parsed = slpStatusRpc.output.safeParse(status);
+  assert.equal(parsed.success, true, JSON.stringify(parsed.success ? {} : parsed.error?.issues));
+  const operations = status.selectedWorkspace?.operations;
+  assert.equal(operations?.status, "ok");
+  assert.deepEqual(operations?.activeAssignment, { id: fixture.finalAssignment.id, status: fixture.finalAssignment.status, revision: fixture.finalAssignment.revision });
+  assert.equal(operations?.latestCandidate?.id, fixture.candidate.id);
+  assert.equal(operations?.latestCandidate?.status, fixture.finalCandidate.status, "projection reflects the desk-lifecycle truth (verdict accept transitions the candidate), never an assumed state");
+  assert.equal(operations?.latestVerdict?.id, fixture.verdict.id);
+  assert.equal(operations?.latestVerdict?.decision, "accept");
+  assert.equal(operations?.mergeQueue.depth, 1, "queued item counts in depth (stale pre-integration items are desired truth)");
+  assert.equal(operations?.mergeQueue.queued, 1);
+  const registry = status.workspaces.find((entry) => entry.workspace.workspaceId === "workspace-1");
+  assert.equal(registry?.operations?.status, "ok", "registry entries carry operations truth too");
+});
+
+test("slp_attention_list exposes validated semantic attention items from the durable inbox journal", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: {} };
+  const { paseo } = fakePaseoFor(workspace);
+  const handlers = createRpcHandlers(runtime);
+
+  const deskDir = runtime.deskRuntime.deskDirFor(cwd);
+  await mkdir(deskDir, { recursive: true });
+  const payload = {
+    kind: "urgent-attention",
+    items: [{
+      disposition: "dispatch-now",
+      recipients: ["human-inbox", "supervisor"],
+      mode: "watcher-verified",
+      verified: true,
+      fingerprint: "f".repeat(64),
+      item: {
+        class: "urgent",
+        trigger: "destructive",
+        summary: "peer-1 ran git reset --hard outside lease",
+        agents: ["peer-1"],
+        refs: ["activity:peer-1:turn-3"],
+        asOf: "2026-01-01T00:00:07Z",
+      },
+      evidenceRefs: ["activity:peer-1:turn-3"],
+      quotes: [{ ref: "activity:peer-1:turn-3", text: "git reset --hard origin/main" }],
+    }],
+  };
+  const text = ["SLP URGENT ATTENTION (watcher-verified)", "", "---BEGIN-SLP-JSON---", JSON.stringify(payload, null, 2), "---END-SLP-JSON---", ""].join("\n");
+  const lines = [
+    JSON.stringify({ at: "2026-01-01T00:01:00.000Z", text }),
+    "this is not json and must count as a parse error, never fatal",
+  ].join("\n") + "\n";
+  await writeFile(join(deskDir, "attention-inbox.jsonl"), lines, "utf8");
+
+  const result = await handlers.attentionList({ workspaceId: "workspace-1" }, contextWithPaseo(paseo));
+  const parsed = slpAttentionListRpc.output.safeParse(result);
+  assert.equal(parsed.success, true, JSON.stringify(parsed.success ? {} : parsed.error?.issues));
+  assert.equal(result.itemsSource.state, "ok");
+  assert.equal(result.itemsSource.coverage, "human-inbox-urgent");
+  assert.equal(result.itemsSource.parseErrors, 1, "malformed lines counted, never fatal");
+  assert.equal(result.items.length, 1);
+  const item = result.items[0]!;
+  assert.equal(item.trigger, "destructive");
+  assert.equal(item.class, "urgent");
+  assert.equal(item.asOf, "2026-01-01T00:00:07Z");
+  assert.equal(item.summary, "peer-1 ran git reset --hard outside lease");
+  assert.deepEqual(item.quotes, [{ ref: "activity:peer-1:turn-3", text: "git reset --hard origin/main" }]);
+  assert.equal(item.at, "2026-01-01T00:01:00.000Z");
+});
+
+test("slp_attention_list absent inbox journal is honest empty state, never fabricated", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: {} };
+  const { paseo } = fakePaseoFor(workspace);
+  const handlers = createRpcHandlers(runtime);
+
+  const result = await handlers.attentionList({ workspaceId: "workspace-1" }, contextWithPaseo(paseo));
+  const parsed = slpAttentionListRpc.output.safeParse(result);
+  assert.equal(parsed.success, true, JSON.stringify(parsed.success ? {} : parsed.error?.issues));
+  assert.equal(result.itemsSource.state, "absent");
+  assert.deepEqual(result.items, []);
+  assert.equal(result.itemsSource.parseErrors, 0);
+});
+
+test("slp_room_status exposes per-seat pending-permission state through the host agent read path", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: {} };
+  const { paseo } = fakePaseoFor(workspace);
+  const agents = {
+    ref(id: string) {
+      if (id === "agent-lead") {
+        return {
+          current: () => null,
+          refresh: async () => ({
+            id,
+            pendingPermissions: [
+              { id: "perm-1", provider: "devin", name: "shell", kind: "tool", title: "Run npm test" },
+              { id: "perm-2", provider: "devin", name: "write_file", kind: "tool" },
+            ],
+          }),
+        };
+      }
+      return {
+        current: () => null,
+        refresh: async () => { throw new Error("agent timeline unreachable"); },
+      };
+    },
+  };
+  const paseoWithAgents = { ...paseo, agents };
+  const roomRuntime = {
+    findRoomForWorkspace: async () => ({
+      roomId: "room-1",
+      seats: {
+        lead: { seatId: "seat-lead", role: "lead", agentId: "agent-lead", status: "live" },
+        watcher: { seatId: "seat-watcher", role: "watcher", agentId: "agent-watcher", status: "live" },
+      },
+    }),
+  };
+  const handlers = createRpcHandlers({ ...runtime, roomRuntime: roomRuntime as never });
+
+  const result = await handlers.roomStatus({ workspaceId: "workspace-1" }, contextWithPaseo(paseoWithAgents));
+  const parsed = slpRoomStatusRpc.output.safeParse(result);
+  assert.equal(parsed.success, true, JSON.stringify(parsed.success ? {} : parsed.error?.issues));
+  const lead = result.seats.find((seat: { role: string }) => seat.role === "lead");
+  assert.equal(lead?.permissions.state, "ok");
+  assert.equal(lead?.permissions.pending.length, 2);
+  assert.equal(lead?.permissions.pending[0]?.id, "perm-1");
+  assert.equal(lead?.permissions.pending[0]?.kind, "tool");
+  assert.equal(lead?.permissions.pending[0]?.title, "Run npm test");
+  assert.equal(lead?.permissions.pending[1]?.title, null, "missing optional title projects as explicit null");
+  const watcher = result.seats.find((seat: { role: string }) => seat.role === "watcher");
+  assert.equal(watcher?.permissions.state, "unavailable", "host read failure is explicit, never silent absence");
+  assert.deepEqual(watcher?.permissions.pending, []);
+  assert.equal(typeof watcher?.permissions.error === "string" && watcher.permissions.error.length > 0, true);
+});
+
+test("slp_room_status without a room exposes empty seats honestly", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: {} };
+  const { paseo } = fakePaseoFor(workspace);
+  const roomRuntime = { findRoomForWorkspace: async () => null };
+  const handlers = createRpcHandlers({ ...runtime, roomRuntime: roomRuntime as never });
+
+  const result = await handlers.roomStatus({ workspaceId: "workspace-1" }, contextWithPaseo(paseo));
+  const parsed = slpRoomStatusRpc.output.safeParse(result);
+  assert.equal(parsed.success, true, JSON.stringify(parsed.success ? {} : parsed.error?.issues));
+  assert.deepEqual(result.seats, []);
 });

@@ -12,7 +12,7 @@ import { describeRpcError, slpWorkspaceEnableRpc } from "./rpc.ts";
 // @ts-ignore
 import { useSlpGlobalStatus } from "./status-store.ts";
 // @ts-ignore
-import { buildOverviewModel, type OverviewRowView } from "./view-model.ts";
+import { buildLifecycleTruth, buildOverviewModel, type OverviewRowView } from "./view-model.ts";
 // @ts-ignore
 import {
   ActionButton,
@@ -34,6 +34,29 @@ function formatLoadedAt(fetchedAt: number | null): string | null {
   const hh = String(date.getHours()).padStart(2, "0");
   const mm = String(date.getMinutes()).padStart(2, "0");
   return `${hh}:${mm}`;
+}
+
+function OperationsTruthLine({
+  operations,
+  styles,
+}: {
+  operations: import("./view-model.js").OperationsTruth;
+  styles: UiStyles;
+}) {
+  // SLP-UX-02: lifecycle truth as four separate concepts, never conflated.
+  // Absent/unavailable desks surface their state honestly instead of pills.
+  if (operations.status !== "ok") {
+    return <Text style={styles.smallText}>{operations.status === "absent" ? "Desk chưa tồn tại" : "Desk không đọc được"}</Text>;
+  }
+  const truth = buildLifecycleTruth(operations);
+  const parts = [
+    truth.claimed === null ? "chưa claim" : `claim r${truth.claimed.revision}`,
+    truth.verified === null ? "chưa verify" : "đã verify",
+    truth.accepted ? "đã accept" : "chưa accept",
+    truth.integrated ? "đã integrate" : "chưa integrate",
+  ];
+  const queue = operations.mergeQueue.depth > 0 ? ` · queue ${operations.mergeQueue.depth}` : "";
+  return <Text style={styles.smallText}>{`${parts.join(" · ")}${queue}`}</Text>;
 }
 
 function WorkspaceRow({
@@ -75,6 +98,7 @@ function WorkspaceRow({
           {`Bàn: ${counts.assignments} assignment · ${counts.verdicts} verdict · seq ${row.summary?.desk.lastSequence ?? 0}`}
         </Text>
       ) : null}
+      {row.enabled && row.summary?.operations ? <OperationsTruthLine operations={row.summary.operations} styles={styles} /> : null}
       {deskError ? <Text style={styles.smallText}>{deskError.message}</Text> : null}
       <View style={styles.row}>
         <ActionButton label="Mở workspace" kind="secondary" onPress={onOpen} styles={styles} theme={theme} />

@@ -1333,6 +1333,104 @@ export interface OverviewView {
 // - The activation pill (`activationEnabled`) is true exactly when at least one workspace
 //   is genuinely enabled (enabledCount > 0). It never maps activation module registration
 //   (`activation.available`) — module registration is host capability, not enablement.
+/**
+ * Lifecycle truth projection (SLP-UX-02 acceptance item 4). Four separate
+ * concepts, never conflated: claimed = a candidate is registered; verified =
+ * an accepting verdict exists ON THE LATEST candidate (a verdict on a
+ * superseded candidate never verifies the current one); accepted = the Human
+ * gate passed (candidate status accepted) - technical verification is never
+ * human acceptance; integrated = the assignment reached terminal integration.
+ * Input shape is the per-workspace operations section of slp_status.
+ */
+export interface OperationsTruth {
+  readonly status: "ok" | "absent" | "unavailable";
+  readonly activeAssignment: { readonly id: string; readonly status: string; readonly revision: number } | null;
+  readonly latestCandidate: {
+    readonly id: string;
+    readonly assignmentId: string;
+    readonly revision: number;
+    readonly status: string;
+    readonly createdAt: string;
+  } | null;
+  readonly latestVerdict: { readonly id: string; readonly candidateId: string; readonly decision: string; readonly createdAt: string } | null;
+  readonly mergeQueue: { readonly depth: number; readonly queued: number; readonly running: number };
+  readonly notes: readonly string[];
+}
+
+export interface LifecycleTruth {
+  readonly claimed: { readonly candidateId: string; readonly revision: number; readonly status: string } | null;
+  readonly verified: { readonly verdictId: string } | null;
+  readonly accepted: boolean;
+  readonly integrated: boolean;
+}
+
+export function buildLifecycleTruth(operations: OperationsTruth): LifecycleTruth {
+  const candidate = operations.latestCandidate;
+  const verdict = operations.latestVerdict;
+  const verified =
+    candidate !== null && verdict !== null && verdict.candidateId === candidate.id && verdict.decision === "accept"
+      ? { verdictId: verdict.id }
+      : null;
+  return {
+    claimed: candidate === null ? null : { candidateId: candidate.id, revision: candidate.revision, status: candidate.status },
+    verified,
+    accepted: candidate?.status === "accepted",
+    integrated: operations.activeAssignment?.status === "integrated",
+  };
+}
+
+/**
+ * Per-seat permission truth normalization (SLP-UX-02 acceptance item 3).
+ * Seats come from slp_room_status; every seat carries explicit ok/unavailable
+ * state so a permission fetch failure is never rendered as "no permissions".
+ */
+export interface SeatPermissionView {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: string;
+  readonly title: string | null;
+}
+
+export interface SeatPermissionsView {
+  readonly role: string;
+  readonly agentId: string | null;
+  readonly state: "ok" | "unavailable";
+  readonly pending: readonly SeatPermissionView[];
+  readonly error: string | null;
+}
+
+export type RoomStatusSeats = readonly SeatPermissionsView[];
+
+export function normalizeRoomStatusSeats(input: unknown): Normalized<RoomStatusSeats> {
+  if (!isRecord(input) || !Array.isArray(input.seats)) {
+    return { value: [], issues: [], recognized: false };
+  }
+  const out: SeatPermissionsView[] = [];
+  for (const seat of input.seats) {
+    if (!isRecord(seat)) continue;
+    const permissions = isRecord(seat.permissions) ? seat.permissions : null;
+    const pendingRaw = permissions !== null && Array.isArray(permissions.pending) ? permissions.pending : [];
+    const pending: SeatPermissionView[] = [];
+    for (const entry of pendingRaw) {
+      if (!isRecord(entry)) continue;
+      pending.push({
+        id: typeof entry.id === "string" ? entry.id : "",
+        name: typeof entry.name === "string" ? entry.name : "",
+        kind: typeof entry.kind === "string" ? entry.kind : "other",
+        title: typeof entry.title === "string" ? entry.title : null,
+      });
+    }
+    out.push({
+      role: typeof seat.role === "string" ? seat.role : "unknown",
+      agentId: typeof seat.agentId === "string" ? seat.agentId : null,
+      state: permissions !== null && permissions.state === "ok" ? "ok" : "unavailable",
+      pending,
+      error: permissions !== null && typeof permissions.error === "string" ? permissions.error : null,
+    });
+  }
+  return { value: out, issues: [], recognized: true };
+}
+
 export function buildOverviewModel(
   hostWorkspaceIds: readonly string[],
   status: SlpOverviewStatus | null,
