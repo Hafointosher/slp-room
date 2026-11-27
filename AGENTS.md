@@ -33,3 +33,9 @@
 - Headless agent-desktop blocks ALL cursor-moving input (mouse-click, mouse-wheel, drag -> POLICY_DENIED); only keyboard `press` reaches the app. Scrolling inside a plugin webview is impossible headless - capture above-the-fold evidence only, or run agent-desktop with `--headed` when scroll/click is essential.
 - Vietnamese text input: never type diacritics key-by-key (telex mangles). Use `desktop_clipboard_set` then `ctrl+v` - paste bypasses IME entirely.
 - Plugin commands are workspace-scoped: they only appear in the command palette after a workspace is open (open one via palette: paste workspace name, return). The activation command is `Kich hoat SLP cho workspace` with keyword `activation`.
+
+## Post-reload agent-tool restoration (KI-17, confirmed 2026-11-28)
+- After every production plugin reload, all `slp_*` agent tools vanish from sessions opened before the reload (they bind per-session at open time; the new plugin process has never seen live sessions). Plugin RPC/dashboard surfaces are unaffected.
+- Restoration mechanism — CONFIRMED by experiment: **session resume re-injects**. For closed/idle seats, simply prompting the agent respawns its process (resume) and the tools return. No manual process kill needed in the normal case.
+- After a reload: expect the outage, prompt each seat that needs desk tools, and never interpret post-reload "tool not found" as a connectivity failure (KI-13 synergy — verify tool names against live inventory first).
+- Seats whose sessions were opened AFTER the reload are unaffected. If a seat is mid-run during the reload its process keeps the orphaned bindings until its session resumes.
