@@ -18,6 +18,8 @@
 - Windows 8.3 short paths (HAFOCR~1) alias long paths; canonicalize with `realpathSync.native`.
 - Plugin reload: `paseo plugin reload slp-room` — never reinstall (ID exists).
 - **Reload-timing doctrine (ratified 2026-11-28, tuition: incident-e7cebd36 chain fork):** does the repair protect the room's own RUNTIME operations (locking, durability, corruption handling, desk write path)? Then reload IMMEDIATELY after integration — every minute deferred is a minute production runs unprotected, and the incident proved the hazard window is real. Truth/semantics/rendering repairs may batch-defer to amortize KI-17 session-orphaning cost. Binding for all seats making or advising reload decisions.
+- **Review reachability doctrine (ratified 2026-11-28, tuition: FIX-08 dead operator RPC, production-live decorative wiring):** independent review must verify not only that contract handlers are semantically correct but that every defined contract is registered and reachable — the contract→registration wiring is part of the review surface (KI-16k applied to wiring, not just new code). A handler without its `server.handle` line is dead code passing review. Binding for all review verdicts.
+- **Dispatch-confirmation discipline:** every Lead→peer dispatch requires pickup verification (assignment transition or active-turn evidence) before the Lead ends its turn; mid-task turn-ends need explicit re-prompt. Fire-and-forget has no error surface (KI-15 family).
 
 ## Production Paseo on this machine
 - Daemon home `C:\Users\Hafo Creative\.paseo`, listen `127.0.0.1:6767`, version 0.17.4.

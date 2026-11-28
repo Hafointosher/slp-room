@@ -125,6 +125,12 @@ Multi-agent adversarial review (3 seats, pstack interrogate) của thesis Window
 - **Remediation direction (long-term):** daemon-mediated operator mutation path — attestation có thể expose qua restricted agent tool hoặc plugin RPC với lead/system authority, giống pattern `slp_incident_transition` đã làm cho incident lifecycle. Operator scripts direct-open nên thu hẹp còn disaster-repair territory (desk repair tool đúng là phải direct — nó repair cả khi daemon không chạy).
 - **Sequencing note:** execution cố ý đợi quiescent window (sau khi FIX-05 integrate xong) để outage không cắt ngang in-flight evidence-chain work — lesson trực tiếp từ incident-e7cebd36 về concurrent-write cost.
 
+### KI-20 — Count-based registration pins cannot catch missing registration (open — designated for UX-13 hygiene tranche)
+
+- **Anatomy (production-proven 2026-11-28):** `tests/plugin/index-server.test.ts` pinned exactly 11 registered RPC methods. Khi `slpOperatorAttestIntegrationRpc` được thêm (FIX-08) mà registration line không có home trong scope, pin vẫn green — vì nó pin những gì IS registered, không phải những gì SHOULD be. Dead wiring production-live qua cả review cycle (xem review reachability doctrine trong AGENTS.md).
+- **Systemic fix (Supervisor-directed):** completeness test iterate mọi contract definitions trong `shared/rpc.ts` và assert từng cái được register trong `index.server.ts` — pin the SHOULD-set, không phải count. Designated vào UX-13 cùng dead-wiring decisions (registerSlpAcpProviders); không tách tranche riêng vì cùng defect family.
+- **Interim state:** pin đã update thủ công lên 12 methods trong UX-12 ride-along — count-based nhưng hiện đúng. KI này đóng khi completeness test thay thế count-pin.
+
 ## Watcher continuity requirement (design note — đã implement trong SLP-ATT-01, commit `53faa3b8`; inert trong production tới khi reload, xem KI-02)
 
 Từ Human direction 2026-11-27. Watcher đúng thiết kế SLP phải:
