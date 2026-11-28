@@ -41,3 +41,7 @@
 - Restoration mechanism — CONFIRMED by experiment: **session resume re-injects**. For closed/idle seats, simply prompting the agent respawns its process (resume) and the tools return. No manual process kill needed in the normal case.
 - After a reload: expect the outage, prompt each seat that needs desk tools, and never interpret post-reload "tool not found" as a connectivity failure (KI-13 synergy — verify tool names against live inventory first).
 - Seats whose sessions were opened AFTER the reload are unaffected. If a seat is mid-run during the reload its process keeps the orphaned bindings until its session resumes.
+
+## Dispatch-confirmation discipline (binding 2026-11-28, KI-15 family)
+- Every Lead→peer dispatch MUST be pickup-verified before the Lead ends its turn: evidence is a peer active turn (get_agent_status running) or an assignment transition — never fire-and-forget.
+- Same for mid-task continuations: a peer that ends its turn mid-assignment needs an explicit re-prompt; nothing auto-continues it. Silent stalls have no error surface — the supervision loop only catches them late.
