@@ -174,7 +174,9 @@ export const PROVIDER_CATALOG_CAPABILITY_GAPS: readonly ProviderCatalogGap[] = O
 ]);
 
 function policyForRole(role: SlpRole): PaseoToolsPolicyProfile {
-  if (role === "peer") {
+  if (role === "peer" || role === "reviewer") {
+    // Reviewer shares the peer ceiling (FIX-07): observe-plus-review authority
+    // needs no orchestration — examination happens in the workspace directly.
     return { enabled: true, disabledTools: [...PEER_PASEO_DISABLED_TOOLS] };
   }
   if (role === "watcher") {

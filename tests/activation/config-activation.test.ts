@@ -34,7 +34,7 @@ function currentConfig(): {
   };
 }
 
-test("planner adds sixteen role providers without touching unrelated config or base providers by default", () => {
+test("planner adds twenty role providers without touching unrelated config or base providers by default", () => {
   const plan = planConfigActivation(currentConfig(), {
     homeRoot,
     platform: "win32",
@@ -42,12 +42,12 @@ test("planner adds sixteen role providers without touching unrelated config or b
 
   assert.equal(plan.canApply, true);
   assert.deepEqual(plan.targetProviderIds, SLP_PROVIDER_IDS);
-  assert.equal(plan.changedProviderIds.length, 16);
-  assert.equal(plan.summary.added, 16);
+  assert.equal(plan.changedProviderIds.length, 20);
+  assert.equal(plan.summary.added, 20);
   assert.equal(plan.summary.updated, 0);
   assert.equal(plan.summary.unchanged, 0);
   assert.equal(plan.summary.conflicts, 0);
-  assert.equal(Object.keys(plan.patch.providers ?? {}).length, 16);
+  assert.equal(Object.keys(plan.patch.providers ?? {}).length, 20);
   assert.equal(plan.patch.providers?.["user-custom"], undefined);
   assert.equal(plan.patch.providers?.codex, undefined);
   assert.equal(plan.patch.providers?.claude, undefined);
@@ -79,7 +79,7 @@ test("base Codex and Claude are enabled only when explicit consent is true", () 
   assert.deepEqual(withConsent.patch.providers?.codex, { enabled: true });
   assert.deepEqual(withConsent.patch.providers?.claude, { enabled: true });
   assert.deepEqual(withConsent.baseProviderChanges, ["claude", "codex"]);
-  assert.equal(withConsent.changedProviderIds.length, 18);
+  assert.equal(withConsent.changedProviderIds.length, 22);
 });
 
 test("planner forwards selected family model defaults into generated provider entries", () => {
@@ -109,7 +109,7 @@ test("planning is deterministic and omits unchanged plugin-owned provider entrie
   const second = planConfigActivation(alreadyActivated, { homeRoot, platform: "win32" });
 
   assert.deepEqual(second.patch, { providers: {} });
-  assert.equal(second.summary.unchanged, 16);
+  assert.equal(second.summary.unchanged, 20);
   assert.equal(second.changedProviderIds.length, 0);
   assert.deepEqual(second, planConfigActivation(alreadyActivated, { homeRoot, platform: "win32" }));
 });
@@ -126,7 +126,7 @@ test("an unowned slp provider collision is a conflict and never becomes a partia
   assert.equal(plan.summary.conflicts, 1);
   assert.equal(plan.conflicts[0]?.providerId, "slp-codex-peer");
   assert.equal(plan.patch.providers?.["slp-codex-peer"], undefined);
-  assert.equal(Object.keys(plan.patch.providers ?? {}).length, 15);
+  assert.equal(Object.keys(plan.patch.providers ?? {}).length, 19);
 });
 
 test("patch validator accepts only bounded provider activation shape and rejects foreign mutation", () => {
@@ -199,7 +199,7 @@ test("applier uses the narrow config interface, validates first, and reports exa
   assert.deepEqual(patchCalls[0], result.plan.patch);
   assert.equal(result.applied, true);
   assert.deepEqual(result.changedProviderIds, result.plan.changedProviderIds);
-  assert.equal(result.changedProviderIds.length, 18);
+  assert.equal(result.changedProviderIds.length, 22);
   assert.deepEqual(result.plan.baseProviderChanges, ["claude", "codex"]);
 });
 
@@ -280,7 +280,7 @@ test("applier removes providers whose existing shape carries keys the desired sh
   assert.equal(result.applied, true);
   assert.equal(patchCalls.length, 2);
   assert.deepEqual(patchCalls[0], {
-    removeProviders: ["slp-devin-supervisor", "slp-devin-lead", "slp-devin-peer", "slp-devin-watcher"],
+    removeProviders: ["slp-devin-supervisor", "slp-devin-lead", "slp-devin-peer", "slp-devin-watcher", "slp-devin-reviewer"],
   });
   assert.deepEqual(patchCalls[1], result.plan.patch);
 });

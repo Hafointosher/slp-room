@@ -33,7 +33,7 @@ test("config activation module plans only bounded provider overrides without cre
   assert.equal(plan.credentialsCopied, false);
   assert.equal(plan.homesCreated, undefined, "plan no longer pretends homes were created");
   const patch = plan.patch as { providers: Record<string, unknown> };
-  assert.equal(Object.keys(patch.providers).length, 16);
+  assert.equal(Object.keys(patch.providers).length, 20);
   assert.equal(patch.providers["user-custom"], undefined);
   assert.equal(patch.providers.codex, undefined);
   assert.equal(patch.providers.claude, undefined);
@@ -174,5 +174,5 @@ test("apply with createHomes consent creates real provider home directories", as
   assert.equal(outcome.homesCreated, true);
   assert.equal(outcome.configPatched, true);
   const codexHomes = await readdir(join(homeRoot, "codex"));
-  assert.deepEqual(codexHomes.sort(), ["lead", "peer", "supervisor", "watcher"]);
+  assert.deepEqual(codexHomes.sort(), ["lead", "peer", "reviewer", "supervisor", "watcher"]);
 });

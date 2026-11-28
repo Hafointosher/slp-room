@@ -13,7 +13,7 @@ import {
 
 const homeRoot = "C:\\Users\\Test User\\.paseo-slp\\provider-homes";
 
-test("catalog emits exactly sixteen deterministic role provider entries", () => {
+test("catalog emits exactly twenty deterministic role provider entries", () => {
   const options = { homeRoot, platform: "win32" } as const;
   const catalog = buildSlpProviderCatalog(options);
   assert.deepEqual(Object.keys(catalog), SLP_PROVIDER_IDS);
@@ -22,7 +22,7 @@ test("catalog emits exactly sixteen deterministic role provider entries", () => 
   for (const providerId of SLP_PROVIDER_IDS) {
     const entry = catalog[providerId]!;
     assert.equal(entry.enabled, true, providerId);
-    assert.match(entry.label, /^SLP (Codex|Claude|Devin|Grok) (Supervisor|Lead|Peer|Watcher)$/);
+    assert.match(entry.label, /^SLP (Codex|Claude|Devin|Grok) (Supervisor|Lead|Peer|Watcher|Reviewer)$/);
     assert.match(entry.description, /Managed by slp-room/);
     assert.equal(entry.paseoTools?.enabled, true, providerId);
   }
@@ -44,7 +44,7 @@ test("Codex and Claude entries extend their native families and carry isolated-h
 test("Devin and Grok entries use ACP commands and Devin defaults to SWE 2.1 medium with max thinking", () => {
   const catalog = buildSlpProviderCatalog({ homeRoot, platform: "win32" });
 
-  for (const role of ["supervisor", "lead", "peer", "watcher"] as const) {
+  for (const role of ["supervisor", "lead", "peer", "watcher", "reviewer"] as const) {
     const devin = catalog[`slp-devin-${role}`]!;
     assert.equal(devin.extends, "acp");
     assert.deepEqual(devin.command, ["devin", "acp"]);

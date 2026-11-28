@@ -17,11 +17,11 @@ import {
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { KNOWN_BUILTIN_PASEO_TOOLS, PEER_PASEO_DISABLED_TOOLS, PROVIDER_CATALOG_CAPABILITY_GAPS } from "../../server/provider/catalog.ts";
 
-test("provider matrix covers four roles across four families with exact stable provider ids", () => {
+test("provider matrix covers five roles across four families with exact stable provider ids", () => {
   assert.deepEqual(SLP_PROVIDER_FAMILIES, ["codex", "claude", "devin", "grok"]);
-  assert.deepEqual(SLP_ROLES, ["supervisor", "lead", "peer", "watcher"]);
-  assert.equal(ROLE_PROVIDER_MATRIX.length, 16);
-  assert.equal(SLP_PROVIDER_IDS.length, 16);
+  assert.deepEqual(SLP_ROLES, ["supervisor", "lead", "peer", "watcher", "reviewer"]);
+  assert.equal(ROLE_PROVIDER_MATRIX.length, 20);
+  assert.equal(SLP_PROVIDER_IDS.length, 20);
 
   const expectedIds = SLP_PROVIDER_FAMILIES.flatMap((family) =>
     SLP_ROLES.map((role) => `slp-${family}-${role}`),
@@ -74,8 +74,12 @@ test("authority metadata keys use the slp-room namespace object with stable stru
     homeId: "homeId",
     protocolHash: "protocolHash",
     capabilityProfileVersion: "capabilityProfileVersion",
-    reviewerForCandidateId: "reviewerForCandidateId",
   });
+  // FIX-07 (KI-16g/KI-16k): reviewerForCandidateId was removed — zero production
+  // consumers ever existed; the live mechanism is the slp/reviewerFor creation
+  // metadata enforced through actors.ts + authority.ts. Pin its absence so the
+  // decorative constant cannot silently return.
+  assert.equal("reviewerForCandidateId" in AUTHORITY_METADATA_KEYS, false);
 });
 
 // CONVERTED (FIX-05 KI-16k): the denial-intent constant was deep-equality pinned
@@ -122,6 +126,7 @@ test("role prompt fragments are compact, distinct, ASCII-only English runtime co
   assert.match(buildRoleSystemPrompt({ role: "lead" }), /^# Lead - /);
   assert.match(buildRoleSystemPrompt({ role: "peer" }), /^# Peer - /);
   assert.match(buildRoleSystemPrompt({ role: "watcher" }), /^# Watcher - /);
+  assert.match(buildRoleSystemPrompt({ role: "reviewer" }), /^# Reviewer - /);
 });
 
 test("role system prompts carry role-specific authority and evidence duties", () => {
@@ -147,4 +152,40 @@ test("role system prompts carry role-specific authority and evidence duties", ()
   assert.match(watcher, /never implement/i);
   assert.match(watcher, /cursor past unread or failed evidence/i);
   assert.match(watcher, /exactly one JSON object/i);
+
+  const reviewer = buildRoleSystemPrompt({ role: "reviewer" });
+  assert.match(reviewer, /independent Reviewer/i);
+  assert.match(reviewer, /exact evidence/i);
+  assert.match(reviewer, /never the verdict itself/i);
+  assert.match(reviewer, /must not implement fixes/i);
+  assert.match(reviewer, /record verdicts/i);
+});
+
+test("reviewer role is genuinely spawnable: exact parse, matrix presence, and honest capability semantics", () => {
+  for (const family of SLP_PROVIDER_FAMILIES) {
+    const parsed = parseSlpProviderId(`slp-${family}-reviewer`);
+    assert.deepEqual(parsed, {
+      providerId: `slp-${family}-reviewer`,
+      family,
+      role: "reviewer",
+    });
+    const entry = ROLE_PROVIDER_MATRIX.find((candidate) => candidate.providerId === `slp-${family}-reviewer`);
+    assert.ok(entry !== undefined, `matrix must contain slp-${family}-reviewer`);
+    assert.equal(entry.role, "reviewer");
+    assert.ok(entry.instructionFragments.length >= 3);
+  }
+
+  // Capability honesty (FIX-07): the descriptive flags must match what the
+  // enforcement layer actually honors — review accepted, everything else denied.
+  const matrixEntry = ROLE_PROVIDER_MATRIX.find((entry) => entry.providerId === "slp-devin-reviewer");
+  assert.ok(matrixEntry !== undefined);
+  const capabilities = matrixEntry.capabilities;
+  assert.equal(capabilities.canReview, true);
+  assert.equal(capabilities.canImplement, false);
+  assert.equal(capabilities.canRecordVerdict, false);
+  assert.equal(capabilities.canSubmitHandoff, false);
+  assert.equal(capabilities.canMutateDesk, false);
+  assert.equal(capabilities.canEnqueueIntegration, false);
+  assert.equal(capabilities.observeOnly, false);
+  assert.equal(capabilities.paseoOrchestration, "denied");
 });

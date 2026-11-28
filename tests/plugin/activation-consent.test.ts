@@ -130,7 +130,7 @@ test("typed plan output carries the fields the contract requires", async () => {
   assert.equal(plan.credentialsCopied, false);
   assert.ok(Array.isArray(plan.resetProviderIds), "resetProviderIds is visible for operator review");
   assert.ok(Array.isArray(plan.providerHomes));
-  assert.equal((plan.providerHomes as string[]).length, 16);
+  assert.equal((plan.providerHomes as string[]).length, 20);
   const toggles = plan.consentToggles as Record<string, boolean>;
   assert.deepEqual(toggles, { writeRoutingConfig: true, createHomes: true, enableProviders: true });
 });

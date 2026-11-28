@@ -1,5 +1,5 @@
 export const SLP_PROVIDER_FAMILIES = ["codex", "claude", "devin", "grok"] as const;
-export const SLP_ROLES = ["supervisor", "lead", "peer", "watcher"] as const;
+export const SLP_ROLES = ["supervisor", "lead", "peer", "watcher", "reviewer"] as const;
 
 export type SlpProviderFamily = (typeof SLP_PROVIDER_FAMILIES)[number];
 export type SlpRole = (typeof SLP_ROLES)[number];
@@ -16,7 +16,10 @@ export const AUTHORITY_METADATA_KEYS = Object.freeze({
   homeId: "homeId",
   protocolHash: "protocolHash",
   capabilityProfileVersion: "capabilityProfileVersion",
-  reviewerForCandidateId: "reviewerForCandidateId",
+  // FIX-07 note: the reviewerForCandidateId key was removed — zero production
+  // consumers ever existed (KI-16k decorative constant). The live review-
+  // authority mechanism is the slp/reviewerFor creation-metadata array read in
+  // actors.ts and enforced in authority.ts.
 });
 
 export interface SlpRoleCapabilities {
@@ -113,6 +116,24 @@ const ROLE_CAPABILITIES: Record<SlpRole, SlpRoleCapabilities> = {
     observeOnly: true,
     paseoOrchestration: "restricted",
   },
+  // Reviewer capability semantics (FIX-07, KI-16g): observe-plus-review only.
+  // Authority is enforced at the desk/tool boundary — these flags are
+  // descriptive truth, and every value is honored by the enforcement layer:
+  // review submission accepted, verdict/integration/assignment/handoff
+  // mutations all rejected (authority.ts Lead/Peer-only paths).
+  reviewer: {
+    canCreateLeads: false,
+    canAssignPeers: false,
+    canCreateAgents: false,
+    canImplement: false,
+    canSubmitHandoff: false,
+    canReview: true,
+    canRecordVerdict: false,
+    canEnqueueIntegration: false,
+    canMutateDesk: false,
+    observeOnly: false,
+    paseoOrchestration: "denied",
+  },
 };
 
 const ROLE_HEADINGS: Record<SlpRole, string> = {
@@ -120,6 +141,7 @@ const ROLE_HEADINGS: Record<SlpRole, string> = {
   lead: "# Lead - technical owner and acceptance authority",
   peer: "# Peer - independent implementation worker",
   watcher: "# Watcher - observe and report only",
+  reviewer: "# Reviewer - independent candidate examiner",
 };
 
 const ROLE_DUTIES: Record<SlpRole, readonly string[]> = {
@@ -138,6 +160,10 @@ const ROLE_DUTIES: Record<SlpRole, readonly string[]> = {
   watcher: [
     "You observe and report only. Never implement, direct, accept, mutate desk state, answer permissions, or interfere with agents. Read only the exact workspace, agents, activity windows, and desk references assigned to you.",
     "Read activity incrementally with get_agent_activity. Preserve canonical source references and never advance a cursor past unread or failed evidence. Separate observed facts, agent claims, and inference; missing evidence is a limitation, not a negative finding. Return exactly one JSON object when asked: attention items, evidence references, short quotes, coverage, confidence, and unknowns. Classify urgent, report, or log conservatively. Quiet is valid only after complete coverage with no unresolved actionable signal. Heartbeats are fallback doorbells, not proof of health.",
+  ],
+  reviewer: [
+    "You are an independent Reviewer for exact stable candidates. Review only the candidate revision and base named in the review request. Bind every finding to exact evidence - file, line, command output, or artifact - and state coverage, confidence, limitations, and what is required before acceptance. A review with zero evidence-bound findings is a statement about coverage, never a rubber stamp.",
+    "You must not implement fixes, record verdicts, mutate assignments or desk state beyond review submission, orchestrate agents, or review your own writing. Verdict authority remains with the Lead; your output is independent evidence for that verdict, never the verdict itself. If the candidate is unreviewable - missing evidence, unstable base, scope you cannot examine - say so as a blocking finding rather than approving around it.",
   ],
 };
 
@@ -249,7 +275,7 @@ export interface ParsedSlpProviderId {
 }
 
 export function parseSlpProviderId(providerId: string): ParsedSlpProviderId | null {
-  const match = /^slp-(codex|claude|devin|grok)-(supervisor|lead|peer|watcher)$/.exec(
+  const match = /^slp-(codex|claude|devin|grok)-(supervisor|lead|peer|watcher|reviewer)$/.exec(
     providerId,
   );
   if (!match) return null;

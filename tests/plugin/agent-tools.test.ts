@@ -585,6 +585,199 @@ test("candidate registration rejects zero evidence refs — zero-verification at
   assert.equal(result.isError, true, "zero-evidence candidate registration must refuse");
 });
 
+test("reviewer authority envelope is enforced at the tool boundary in both directions (FIX-07, KI-16g)", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { tools, deskRuntime } = await makeTools(t, cwd);
+  const lead = agentFor(cwd, "lead");
+  const peer = agentFor(cwd, "peer");
+  const reviewer = agentFor(cwd, "reviewer");
+
+  const created = await executeTool(tools, "slp_assignment_create", assignmentInput("seat-peer-1"), lead);
+  const assignment = structured(created).assignment as Record<string, unknown>;
+  const candidateResult = await executeTool(
+    tools,
+    "slp_candidate_register",
+    {
+      assignmentId: assignment.id,
+      worktree: "worktree",
+      commitSha: TEST_COMMIT_SHA,
+      evidenceRefs: [evidence("candidate-output")],
+    },
+    peer,
+  );
+  const candidate = structured(candidateResult).candidate as Record<string, unknown>;
+  const before = await (await deskRuntime.open(cwd)).getSnapshot();
+
+  // POSITIVE direction — non-vacuous: the reviewer actor derived from creation
+  // metadata is accepted for review submission on a candidate it did not write.
+  const reviewResult = await executeTool(
+    tools,
+    "slp_review_submit",
+    { candidateId: candidate.id, verdict: "approve", findings: [], summary: "Exact candidate inspected" },
+    reviewer,
+  );
+  assert.equal(reviewResult.isError, false, JSON.stringify(structured(reviewResult)));
+  const reviewContent = structured(reviewResult);
+  assert.deepEqual(reviewContent.actor, { id: "seat-reviewer-1", role: "reviewer" });
+  assert.equal(reviewContent.actorTrust, "slp-metadata");
+
+  // NEGATIVE directions — every non-review mutation typed-refused, zero bytes mutated.
+  const verdictResult = await executeTool(
+    tools,
+    "slp_verdict_record",
+    {
+      candidateId: candidate.id,
+      candidateRevision: candidate.revision,
+      decision: "accept",
+      inspectionEvidenceRefs: [evidence("diff", "diff")],
+      unresolvedUncertainty: null,
+      summary: "Reviewer overreach attempt",
+    },
+    reviewer,
+  );
+  assert.equal(verdictResult.isError, true);
+  assert.equal(errorOf(verdictResult).code, "SLP_DESK_AUTHORITY_LEAD_REQUIRED");
+
+  const createResult = await executeTool(tools, "slp_assignment_create", assignmentInput("seat-peer-1"), reviewer);
+  assert.equal(createResult.isError, true);
+  assert.equal(errorOf(createResult).code, "SLP_DESK_AUTHORITY_LEAD_REQUIRED");
+
+  const implementResult = await executeTool(
+    tools,
+    "slp_candidate_register",
+    {
+      assignmentId: assignment.id,
+      worktree: "worktree",
+      commitSha: TEST_COMMIT_SHA,
+      evidenceRefs: [evidence("reviewer-implementation-attempt")],
+    },
+    reviewer,
+  );
+  assert.equal(implementResult.isError, true);
+  assert.equal(errorOf(implementResult).code, "SLP_DESK_AUTHORITY_OWNER_REQUIRED");
+
+  const handoffResult = await executeTool(
+    tools,
+    "slp_handoff_submit",
+    {
+      assignmentId: assignment.id,
+      type: "ready",
+      candidateId: candidate.id,
+      summary: "Reviewer overreach attempt",
+      evidenceRefs: [evidence("reviewer-handoff-attempt")],
+    },
+    reviewer,
+  );
+  assert.equal(handoffResult.isError, true);
+  assert.equal(errorOf(handoffResult).code, "SLP_DESK_AUTHORITY_PEER_REQUIRED");
+
+  const enqueueResult = await executeTool(
+    tools,
+    "slp_integration_enqueue",
+    { candidateId: candidate.id, lane: "main" },
+    reviewer,
+  );
+  assert.equal(enqueueResult.isError, true);
+  assert.equal(errorOf(enqueueResult).code, "SLP_DESK_AUTHORITY_LEAD_REQUIRED");
+
+  // Non-vacuity pin: exactly one mutation landed (the review) — the four
+  // refusals mutated nothing.
+  const after = await (await deskRuntime.open(cwd)).getSnapshot();
+  assert.equal(after.lastSequence, (before.lastSequence as number) + 1);
+  const status = await deskRuntime.status(cwd);
+  assert.equal(status.counts.reviews, 1);
+  assert.equal(status.counts.verdicts, 0);
+  assert.equal(status.counts.candidates, 1);
+});
+
+test("slp/reviewerFor creation metadata is a truthful end-to-end write path: bound peer review accepted, unbound rejected (FIX-07)", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { tools, deskRuntime } = await makeTools(t, cwd);
+  const lead = agentFor(cwd, "lead");
+  const implementingPeer = agentFor(cwd, "peer");
+
+  const createdBound = await executeTool(tools, "slp_assignment_create", assignmentInput("seat-peer-1"), lead);
+  const boundAssignment = structured(createdBound).assignment as Record<string, unknown>;
+  const createdUnbound = await executeTool(tools, "slp_assignment_create", assignmentInput("seat-peer-1"), lead);
+  const unboundAssignment = structured(createdUnbound).assignment as Record<string, unknown>;
+
+  async function registerCandidate(assignmentId: unknown) {
+    const result = await executeTool(
+      tools,
+      "slp_candidate_register",
+      {
+        assignmentId,
+        worktree: "worktree",
+        commitSha: TEST_COMMIT_SHA,
+        evidenceRefs: [evidence("candidate-output")],
+      },
+      implementingPeer,
+    );
+    assert.equal(result.isError, false, JSON.stringify(structured(result)));
+    return structured(result).candidate as Record<string, unknown>;
+  }
+  const boundCandidate = await registerCandidate(boundAssignment.id);
+  const unboundCandidate = await registerCandidate(unboundAssignment.id);
+
+  // The write path under test: creation-time metadata carrying the review
+  // authority binding, exactly as a deliberate operator spawn supplies it.
+  const reviewingPeer = agentFor(cwd, "peer", {
+    id: "agent-peer-reviewer-1",
+    metadata: {
+      "slp/role": "peer",
+      "slp/providerFamily": "codex",
+      "slp/schemaVersion": 1,
+      "slp/seatId": "seat-peer-reviewer-1",
+      "slp/reviewerFor": [boundAssignment.id],
+    } as PluginHookAgent["metadata"],
+  });
+
+  // Bound: accepted — the metadata write flows through deriveDeskActor into
+  // real authority at the enforcement boundary.
+  const boundReview = await executeTool(
+    tools,
+    "slp_review_submit",
+    { candidateId: boundCandidate.id, verdict: "approve", findings: [], summary: "Bound review" },
+    reviewingPeer,
+  );
+  assert.equal(boundReview.isError, false, JSON.stringify(structured(boundReview)));
+
+  // Unbound: typed refusal — the authority is scoped, not blanket.
+  const unboundReview = await executeTool(
+    tools,
+    "slp_review_submit",
+    { candidateId: unboundCandidate.id, verdict: "approve", findings: [], summary: "Unbound overreach" },
+    reviewingPeer,
+  );
+  assert.equal(unboundReview.isError, true);
+  assert.equal(errorOf(unboundReview).code, "SLP_DESK_AUTHORITY_REVIEWER_REQUIRED");
+
+  // A peer with NO reviewerFor metadata is refused even for the first candidate —
+  // the write path is load-bearing, not decorative. Distinct seat: this peer did
+  // not write the candidate, so reviewerFor is the only authority question.
+  const plainPeer = agentFor(cwd, "peer", {
+    id: "agent-peer-plain-1",
+    metadata: {
+      "slp/role": "peer",
+      "slp/providerFamily": "codex",
+      "slp/schemaVersion": 1,
+      "slp/seatId": "seat-peer-plain-1",
+    } as PluginHookAgent["metadata"],
+  });
+  const plainAttempt = await executeTool(
+    tools,
+    "slp_review_submit",
+    { candidateId: boundCandidate.id, verdict: "approve", findings: [], summary: "No authority" },
+    plainPeer,
+  );
+  assert.equal(plainAttempt.isError, true);
+  assert.equal(errorOf(plainAttempt).code, "SLP_DESK_AUTHORITY_REVIEWER_REQUIRED");
+
+  // Non-vacuity pin: exactly one of three review attempts landed.
+  const finalStatus = await deskRuntime.status(cwd);
+  assert.equal(finalStatus.counts.reviews, 1);
+});
+
 test("candidate registration artifact binding: sha256 claims verify against real worktree files (KI-16h)", async (t) => {
   const cwd = await makeTempWorkspace(t);
   const { tools } = await makeTools(t, cwd);

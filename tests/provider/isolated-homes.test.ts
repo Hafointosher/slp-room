@@ -168,10 +168,12 @@ test("home plans are deterministic and reject invalid role provider combinations
       family: "openai" as never,
     }),
   /unknown slp provider family/i);
+  // FIX-07: "reviewer" was this test's invalid-role example; it is now a
+  // genuine role, so the negative pin uses a truly unknown role instead.
   assert.throws(() =>
     buildIsolatedHomePlan({
       ...input,
-      role: "reviewer" as never,
+      role: "bogus-role" as never,
     }),
   /unknown slp role/i);
 });

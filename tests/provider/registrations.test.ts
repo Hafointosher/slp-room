@@ -37,7 +37,7 @@ test("runAcpProvider registration construction is configuration-only and launche
 
 test("registration set covers Devin and Grok roles only, never Codex or Claude", () => {
   const registrations = createSlpAcpProviderRegistrations();
-  assert.equal(registrations.length, 8);
+  assert.equal(registrations.length, 10);
   assert.deepEqual(
     registrations.map((registration) => registration.id),
     ["devin", "grok"].flatMap((family) => SLP_ROLES.map((role) => `slp-${family}-${role}`)),
@@ -53,7 +53,7 @@ test("registerSlpAcpProviders calls only the injected registrar and can be teste
       registered.push(provider);
     },
   });
-  assert.equal(registered.length, 8);
+  assert.equal(registered.length, 10);
   assert.equal(registered[0]?.id, "slp-devin-supervisor");
-  assert.equal(registered.at(-1)?.id, "slp-grok-watcher");
+  assert.equal(registered.at(-1)?.id, "slp-grok-reviewer");
 });
