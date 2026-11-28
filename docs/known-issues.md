@@ -117,15 +117,7 @@ Multi-agent adversarial review (3 seats, pstack interrogate) của thesis Window
 
 **Implication cho FIX-02 shaping:** semantic hardening scope phải mở rộng — gate exit-code semantics (16a) + canonicalization unification (16b) là falsify-evidence-foundation, priority trên cùng; 16f/16h/16i/16j theo sau; 16e/16g là design decisions cần Human direction (threat model + independent-review commitment), không phải implementation.
 
-### KI-18 — Mutation sequence computed from in-memory snapshot, not re-validated against log tail (open — production-proven 2026-11-27, incident `incident-e7cebd36-91d2-420d-b34e-916b05bee72d`)
-
-- **Production incident 21:17Z:** peer reopen handoff committed seq 96 qua direct-open write; Lead re-pin committed 28s sau đó as **duplicate seq 96** qua daemon stale in-memory store — production lúc đó chạy pre-FIX-02/03/04 code, chưa có lock discipline. Hash chain forked tại line 97; ledger snapshot regressed mất reopen handoff khỏi derived truth.
-- **Detection worked exactly as designed:** FIX-03 machinery fail-closed `CORRUPT_EVENT_LOG` tại digest attempt, originals quarantined byte-exact. Repair executed same night: truncate to valid chain 1-96, store-open events-forward rebuild (zero hand-built truth), orphan preserved trong quarantine, re-pin re-committed bởi rightful author post-reload — verified 97 events contiguous.
-- **Root defect (vẫn open):** mutation sequence numbers computed từ store's in-memory snapshot, không re-validate against log tail under write lock at append time. Post-reload daemon là single writer qua lock discipline nên practical hole đã đóng — nhưng defense-in-depth tail-revalidation chưa implement: bất kỳ writer nào bypass được lock (operator surgery, future tooling bugs) vẫn có thể fork chain mà store không phát hiện tại append time. Remediation direction: re-read tail + validate contiguity under write lock trước mọi append.
-- **Contributing causes honestly documented:** peer direct-open write pattern (frozen permanently post-incident — reads/analysis only); reload deferral batching decision đã documented là cost-inverted bởi incident này (repairs source-verified nhưng chưa live trong khi production mang defect).
-- **Process learning:** reload deferral cho truth/robustness repairs có risk profile inverted — defer cost không phải chỉ là KI-17 disruption, mà là exposure window của chính các defects đã repair trong source.
-
-### KI-19 — Operator write tools architecturally locked out of a live desk (open — discovered 2026-11-27 trong endgame execution)
+### KI-19 — Operator write tools architecturally locked out of a live desk (closed 2026-11-28 — xem Closed section; SLP-FIX-08 commit `6e49d3c`)
 
 - **Discovery first-hand:** post-reload daemon plugin process (pid observed trong write.lock holder provenance, acquired ngay sau reload) giữ write lock **continuously** theo đúng FIX-03 design — serialization guarantee hoạt động đúng. Hệ quả không ai anticipate: `scripts/slp-integration-backfill.mjs` — sanctioned operator path của FIX-04 cho KI-01 reconciliation — **không thể chạy against live desk** (refusal verified first-hand, exit 2, fail-closed đúng thiết kế). Mọi operator write-script đều bị lock-out tương tự.
 - **Design tension:** continuous lock-hold là đúng cho daemon-as-single-writer, nhưng operator tooling được thiết kế theo mô hình direct-open của pre-lock era. FIX-04 tests chạy against temp desks — không có test nào cover interaction với live daemon-held desk (cùng shape với KI-16k distribution gap: đúng class operational interaction chưa ai nghĩ tới).
@@ -144,6 +136,20 @@ Từ Human direction 2026-11-27. Watcher đúng thiết kế SLP phải:
 5. **Nhắc nhở team qua attention routing**: report/urgent đúng class, đúng recipient, với evidence quotes — không direct agents, không implement, không accept.
 
 ## Closed
+
+### KI-18 — Mutation sequence not re-validated against log tail (closed 2026-11-28, production-verified LIVE; incident `incident-e7cebd36` resolved)
+
+- Closure unit: SLP-FIX-06, integrated commit `d626490cd6df6b9ed0abf43e80b3effe7e2c5a5f`, pushed + production reloaded ngay lập tức theo doctrine 6401157 (first doctrine execution, đúng class runtime-protective). Candidate `candidate-9f8cc650`, digest `d78841c0…`/793 bilateral byte-exact, verdict accept zero findings, 576/576/0 independent gates.
+- **Defense-in-depth live:** `mutate` re-validates on-disk log tail (16KB incremental windowed read, ×4 expansion guarantee) against in-memory tip dưới write lock trước mọi sequence computation — stale store refuses typed `SLP_DESK_STALE_STORE_STATE` với recovery guidance đúng category (close+reopen, never surgery). Silent self-healing rejected tại decision site: nó sẽ convert chain fork thành presented-as-committed falsehood.
+- **Production incident reproduction pinned:** real cross-process reproduction của chính incident-e7cebd36 shape — stale child refuses typed, fresh child commits, chain unforked — non-vacuous cả hai chiều.
+- Original incident anatomy + repair documentation giữ nguyên trong incident record; defect class không thể recur mà không detection tại append time.
+
+### KI-19 — Operator write tools locked out of live desk (closed 2026-11-28, production-verified LIVE)
+
+- Closure unit: SLP-FIX-08, integrated commit `6e49d3caab738e126893c4d7de1bad02f7ad3561`, pushed + reloaded immediately. Candidate `candidate-e6ffe58f`, digest `b222d783…`/1327 bilateral byte-exact, verdict accept zero findings, 581/581/0 independent gates.
+- **Single-writer architecture:** `slpOperatorAttestIntegrationRpc` + `operatorAttestIntegration` handler proxies vào chính daemon's lock-holding store — SAME write path, same tail-revalidation, same fail-closed, zero backdoor. `operator:daemon-rpc` truthful provenance. Content-addressed convergence: exact-content retry converges mutation-free (sequence-stability-derived `converged` flag), conflicting content typed-refused never overwrite.
+- **Backfill script migrated** off direct-open entirely — disable/enable window giờ là emergency-only fallback. Positive pin: operator write succeeds against live daemon-held desk (exact inversion của discovery evidence); negative pin: direct-open vẫn correctly refused.
+- **Residual documented:** RPC operator surface là local-daemon-access-authenticated per honest-but-confused threat model (KI-16e defer triggers apply). `scripts/slp-desk-repair.mjs` direct-open remains legitimate by design — disaster-repair territory.
 
 ### KI-12 + KI-01 — Integration/incident semantics + stale monument (closed 2026-11-27, production-verified end-to-end; endgame executed qua đúng Human-approved path)
 
