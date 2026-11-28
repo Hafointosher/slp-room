@@ -1,6 +1,7 @@
 # slp-room — Windows-first SLP plugin for Paseo
 
 ## Verification commands
+- **Performance numbers:** any perf claim (before/after, regression, library/config choice) must satisfy `docs/benchmark-checklist.md` — evidence from runs not guesses, limiter named, 5+ alternating runs with median/range, errors counted, work confirmed inside the timed region. Binding for all seats; a perf claim without the checklist answers is not evidence.
 - Tests: `npm test` (node --test, strip-types; no build step)
 - Typecheck: `npm run typecheck`
 - Source verification: `npm run verify:source` (typecheck + tests)
