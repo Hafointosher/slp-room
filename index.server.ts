@@ -18,6 +18,7 @@ import {
   transformAgentCreateRequest,
   transformAgentOpenRequest,
   turnAfterDoorbellInput,
+  WORKSPACE_CREATE_ACTOR,
 } from "./server/plugin/hooks.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { MergeIntegrationAdapter } from "./server/plugin/merge-adapter.ts";
@@ -32,6 +33,7 @@ import {
   slpAttentionListRpc,
   slpMergeGateRunRpc,
   slpMergeQueueStatusRpc,
+  slpOperatorAttestIntegrationRpc,
   slpPingRpc,
   slpRoomStartRpc,
   slpRoomStatusRpc,
@@ -89,14 +91,33 @@ export default function contribute(server: Parameters<PluginServerContribution>[
       try {
         await initializeEnabledWorkspace(workspace, deskRuntime, {
           startRoom: (created) =>
-            roomRuntime
-              .startRoom({ workspaceId: created.id, cwd: created.cwd }, context.paseo as never)
-              .then(() => undefined),
+            roomRuntime.startRoom({ workspaceId: created.id, cwd: created.cwd }, context.paseo as never),
           onRoomStartError: (error) =>
             console.error("[slp-room] room start after workspace.create failed", error),
+          readDaemonConfig: async () => {
+            const paseo = context.paseo as { config?: { get?: () => Promise<{ config: unknown }> } };
+            const current = await paseo.config?.get?.();
+            return current?.config;
+          },
         });
-      } catch {
-        // Hook failures must not create a hidden command chain or block unrelated workspace creation.
+      } catch (error) {
+        // Hook failures must not create a hidden command chain or block unrelated
+        // workspace creation — but they must never be white-swallowed either.
+        console.error("[slp-room] workspace.create.after initialization failed", error);
+        // Where a desk exists to receive it, the failure is also recorded machine-readably.
+        // Best-effort only: when the desk itself failed to initialize there is nothing to
+        // receive the incident, and the console.error above is the floor.
+        try {
+          const store = await deskRuntime.open(workspace.cwd);
+          await store.recordIncident(WORKSPACE_CREATE_ACTOR, {
+            fingerprint: `workspace-init-failure:${workspace.id}`,
+            severity: "urgent",
+            sourceRefs: [{ kind: "file", ref: workspace.cwd }],
+            quote: `workspace initialization failed: ${error instanceof Error ? error.message : String(error)}`,
+          });
+        } catch {
+          // No desk exists to receive the incident — the floor above already fired.
+        }
       }
     }),
     server.addHook("workspace.archive.after", async ({ workspace }) => {
@@ -115,6 +136,7 @@ export default function contribute(server: Parameters<PluginServerContribution>[
   server.handle(slpRoomStatusRpc, handlers.roomStatus);
   server.handle(slpMergeQueueStatusRpc, handlers.mergeQueueStatus);
   server.handle(slpMergeGateRunRpc, handlers.mergeGateRun);
+  server.handle(slpOperatorAttestIntegrationRpc, handlers.operatorAttestIntegration);
 
   return async () => {
     for (const unregister of unregisterHooks.splice(0).reverse()) {

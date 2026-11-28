@@ -16,6 +16,8 @@ import { permissionEvent, turnAfterEvent } from "../attention/doorbell.ts";
 import type { DeskRuntime } from "./desk-runtime.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { instructionFragmentsForRole, parseSlpProviderId, SLP_SCHEMA_VERSION } from "./roles-fallback.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { CORE_SEAT_ROLES, ROOM_DEFAULTS } from "../room/types.ts";
 
 type AgentCreateRequest = PluginHookRequests["agent.create.before"];
 
@@ -121,10 +123,30 @@ export function workspaceSlpSetupRequested(metadata: Readonly<Record<string, Jso
   return workspaceSlpEnablementRequested(metadata) ? "desk" : "off";
 }
 
+export interface RoomStartOutcomeLike {
+  readonly seats?: readonly { readonly seatId: string; readonly role: string; readonly action: string }[];
+}
+
+/** Actor identity for plugin-side writes triggered by workspace creation — operator-class, truthful provenance. */
+export const WORKSPACE_CREATE_ACTOR = { id: "operator:workspace-create", role: "lead" as const };
+
 export interface InitializeWorkspaceOptions {
   /** Room start can outlive the hook window; callers route errors via onRoomStartError. */
-  startRoom?(workspace: PluginHookWorkspace): Promise<void>;
+  startRoom?(workspace: PluginHookWorkspace): Promise<RoomStartOutcomeLike | void>;
   onRoomStartError?(error: unknown): void;
+  /** Narrow daemon-config read for the activation preflight; must resolve to the daemon config object. */
+  readDaemonConfig?(): Promise<unknown>;
+}
+
+function daemonProvidersOf(config: unknown): Record<string, unknown> {
+  if (typeof config !== "object" || config === null || Array.isArray(config)) return {};
+  const providers = (config as Record<string, unknown>).providers;
+  if (typeof providers !== "object" || providers === null || Array.isArray(providers)) return {};
+  return providers as Record<string, unknown>;
+}
+
+export function requiredRoomProviderIds(): string[] {
+  return CORE_SEAT_ROLES.map((role) => `slp-${ROOM_DEFAULTS.providerFamily}-${role}`);
 }
 
 export async function initializeEnabledWorkspace(
@@ -135,8 +157,62 @@ export async function initializeEnabledWorkspace(
   const mode = workspaceSlpSetupRequested(workspace.metadata);
   if (mode === "off") return;
   await deskRuntime.ensureWorkspaceProtocol(workspace.cwd, workspace.name ?? workspace.cwd);
-  await deskRuntime.open(workspace.cwd);
-  if (mode === "room" && options.startRoom) {
-    void options.startRoom(workspace).catch((error: unknown) => options.onRoomStartError?.(error));
+  const store = await deskRuntime.open(workspace.cwd);
+  if (mode !== "room" || options.startRoom === undefined) return;
+
+  // Activation preflight: a room auto-start against missing slp-* providers fails every
+  // seat launch and leaves a broken room record with the failure visible nowhere.
+  // Fail closed instead: record the capability gap machine-readably and never start the
+  // room. An absent config reader means existence is unverifiable — same failure shape.
+  const requiredIds = requiredRoomProviderIds();
+  let missingIds: string[] | null = null;
+  if (options.readDaemonConfig === undefined) {
+    missingIds = null;
+  } else {
+    const config = await options.readDaemonConfig();
+    const providers = daemonProvidersOf(config);
+    missingIds = requiredIds.filter((id) => !(id in providers));
   }
+  if (missingIds === null || missingIds.length > 0) {
+    const detail =
+      missingIds === null
+        ? "daemon config unreadable in the workspace-create hook; provider existence unverifiable"
+        : `missing providers: ${missingIds.join(", ")}`;
+    console.error(`[slp-room] workspace ${workspace.id}: slp provider activation missing — room not started (${detail})`);
+    await store
+      .recordCapabilityGap(WORKSPACE_CREATE_ACTOR, {
+        family: ROOM_DEFAULTS.providerFamily,
+        capability: "slp provider activation",
+        missingPrimitive: detail,
+        neededBy: `room auto-start for workspace ${workspace.id} (${workspace.cwd})`,
+        ownerAction: "apply slp activation for this daemon before creating room-enabled workspaces",
+        evidenceRefs: [{ kind: "file", ref: workspace.cwd }],
+      })
+      .catch((error: unknown) => console.error("[slp-room] failed to record activation capability gap", error));
+    return;
+  }
+
+  void options
+    .startRoom(workspace)
+    .then((outcome) => {
+      const seats = outcome?.seats;
+      if (!Array.isArray(seats)) return;
+      const failed = seats.filter((seat) => seat.action === "launch-failed");
+      if (failed.length === 0) return;
+      // Launch failures are outcomes, not rejections: without this aggregation they
+      // surface nowhere beyond room state nobody watches. Floor is console.error per
+      // failed seat; the machine-readable surface is one aggregated desk incident.
+      for (const seat of failed) {
+        console.error(`[slp-room] seat launch failed: ${seat.seatId} (${seat.role}) in workspace ${workspace.id}`);
+      }
+      void store
+        .recordIncident(WORKSPACE_CREATE_ACTOR, {
+          fingerprint: `room-start-launch-failures:${workspace.id}`,
+          severity: "urgent",
+          sourceRefs: [{ kind: "file", ref: workspace.cwd }],
+          quote: `room auto-start seat launch failures: ${failed.map((seat) => `${seat.seatId}(${seat.role})`).join(", ")}`,
+        })
+        .catch((error: unknown) => console.error("[slp-room] failed to record launch-failure incident", error));
+    })
+    .catch((error: unknown) => options.onRoomStartError?.(error));
 }

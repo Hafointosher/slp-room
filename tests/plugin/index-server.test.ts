@@ -58,6 +58,7 @@ test("index.server.ts is a directory-plugin server contribution registering hook
     "slp_room_status",
     "slp_merge_queue_status",
     "slp_merge_gate_run",
+    "slp_operator_attest_integration",
   ]);
   assert.equal(typeof cleanup, "function");
 
@@ -71,4 +72,101 @@ test("index.server.ts is a directory-plugin server contribution registering hook
     "workspace.archive.after",
     "workspace.create.after",
   ].sort());
+});
+
+test("UX-12: desk-init failure in workspace.create.after is never white-swallowed — console.error fires", async (t) => {
+  const { server, hooks } = fakeServer();
+  const cleanup = contribute(server);
+  t.after(async () => {
+    await cleanup();
+  });
+  const hook = (hooks.get("workspace.create.after") ?? [])[0];
+  assert.notEqual(hook, undefined);
+  // A cwd inside a file-not-directory path fails desk bootstrap reliably: recursive
+  // mkdir cannot create a directory inside a file, so no pollution is possible.
+  const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "slp-ux12-blocker-"));
+  const blockerFile = join(dir, "blocker");
+  await writeFile(blockerFile, "not a directory");
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+  const consoleErrors: unknown[][] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => consoleErrors.push(args);
+  try {
+    await (hook as (event: unknown, context: unknown) => Promise<void>)(
+      {
+        workspace: {
+          id: "ws-fail",
+          projectId: "proj-1",
+          cwd: join(blockerFile, "repo"),
+          name: "repo",
+          archivedAt: null,
+          metadata: { "slp/enabled": true },
+        },
+      },
+      { paseo: {} },
+    );
+  } finally {
+    console.error = originalError;
+  }
+  assert.equal(consoleErrors.length >= 1, true, "desk-init failure must surface at minimum through console.error");
+  assert.match(consoleErrors.map((args) => String(args[0])).join("\n"), /slp-room/);
+});
+
+test("UX-12: post-open hook failure records a typed incident where a desk exists to receive it", async (t) => {
+  const { mkdtemp, readFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const cwd = await mkdtemp(join(tmpdir(), "slp-ux12-hook-"));
+  t.after(async () => {
+    const { rm } = await import("node:fs/promises");
+    await rm(cwd, { recursive: true, force: true });
+  });
+  const { server, hooks } = fakeServer();
+  const cleanup = contribute(server);
+  t.after(async () => {
+    await cleanup();
+  });
+  const hook = (hooks.get("workspace.create.after") ?? [])[0];
+  assert.notEqual(hook, undefined);
+  const consoleErrors: unknown[][] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => consoleErrors.push(args);
+  try {
+    // config.get throws after the desk has been opened — a post-open failure with a live desk.
+    await (hook as (event: unknown, context: unknown) => Promise<void>)(
+      {
+        workspace: {
+          id: "ws-postopen",
+          projectId: "proj-1",
+          cwd,
+          name: "repo",
+          archivedAt: null,
+          metadata: { "slp/enabled": true, "slp/room": true },
+        },
+      },
+      {
+        paseo: {
+          config: {
+            get: async () => {
+              throw new Error("config read exploded");
+            },
+          },
+        },
+      },
+    );
+  } finally {
+    console.error = originalError;
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(consoleErrors.length >= 1, true, "console.error minimum fires");
+  const ledgerPath = join(cwd, ".paseo-slp", "desk", "ledger.json");
+  const ledger = JSON.parse(await readFile(ledgerPath, "utf8")) as { incidents?: Record<string, { quote?: string; fingerprint?: string }> };
+  const incidents = Object.values(ledger.incidents ?? {});
+  assert.equal(incidents.length >= 1, true, "a typed incident is recorded machine-readably where the desk exists");
+  assert.match(incidents.map((incident) => incident.quote ?? "").join("\n"), /config read exploded/);
 });
