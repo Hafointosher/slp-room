@@ -606,3 +606,76 @@ test("KI-16b split-brain regression: 8.3-aliased and long-form paths yield exact
   const lines = await readJsonLines(eventsPath);
   assert.ok(lines.length > 0, "single physical event log must be readable through the long-form path");
 });
+
+// FIX-06 (KI-18): tail revalidation under the held write lock — the append path
+// refuses typed when the in-memory tip diverges from the on-disk tail.
+test("post-surgery divergence: a live store refuses its next mutation typed, and nothing lands", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+  await store.createAssignment(leadActor, assignmentInput({ title: "first" }));
+  await store.createAssignment(leadActor, assignmentInput({ title: "second" }));
+
+  // Operator-surgery shape exactly: the log is externally rewritten while this
+  // store lives — truncate away the final event byte-exact.
+  const eventsPath = join(deskDir, "events.jsonl");
+  const before = await readFile(eventsPath);
+  const text = before.toString("utf8");
+  const lines = text.split("\n").filter((line) => line.length > 0);
+  assert.equal(lines.length, 2, "fixture sanity: two committed events");
+  const truncated = `${lines[0]}\n`;
+  await writeFile(eventsPath, truncated, "utf8");
+
+  const refusal = await store.createAssignment(leadActor, assignmentInput({ title: "must not land" })).then(
+    () => null,
+    (error: unknown) => error,
+  );
+  assert.ok(refusal instanceof DeskError, `expected DeskError, got ${String(refusal)}`);
+  assert.equal((refusal as DeskError).code, DeskErrorCodes.STALE_STORE_STATE);
+  const details = (refusal as DeskError).details as { inMemoryTip: { seq: number }; onDiskTip: { seq?: number; status: string }; recovery: string };
+  assert.equal(details.inMemoryTip.seq, 2, "refusal carries the in-memory tip for diagnosis");
+  assert.equal(details.onDiskTip.status, "ok");
+  assert.equal(typeof details.recovery, "string");
+
+  // The refusal is total: nothing appended, no fork, no partial write.
+  const afterText = (await readFile(eventsPath)).toString("utf8");
+  assert.equal(afterText, truncated, "the refused mutation must not append a single byte");
+});
+
+test("readEventLogTailTip correctness: empty, single-line, multi-line, giant-line expansion, torn and unparseable tails", async (t) => {
+  const { readEventLogTailTip } = await import("../../server/desk/store.ts");
+  const repoRoot = await makeTempRepo(t);
+  const target = join(repoRoot, "tail-log.jsonl");
+
+  // Missing file reads as empty — pre-first-write state.
+  assert.deepEqual(await readEventLogTailTip(target), { status: "empty" });
+
+  // Empty file reads as empty.
+  await writeFile(target, "", "utf8");
+  assert.deepEqual(await readEventLogTailTip(target), { status: "empty" });
+
+  // Single-line log: the one event is the tip.
+  const one = JSON.stringify({ seq: 1, hash: "aaa" });
+  await writeFile(target, `${one}\n`, "utf8");
+  assert.deepEqual(await readEventLogTailTip(target), { status: "ok", seq: 1, hash: "aaa" });
+
+  // Multi-line: exactly the final line is the tip, earlier lines irrelevant.
+  await writeFile(target, `${one}\n${JSON.stringify({ seq: 2, hash: "bbb" })}\n${JSON.stringify({ seq: 3, hash: "ccc" })}\n`, "utf8");
+  assert.deepEqual(await readEventLogTailTip(target), { status: "ok", seq: 3, hash: "ccc" });
+
+  // Giant final line — far beyond the 16KB initial window: expansion must still
+  // capture it complete. This pins the correctness property, not the constant.
+  const giantPayload = "g".repeat(128 * 1024);
+  await writeFile(target, `${one}\n${JSON.stringify({ seq: 2, hash: "giant", payload: giantPayload })}\n`, "utf8");
+  assert.deepEqual(await readEventLogTailTip(target), { status: "ok", seq: 2, hash: "giant" });
+
+  // Torn tail — content after the final newline (crash-mid-write shape).
+  await writeFile(target, `${one}\n{"seq":2,"hash":"par`, "utf8");
+  const torn = await readEventLogTailTip(target);
+  assert.equal(torn.status, "unparseable");
+
+  // Syntactically complete but schema-invalid final line.
+  await writeFile(target, `${one}\nnot json at all\n`, "utf8");
+  const bad = await readEventLogTailTip(target);
+  assert.equal(bad.status, "unparseable");
+});

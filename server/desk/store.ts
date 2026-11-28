@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, open as openFile, readFile, rename, rm } from "node:fs/promises";
+import { copyFile, mkdir, open as openFile, readFile, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 
@@ -140,6 +140,91 @@ export async function writeFileAtomic(path: string, text: string): Promise<void>
     }
     await rm(tempPath, { force: true }).catch(() => undefined);
     throw error;
+  }
+}
+
+// FIX-06 (KI-18) — incremental tail validation primitive. Reads ONLY a trailing
+// window of the event log (never a full re-parse per mutation) and extracts the
+// final committed event's sequence + hash. Correctness property: the final line
+// is always captured complete — if it exceeds the window, the window expands
+// (x4) up to whole-file size, so the parse is correct for any event size.
+// Exported for direct unit pinning; internal to the desk module otherwise.
+export type EventLogTailTip =
+  | { status: "empty" }
+  | { status: "ok"; seq: number; hash: string }
+  | { status: "unparseable"; reason: string };
+
+const TAIL_READ_INITIAL_WINDOW_BYTES = 16 * 1024;
+
+export async function readEventLogTailTip(eventsPath: string): Promise<EventLogTailTip> {
+  let size: number;
+  try {
+    size = (await stat(eventsPath)).size;
+  } catch (error) {
+    if (typeof error === "object" && error !== null && (error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { status: "empty" };
+    }
+    throw error;
+  }
+  if (size === 0) {
+    return { status: "empty" };
+  }
+
+  let window = Math.min(size, TAIL_READ_INITIAL_WINDOW_BYTES);
+  for (;;) {
+    const handle = await openFile(eventsPath, "r");
+    let text: string;
+    try {
+      const buffer = Buffer.alloc(window);
+      await handle.read(buffer, 0, window, size - window);
+      text = buffer.toString("utf8");
+    } finally {
+      await handle.close();
+    }
+
+    // A healthy log ends with exactly one trailing newline; anything after the
+    // final newline marks a torn tail (crash-mid-write shape) — unparseable for
+    // tip-agreement purposes, and the reopen path classifies it properly.
+    const lastNewline = text.lastIndexOf("\n");
+    if (lastNewline === -1) {
+      // No newline inside the window: the final line itself is longer than the
+      // window — expand, unless the whole file already is one line.
+      if (window < size) {
+        window = Math.min(size, window * 4);
+        continue;
+      }
+    } else {
+      const trailing = text.slice(lastNewline + 1);
+      if (trailing.length > 0) {
+        return { status: "unparseable", reason: "torn tail — content after the final newline" };
+      }
+      const lineStart = text.lastIndexOf("\n", lastNewline - 1) + 1;
+      if (lineStart > 0 || window === size) {
+        const line = text.slice(lineStart, lastNewline);
+        try {
+          const parsed = JSON.parse(line) as { seq?: unknown; hash?: unknown };
+          if (typeof parsed.seq === "number" && typeof parsed.hash === "string") {
+            return { status: "ok", seq: parsed.seq, hash: parsed.hash };
+          }
+          return { status: "unparseable", reason: "final line lacks numeric seq or string hash" };
+        } catch {
+          return { status: "unparseable", reason: "final line is not valid JSON" };
+        }
+      }
+      // The final line's start lies beyond the window — expand and retry.
+      window = Math.min(size, window * 4);
+      continue;
+    }
+    // Whole file is a single line.
+    try {
+      const parsed = JSON.parse(text) as { seq?: unknown; hash?: unknown };
+      if (typeof parsed.seq === "number" && typeof parsed.hash === "string") {
+        return { status: "ok", seq: parsed.seq, hash: parsed.hash };
+      }
+      return { status: "unparseable", reason: "single-line file lacks numeric seq or string hash" };
+    } catch {
+      return { status: "unparseable", reason: "single-line file is not valid JSON" };
+    }
   }
 }
 
@@ -638,6 +723,42 @@ export class DeskStore {
     build: (at: string) => { payload: EventPayload<TType>; result: TResult },
   ): Promise<TResult> {
     return this.enqueue(async () => {
+      // FIX-06 (KI-18) — tail revalidation under the held write lock, before any
+      // sequence computation or append. The lock serializes cross-process access
+      // for the store's lifetime, but a store can outlive its own correctness:
+      // stale-lock recovery can hand the desk to a fresh writer while this
+      // instance still breathes, and operator surgery legitimately rewrites the
+      // log externally (incident-e7cebd36 forked production exactly this way).
+      // The in-memory tip must agree EXACTLY with the on-disk tail — sequence
+      // and hash — or this writer is stale and appending would fork the chain.
+      //
+      // RECOVERY SEMANTICS (decision site, deliberately not self-healing): a
+      // stale store must close and re-open, replaying the true chain. Silent
+      // self-healing — adopting the foreign tail into memory and continuing —
+      // is explicitly rejected: the in-memory snapshot may embed assumptions the
+      // foreign tail invalidates, so healing silently would convert one honesty
+      // violation (a forked chain) into a worse one (state that never happened
+      // presented as committed truth). Honest refusal with typed error; the
+      // caller's recovery is close + re-open, never surgery — the log is
+      // HEALTHY in this failure class, categorically distinct from corruption.
+      const tip = await readEventLogTailTip(this.paths.eventsPath);
+      const memoryTip = { seq: this.snapshot.lastSequence, hash: this.snapshot.eventLogHeadHash };
+      const agrees =
+        tip.status === "empty"
+          ? this.snapshot.lastSequence === 0
+          : tip.status === "ok" && tip.seq === memoryTip.seq && tip.hash === memoryTip.hash;
+      if (!agrees) {
+        throw new DeskError(
+          DeskErrorCodes.STALE_STORE_STATE,
+          "in-memory desk tip does not match the on-disk event log tail — this store is stale; close and re-open it, do not retry the mutation against this instance",
+          {
+            inMemoryTip: memoryTip,
+            onDiskTip: tip,
+            recovery: "close and re-open the store; the event log is healthy — never run repair surgery for this failure class",
+          },
+        );
+      }
+
       const actor = parseActor(actorInput);
       const at = this.clock();
       const built = build(at);
