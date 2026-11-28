@@ -534,6 +534,66 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
       };
     },
 
+    // FIX-08 (KI-19): daemon-mediated operator mutation path. The operator is
+    // the human/script reaching the daemon RPC surface — never an agent session
+    // — so this method is the operator-class entry point into the SAME desk
+    // write path the daemon itself uses: the store opened here is the daemon's
+    // own lock-holding store, so tail-revalidation and fail-closed discipline
+    // apply identically. No backdoor, no parallel write path. The actor id is
+    // truthful provenance, not a claim of seat identity.
+    async operatorAttestIntegration(
+      input: {
+        workspaceId?: string | undefined;
+        workspaceCwd?: string | undefined;
+        queueItemId: string | null;
+        assignmentId: string;
+        candidateId: string;
+        candidateRevision: number;
+        lane: string;
+        commitSha: string;
+        integratedAt: string;
+        evidenceRefs: Array<{ kind: "command" | "diff" | "file" | "test" | "activity" | "gate" | "review" | "integration" | "other"; ref: string; label?: string | undefined; sha256?: string | undefined }>;
+        note: string | null;
+      },
+      context: PluginHandlerContext,
+    ) {
+      let resolution: WorkspaceResolution | null = null;
+      try {
+        resolution = await resolveWorkspace(input, context);
+        const store = await runtime.deskRuntime.open(resolution.cwd);
+        const operatorActor = { id: "operator:daemon-rpc", role: "lead" as const };
+        const before = (await store.getSnapshot()).lastSequence;
+        const attestation = await store.attestIntegration(operatorActor, {
+          queueItemId: input.queueItemId,
+          assignmentId: input.assignmentId,
+          candidateId: input.candidateId,
+          candidateRevision: input.candidateRevision,
+          lane: input.lane as never,
+          commitSha: input.commitSha,
+          integratedAt: input.integratedAt,
+          evidenceRefs: input.evidenceRefs,
+          note: input.note,
+        });
+        // Converged means the content-addressed retry safety in the store
+        // returned the existing attestation without mutating — derivable
+        // exactly from sequence stability since attestations never mutate
+        // anything else.
+        const converged = (await store.getSnapshot()).lastSequence === before;
+        return {
+          status: "ok" as const,
+          workspace: workspaceRef(runtime, resolution),
+          attestation,
+          converged,
+        };
+      } catch (error) {
+        return {
+          status: "error" as const,
+          workspace: resolution === null ? null : workspaceRef(runtime, resolution),
+          error: errorShape(error),
+        };
+      }
+    },
+
     async activationPlan(input: Record<string, unknown>, context: PluginHandlerContext) {
       if (runtime.activation === undefined) {
         return { status: "capability_gap" as const, capabilityGap: activationUnavailable() };

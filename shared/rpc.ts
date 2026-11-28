@@ -593,6 +593,57 @@ export const slpRoomStatusRpc = defineRpc({
   }),
 });
 
+/**
+ * FIX-08 (KI-19): daemon-mediated operator mutation path. The operator
+ * attestation operation is precision reconstruction truth — the daemon proxies
+ * it into the SAME desk write path under its own lock (same tail-revalidation,
+ * same fail-closed discipline as seat writes; no backdoor). Authority boundary:
+ * the plugin RPC surface is operator-class by construction — it is reachable
+ * through daemon operator access (CLI/UI), never injected into agent sessions;
+ * the desk write carries the truthful provenance actor operator:daemon-rpc.
+ * Retry safety is content-addressed convergence mirroring the idempotency-key
+ * machinery semantics: an exact-content retry converges to the existing
+ * attestation without mutating; conflicting content is typed-refused, never an
+ * overwrite.
+ */
+export const slpOperatorAttestIntegrationRpc = defineRpc({
+  name: "slp_operator_attest_integration",
+  input: SlpWorkspaceSelectorSchema.extend({
+    queueItemId: z.string().min(1).max(256).nullable(),
+    assignmentId: z.string().min(1).max(256),
+    candidateId: z.string().min(1).max(256),
+    candidateRevision: z.number().int().positive(),
+    lane: z.string().min(1).max(256),
+    commitSha: z.string().regex(/^[0-9a-f]{40}$/),
+    integratedAt: z.string().min(1).max(128),
+    evidenceRefs: z
+      .array(
+        z.strictObject({
+          kind: z.enum(["command", "diff", "file", "test", "activity", "gate", "review", "integration", "other"]),
+          ref: z.string().min(1).max(1024),
+          label: z.string().min(1).max(512).optional(),
+          sha256: sha256.optional(),
+        }),
+      )
+      .min(1)
+      .max(128),
+    note: z.string().min(1).max(4096).nullable(),
+  }).strict(),
+  output: z.discriminatedUnion("status", [
+    z.strictObject({
+      status: z.literal("ok"),
+      workspace: WorkspaceIdentitySchema,
+      attestation: IntegrationAttestationSchema,
+      converged: z.boolean(),
+    }),
+    z.strictObject({
+      status: z.literal("error"),
+      workspace: WorkspaceIdentitySchema.nullable(),
+      error: ErrorShapeSchema,
+    }),
+  ]),
+});
+
 export const slpMergeQueueStatusRpc = defineRpc({
   name: "slp_merge_queue_status",
   input: SlpWorkspaceSelectorSchema,

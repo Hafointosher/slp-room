@@ -1283,6 +1283,24 @@ export class DeskStore {
       (existing) => existing.assignmentId === parsedInput.assignmentId || (parsedInput.queueItemId !== null && existing.queueItemId === parsedInput.queueItemId),
     );
     if (duplicate !== undefined) {
+      // FIX-08 (KI-19): content-addressed convergence for operator retry
+      // safety, mirroring the idempotency-key machinery semantics — an exact-
+      // content retry converges to the existing attestation without mutating
+      // (response loss after a successful write must be retryable); conflicting
+      // content remains a typed refusal, never an overwrite. Attestations are
+      // immutable, so content comparison is total and order-independent.
+      const sameContent =
+        duplicate.queueItemId === parsedInput.queueItemId &&
+        duplicate.candidateId === parsedInput.candidateId &&
+        duplicate.candidateRevision === parsedInput.candidateRevision &&
+        duplicate.lane === parsedInput.lane &&
+        duplicate.commitSha === parsedInput.commitSha &&
+        duplicate.integratedAt === parsedInput.integratedAt &&
+        duplicate.note === parsedInput.note &&
+        JSON.stringify(duplicate.evidenceRefs) === JSON.stringify(parsedInput.evidenceRefs);
+      if (sameContent) {
+        return duplicate;
+      }
       throw new DeskError(DeskErrorCodes.SCHEMA_VALIDATION_FAILED, "integration already attested for this assignment or queue item", {
         assignmentId: parsedInput.assignmentId,
         attestationId: duplicate.id,

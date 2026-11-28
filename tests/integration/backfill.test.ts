@@ -91,68 +91,61 @@ test("backfill input refinement: reconstruction without commitSha, timestamps or
   assert.equal(IntegrationAttemptInputSchema.safeParse(witnessed).success, true);
 });
 
-test("operator CLI: usage errors exit 1, honest attestation exits 0, refusal exits 2", async (t) => {
+// FIX-08 conversion note: pre-migration this test exercised the CLI end-to-end
+// against a direct-open temp desk. Post-FIX-08 the CLI is daemon-mediated by
+// design (KI-19) — its positive path requires a live daemon wire and is pinned
+// non-vacuously at handler level in tests/plugin/rpc-handlers.test.ts (the
+// exact same write path through the daemon's own store, convergence and
+// conflicting-content refusal included). What remains pinned here is the CLI's
+// own contract: argument discipline and exit-code mapping, both testable
+// without a daemon. A disposable-daemon harness was considered and rejected —
+// heavy machinery duplication for a thin transport wrapper.
+test("operator CLI: usage errors exit 1, daemon-unreachable refusal exits 2 (FIX-08 daemon-mediated shape)", async (t) => {
   const repoRoot = await makeTempRepo(t);
-  const deskDir = deskDirFor(repoRoot);
-  const { store } = await openTestStore(t, deskDir);
-  const { assignment, candidate, queueItem } = await seedAcceptedQueueItem(store);
-  await store.close();
 
   // Usage class: missing required flags.
-  const usage = runCli([deskDir, "--assignment", assignment.id]);
+  const usage = runCli([repoRoot, "--assignment", "assignment-x"]);
   assert.equal(usage.status, 1, `usage stdout=${usage.stdout} stderr=${usage.stderr}`);
 
   // Missing evidence is a usage-class refusal — reconstruction without evidence
   // is synthetic history and the operator must say so explicitly.
   const noEvidence = runCli([
-    deskDir,
-    "--assignment", assignment.id,
-    "--candidate", candidate.id,
-    "--revision", String(candidate.revision),
+    repoRoot,
+    "--assignment", "assignment-x",
+    "--candidate", "candidate-x",
+    "--revision", "1",
     "--lane", "main",
     "--commit-sha", TEST_COMMIT_SHA,
     "--integrated-at", "2026-11-25T09:30:00.000Z",
   ]);
   assert.equal(noEvidence.status, 1, `no-evidence stdout=${noEvidence.stdout} stderr=${noEvidence.stderr}`);
 
-  // Honest invocation against the monument shape (genuine queue item): exit 0,
-  // item completed truthfully with the TRUE timestamp.
-  const honest = runCli([
-    deskDir,
-    "--assignment", assignment.id,
-    "--candidate", candidate.id,
-    "--revision", String(candidate.revision),
+  // Malformed commit-sha is usage-class — the operator contract is exact.
+  const badSha = runCli([
+    repoRoot,
+    "--assignment", "assignment-x",
+    "--candidate", "candidate-x",
+    "--revision", "1",
+    "--lane", "main",
+    "--commit-sha", "not-a-sha",
+    "--integrated-at", "2026-11-25T09:30:00.000Z",
+    "--evidence", "command:operator-git-show",
+  ]);
+  assert.equal(badSha.status, 1, `bad-sha stdout=${badSha.stdout} stderr=${badSha.stderr}`);
+
+  // Daemon-unreachable is a refusal-class exit 2 — the mediated path fails
+  // closed, never silently falls back to direct-open.
+  const unreachable = runCli([
+    repoRoot,
+    "--assignment", "assignment-x",
+    "--candidate", "candidate-x",
+    "--revision", "1",
     "--lane", "main",
     "--commit-sha", TEST_COMMIT_SHA,
     "--integrated-at", "2026-11-25T09:30:00.000Z",
-    "--queue-item-id", queueItem.id,
-    "--evidence", "command:operator-git-show-328a720",
-    "--note", "KI-01 reconciliation",
+    "--evidence", "command:operator-git-show",
+    "--host", "127.0.0.1:1",
   ]);
-  assert.equal(honest.status, 0, `honest stdout=${honest.stdout} stderr=${honest.stderr}`);
-  assert.equal(honest.stdout.includes("reconstructed-historical"), true);
-
-  // Refusal class: the same integration attested twice exits 2 with explanation.
-  const duplicate = runCli([
-    deskDir,
-    "--assignment", assignment.id,
-    "--candidate", candidate.id,
-    "--revision", String(candidate.revision),
-    "--lane", "main",
-    "--commit-sha", TEST_COMMIT_SHA,
-    "--integrated-at", "2026-11-25T09:30:00.000Z",
-    "--evidence", "command:duplicate-attempt",
-  ]);
-  assert.equal(duplicate.status, 2, `duplicate stdout=${duplicate.stdout} stderr=${duplicate.stderr}`);
-  assert.equal(duplicate.stderr.includes("refused"), true);
-
-  // Post-state: the monument completed truthfully, non-vacuity pinned.
-  const reopened = await openTestStore(t, deskDir);
-  const snapshot = await reopened.store.getSnapshot();
-  assert.equal(snapshot.mergeQueue[queueItem.id]?.status, "completed");
-  assert.equal(snapshot.mergeQueue[queueItem.id]?.updatedAt, "2026-11-25T09:30:00.000Z");
-  assert.equal(Object.keys(snapshot.integrationAttestations).length, 1);
-  const only = Object.values(snapshot.integrationAttestations)[0];
-  assert.equal(only?.commitSha, TEST_COMMIT_SHA);
-  assert.equal(only?.provenance, "reconstructed-historical");
+  assert.equal(unreachable.status, 2, `unreachable stdout=${unreachable.stdout} stderr=${unreachable.stderr}`);
+  assert.equal(/cannot connect|refused/i.test(unreachable.stderr), true, `stderr=${unreachable.stderr}`);
 });

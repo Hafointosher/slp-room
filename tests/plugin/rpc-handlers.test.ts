@@ -20,6 +20,7 @@ import {
   slpAttentionListRpc,
   slpMergeGateRunRpc,
   slpMergeQueueStatusRpc,
+  slpOperatorAttestIntegrationRpc,
   slpPingRpc,
   slpRoomStatusRpc,
   slpStatusRpc,
@@ -29,7 +30,7 @@ import {
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { evidence, makeMsClock, makeTempWorkspace } from "./test-helpers.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { leadActor, seedAcceptedQueueItem } from "../desk/test-helpers.ts";
+import { assignmentInput, leadActor, peerActor, seedAcceptedQueueItem } from "../desk/test-helpers.ts";
 
 interface FakeWorkspaceState {
   id: string;
@@ -690,6 +691,113 @@ test("merge queue status exposes integration truth fields through the strict out
   assert.equal(attestations?.[0]?.commitSha, "a".repeat(40));
   assert.equal(attestations?.[0]?.provenance, "reconstructed-historical");
   assert.equal(attestations?.[0]?.integratedAt, "2026-11-25T09:30:00.000Z");
+});
+
+test("operator attestation RPC succeeds against a live daemon-held desk — the exact endgame scenario (FIX-08, KI-19)", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: {} };
+  const { paseo } = fakePaseoFor(workspace);
+  const handlers = createRpcHandlers(runtime);
+
+  // The desk is open in the daemon runtime — the exact production condition
+  // under which direct-open operator scripts refuse exit 2 (KI-19).
+  const store = await runtime.deskRuntime.open(cwd);
+  const assignment = await store.createAssignment(leadActor, assignmentInput());
+  await store.submitHandoff(peerActor, {
+    assignmentId: assignment.id,
+    type: "ready",
+    summary: "ready",
+    evidenceRefs: [evidence("seed-handoff")],
+    dependencyAssignmentId: null,
+  });
+  const candidate = await store.registerCandidate(peerActor, {
+    assignmentId: assignment.id,
+    worktree: cwd,
+    commitSha: "a".repeat(40),
+    evidenceRefs: [evidence("seed-candidate")],
+  });
+
+  const attestationInput = {
+    workspaceId: "workspace-1",
+    queueItemId: null,
+    assignmentId: assignment.id,
+    candidateId: candidate.id,
+    candidateRevision: candidate.revision,
+    lane: "main",
+    commitSha: "b".repeat(40),
+    integratedAt: "2026-11-25T09:30:00.000Z",
+    evidenceRefs: [{ kind: "command" as const, ref: "operator-git-show" }],
+    note: null,
+  };
+
+  // POSITIVE direction: the daemon-mediated operator write succeeds against the
+  // live desk — the exact scenario that refused exit 2 in the endgame.
+  const result = await handlers.operatorAttestIntegration(attestationInput, contextWithPaseo(paseo));
+  const parsed = slpOperatorAttestIntegrationRpc.output.safeParse(result);
+  assert.equal(parsed.success, true, `wire contract: ${JSON.stringify(parsed.success ? {} : parsed.error?.issues)}`);
+  assert.equal(result.status, "ok", JSON.stringify(result));
+  if (result.status !== "ok") throw new Error("unreachable");
+  assert.equal(result.converged, false);
+  assert.equal(result.attestation.commitSha, "b".repeat(40));
+  assert.equal(result.attestation.provenance, "reconstructed-historical");
+  assert.equal(result.attestation.createdBy, "operator:daemon-rpc");
+
+  // The mutation landed through the daemon's own store — same write path.
+  const attestations = Object.values((await store.getSnapshot()).integrationAttestations);
+  assert.equal(attestations.length, 1);
+
+  // IDEMPOTENCY: exact retry converges without a second mutation — retry safety
+  // for operator precision writes (content-addressed, mirroring the
+  // idempotency-key convergence machinery semantics).
+  const before = (await store.getSnapshot()).lastSequence;
+  const retry = await handlers.operatorAttestIntegration(attestationInput, contextWithPaseo(paseo));
+  assert.equal(retry.status, "ok");
+  if (retry.status !== "ok") throw new Error("unreachable");
+  assert.equal(retry.converged, true);
+  assert.equal(retry.attestation.id, result.attestation.id);
+  assert.equal((await store.getSnapshot()).lastSequence, before, "converged retry must not mutate");
+
+  // CONFLICTING content for the same assignment is never an overwrite: typed refusal.
+  const conflict = await handlers.operatorAttestIntegration(
+    { ...attestationInput, commitSha: "c".repeat(40) },
+    contextWithPaseo(paseo),
+  );
+  assert.equal(conflict.status, "error");
+  if (conflict.status === "error") {
+    assert.match(conflict.error.code, /SCHEMA_VALIDATION_FAILED|ATTEST/);
+  }
+  assert.equal((await store.getSnapshot()).lastSequence, before, "conflict must not mutate");
+
+  // Evidence-less reconstruction is synthetic history — refused at input level.
+  const noEvidence = await handlers.operatorAttestIntegration(
+    { ...attestationInput, assignmentId: "assignment-never", evidenceRefs: [] },
+    contextWithPaseo(paseo),
+  );
+  assert.equal(noEvidence.status, "error");
+});
+
+test("direct-open write against a live daemon-held desk stays correctly refused (FIX-08 negative direction)", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  // The daemon runtime holds the desk — lock discipline is production-shaped.
+  await runtime.deskRuntime.open(cwd);
+
+  // A direct-open second writer — the pre-FIX-08 operator-script shape — must
+  // still be refused: the mediated path is an addition, never a weakening.
+  // In-process the refusal is the same-process guard; cross-process it is the
+  // write lock (pinned in tests/desk/cross-process.test.ts). Both layers are
+  // the correct fail-closed discipline — what matters here is refusal itself.
+  const { DeskStore } = await import("../../server/desk/store.ts");
+  const deskDir = join(cwd, ".paseo-slp", "desk");
+  await assert.rejects(
+    () => DeskStore.open({ deskDir }),
+    (error: unknown) => {
+      assert.match((error as Error).message, /already open in this process|lock/i);
+      return true;
+    },
+    "direct-open against the live daemon-held desk must stay refused",
+  );
 });
 
 test("merge queue status strict schema still rejects unknown keys — strictness unweakened by exposure evolution", () => {
