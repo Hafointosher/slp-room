@@ -16,6 +16,7 @@
 - PowerShell `$_` gets mangled by bash expansion — use node for process probes.
 - Windows 8.3 short paths (HAFOCR~1) alias long paths; canonicalize with `realpathSync.native`.
 - Plugin reload: `paseo plugin reload slp-room` — never reinstall (ID exists).
+- **Reload-timing doctrine (ratified 2026-11-28, tuition: incident-e7cebd36 chain fork):** does the repair protect the room's own RUNTIME operations (locking, durability, corruption handling, desk write path)? Then reload IMMEDIATELY after integration — every minute deferred is a minute production runs unprotected, and the incident proved the hazard window is real. Truth/semantics/rendering repairs may batch-defer to amortize KI-17 session-orphaning cost. Binding for all seats making or advising reload decisions.
 
 ## Production Paseo on this machine
 - Daemon home `C:\Users\Hafo Creative\.paseo`, listen `127.0.0.1:6767`, version 0.17.4.
