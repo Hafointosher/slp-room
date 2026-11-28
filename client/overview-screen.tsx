@@ -12,7 +12,7 @@ import { describeRpcError, slpWorkspaceEnableRpc } from "./rpc.ts";
 // @ts-ignore
 import { useSlpGlobalStatus } from "./status-store.ts";
 // @ts-ignore
-import { buildLifecycleTruth, buildOverviewModel, type OverviewRowView } from "./view-model.ts";
+import { buildLifecycleTruth, buildOverviewModel, countExistingRooms, type OverviewRowView } from "./view-model.ts";
 // @ts-ignore
 import {
   ActionButton,
@@ -167,7 +167,7 @@ export function OverviewScreen({ theme, layout, navigation }: PluginScreenProps)
             theme={theme}
           />
           <Text style={styles.smallText}>
-            {`${overview.enabledCount} workspace có phòng`}
+            {`${countExistingRooms((state.data?.workspaces ?? []).filter((entry) => entry.enabled))} workspace có phòng · ${overview.enabledCount} có bàn`}
             {loadedAt ? ` · tải lúc ${loadedAt}` : ""}
           </Text>
         </View>

@@ -116,11 +116,48 @@ const WorkspaceOperationsSchema = z.strictObject({
   notes: z.array(z.string().max(512)).max(8),
 });
 
+/**
+ * UX-10 room lifecycle truth. The phase enum is exactly what room state can
+ * honestly evidence: absent (no room record), starting (seats planned, no
+ * failure evidence yet), running (every seat live), partial-failed (failure
+ * evidence with at least one live seat), failed (no live seats with failure
+ * evidence). Declared additively — strictness unweakened per FIX-05 precedent.
+ */
+export const RoomPhaseSchema = z.enum(["absent", "starting", "running", "partial-failed", "failed"]);
+
+const RoomIncidentWireSchema = z.strictObject({
+  id: z.string().min(1).max(256),
+  kind: z.string().min(1).max(64),
+  seatId: z.string().max(256).nullable(),
+  detail: z.string().max(8192),
+  at: z.string().min(1).max(64),
+});
+
+const RoomProjectionSeatSchema = z.strictObject({
+  seatId: z.string().min(1).max(256),
+  role: z.string().min(1).max(64),
+  status: z.enum(["planned", "live", "dead"]),
+  agentId: z.string().max(256).nullable(),
+});
+
+export const RoomProjectionWireSchema = z.strictObject({
+  phase: RoomPhaseSchema,
+  seats: z.array(RoomProjectionSeatSchema).max(64),
+  incidents: z.array(RoomIncidentWireSchema).max(256),
+  lastError: z.string().max(8192).nullable(),
+});
+
+const WorkspaceRoomSummarySchema = z.strictObject({
+  requested: z.boolean(),
+  phase: RoomPhaseSchema,
+});
+
 const WorkspaceStatusSchema = z.strictObject({
   workspace: WorkspaceIdentitySchema,
   enabled: z.boolean(),
   desk: DeskStatusSchema,
   operations: WorkspaceOperationsSchema,
+  room: WorkspaceRoomSummarySchema.nullable(),
 });
 
 const GateCommandSchema = z.discriminatedUnion("type", [
@@ -590,6 +627,7 @@ export const slpRoomStatusRpc = defineRpc({
     workspace: WorkspaceIdentitySchema,
     room: RoomStateWireSchema.nullable(),
     seats: z.array(RoomSeatExposureSchema).max(64),
+    projection: RoomProjectionWireSchema,
   }),
 });
 

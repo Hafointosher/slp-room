@@ -145,6 +145,8 @@ export interface SlpStatusView {
   acceptance: AcceptanceItemView[];
   evidenceRefs: EvidenceRefView[];
   generatedAt: string | null;
+  /** UX-10: whether a room was requested for this workspace per the wire truth; null when the wire does not say. Never defaults to false — absence of evidence is not evidence of absence. */
+  roomRequested: boolean | null;
 }
 
 export interface ActivationPlanStepView {
@@ -1131,6 +1133,7 @@ export function createEmptySlpStatus(): SlpStatusView {
     acceptance: [],
     evidenceRefs: [],
     generatedAt: null,
+    roomRequested: null,
   };
 }
 
@@ -1171,6 +1174,7 @@ export function normalizeSlpStatus(payload: unknown): Normalized<SlpStatusView> 
         acceptance: [],
         evidenceRefs: [],
         generatedAt: null,
+        roomRequested: null,
       },
       issues: ["RPC slp_status không trả về object; client không thể diễn giải trạng thái."],
       recognized: false,
@@ -1267,6 +1271,10 @@ export function normalizeSlpStatus(payload: unknown): Normalized<SlpStatusView> 
     acceptance: acceptance.value,
     evidenceRefs: [],
     generatedAt: timeFrom(root, ["generatedAt", "probedAt", "updatedAt"]),
+    roomRequested: (() => {
+      const roomSummary = workspaceRecord && isRecord(workspaceRecord.room) ? workspaceRecord.room : null;
+      return roomSummary ? booleanFrom(roomSummary, ["requested"]) ?? null : null;
+    })(),
   };
   status.evidenceRefs = collectEvidence({
     providers: status.providers,
@@ -1429,6 +1437,165 @@ export function normalizeRoomStatusSeats(input: unknown): Normalized<RoomStatusS
     });
   }
   return { value: out, issues: [], recognized: true };
+}
+
+/**
+ * UX-10 room lifecycle projection normalization. The wire projection is the
+ * server's typed truth surface — this normalizer carries it into the view
+ * model without invention: malformed input is unrecognized, never fabricated.
+ */
+export type RoomPhase = "absent" | "starting" | "running" | "partial-failed" | "failed";
+
+export interface RoomProjectionSeatView {
+  readonly seatId: string;
+  readonly role: string;
+  readonly status: "planned" | "live" | "dead";
+  readonly agentId: string | null;
+}
+
+export interface RoomIncidentView {
+  readonly id: string;
+  readonly kind: string;
+  readonly seatId: string | null;
+  readonly detail: string;
+  readonly at: string;
+}
+
+export interface RoomProjectionView {
+  readonly phase: RoomPhase;
+  readonly seats: readonly RoomProjectionSeatView[];
+  readonly incidents: readonly RoomIncidentView[];
+  readonly lastError: string | null;
+}
+
+const ROOM_PHASES: readonly RoomPhase[] = ["absent", "starting", "running", "partial-failed", "failed"];
+
+function roomPhaseFrom(value: unknown): RoomPhase | null {
+  return typeof value === "string" && (ROOM_PHASES as readonly string[]).includes(value) ? (value as RoomPhase) : null;
+}
+
+export function normalizeRoomProjection(input: unknown): Normalized<RoomProjectionView> {
+  const fallback: RoomProjectionView = { phase: "absent", seats: [], incidents: [], lastError: null };
+  if (!isRecord(input) || !isRecord(input.projection)) {
+    return { value: fallback, issues: [], recognized: false };
+  }
+  const projection = input.projection;
+  const phase = roomPhaseFrom(projection.phase);
+  if (phase === null) {
+    return { value: fallback, issues: [], recognized: false };
+  }
+  const seats: RoomProjectionSeatView[] = [];
+  if (Array.isArray(projection.seats)) {
+    for (const value of projection.seats) {
+      if (!isRecord(value)) continue;
+      seats.push({
+        seatId: typeof value.seatId === "string" ? value.seatId : "unknown",
+        role: typeof value.role === "string" ? value.role : "unknown",
+        status: value.status === "live" || value.status === "dead" ? value.status : "planned",
+        agentId: typeof value.agentId === "string" ? value.agentId : null,
+      });
+    }
+  }
+  const incidents: RoomIncidentView[] = [];
+  if (Array.isArray(projection.incidents)) {
+    for (const value of projection.incidents) {
+      if (!isRecord(value)) continue;
+      incidents.push({
+        id: typeof value.id === "string" ? value.id : "unknown",
+        kind: typeof value.kind === "string" ? value.kind : "unknown",
+        seatId: typeof value.seatId === "string" ? value.seatId : null,
+        detail: typeof value.detail === "string" ? value.detail : "",
+        at: typeof value.at === "string" ? value.at : "",
+      });
+    }
+  }
+  return {
+    value: {
+      phase,
+      seats,
+      incidents,
+      lastError: typeof projection.lastError === "string" ? projection.lastError : null,
+    },
+    issues: [],
+    recognized: true,
+  };
+}
+
+/**
+ * UX-10 badge truth. Existence and health are separate truths: a degraded room
+ * exists; an absent room on a desk-only workspace is honest absence, never
+ * breakage. null means unknown — the server could not evidence the room either
+ * way, and unknown is never rendered as false absence or false presence.
+ */
+export interface WorkspaceRoomTruth {
+  readonly enabled: boolean;
+  readonly requested: boolean;
+  readonly phase: RoomPhase | null;
+  readonly roomExists: boolean | null;
+}
+
+export function workspaceRoomTruth(summary: unknown): WorkspaceRoomTruth {
+  const record = isRecord(summary) ? summary : {};
+  const enabled = record.enabled === true;
+  const room = isRecord(record.room) ? record.room : null;
+  const requested = room !== null && room.requested === true;
+  const phase = room !== null ? roomPhaseFrom(room.phase) : null;
+  return {
+    enabled,
+    requested,
+    phase,
+    roomExists: phase === null ? null : phase !== "absent",
+  };
+}
+
+export function countExistingRooms(entries: readonly unknown[]): number {
+  let count = 0;
+  for (const entry of entries) {
+    const truth = workspaceRoomTruth(entry);
+    if (truth.enabled && truth.roomExists === true) count += 1;
+  }
+  return count;
+}
+
+/**
+ * UX-10 render truth: every banner state maps to projection truth, never
+ * decoration. Labels follow the UI convention — Vietnamese operator text,
+ * English technical terms.
+ */
+export function roomPhaseLabel(phase: RoomPhase): string {
+  switch (phase) {
+    case "absent":
+      return "Chưa có phòng";
+    case "starting":
+      return "Đang khởi động";
+    case "running":
+      return "Đang chạy";
+    case "partial-failed":
+      return "Lỗi một phần";
+    case "failed":
+      return "Phòng hỏng";
+  }
+}
+
+export function roomPhaseTone(phase: RoomPhase): "success" | "warning" | "danger" | "muted" {
+  switch (phase) {
+    case "running":
+      return "success";
+    case "starting":
+      return "muted";
+    case "partial-failed":
+      return "warning";
+    case "failed":
+      return "danger";
+    case "absent":
+      return "muted";
+  }
+}
+
+/** Retry is genuinely reachable only when a room start can mean something: a degraded or failed room, or a requested room that never materialized. */
+export function roomRetryReachable(phase: RoomPhase, requested: boolean): boolean {
+  if (phase === "failed" || phase === "partial-failed") return true;
+  return phase === "absent" && requested;
 }
 
 export function buildOverviewModel(

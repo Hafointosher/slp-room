@@ -4,6 +4,7 @@ export {
   slpActivationPlanRpc,
   slpAttentionListRpc,
   slpMergeQueueStatusRpc,
+  slpRoomStartRpc,
   slpRoomStatusRpc,
   slpStatusRpc,
   slpWorkspaceEnableRpc,

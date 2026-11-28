@@ -129,6 +129,9 @@ test("status and ping outputs parse the documented English runtime shape", () =>
       enabled: true,
       desk,
       operations: operationsOk,
+      // UX-10 fixture-shape update: room summary required; the parse contract
+      // pins both the populated shape and the honest nullable-unavailable shape.
+      room: { requested: true, phase: "running" },
     },
     workspaces: [
       {
@@ -136,12 +139,14 @@ test("status and ping outputs parse the documented English runtime shape", () =>
         enabled: false,
         desk: { ...desk, deskExists: false, open: false, lastSequence: 0 },
         operations: operationsAbsent,
+        room: null,
       },
       {
         workspace: { workspaceId: "ws-enabled", cwd: "C:\\Users\\Test User\\demo repo", key: "workspace-v1:" + "0".repeat(64) },
         enabled: true,
         desk,
         operations: operationsOk,
+        room: { requested: true, phase: "running" },
       },
     ],
   });

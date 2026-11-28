@@ -823,3 +823,195 @@ test("merge queue status strict schema still rejects unknown keys — strictness
     "pre-existing required fields remain required — existing consumers are unbroken",
   );
 });
+
+// ---------------------------------------------------------------------------
+// SLP-UX-10: room lifecycle projection + badge truth
+// ---------------------------------------------------------------------------
+
+function roomStateInput(overrides: {
+  seats?: Record<string, { status: string; agentId?: string | null }>;
+  incidents?: Array<{ kind: string; seatId: string | null; detail: string; at: string }>;
+}): Record<string, unknown> {
+  const seats: Record<string, unknown> = {};
+  let index = 0;
+  for (const [seatId, seat] of Object.entries(overrides.seats ?? {})) {
+    seats[seatId] = {
+      seatId,
+      role: seatId,
+      providerFamily: "devin",
+      providerId: `slp-devin-${seatId}`,
+      model: "m",
+      thinkingOption: "t",
+      agentId: seat.agentId === undefined ? (seat.status === "live" ? `agent-${index}` : null) : seat.agentId,
+      status: seat.status,
+      incarnation: 1,
+      priorAgentIds: [],
+      parentLeadAgentId: null,
+      launchedAt: null,
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    index += 1;
+  }
+  const incidents = (overrides.incidents ?? []).map((incident, i) => ({
+    id: `incident-${i}`,
+    kind: incident.kind,
+    seatId: incident.seatId,
+    detail: incident.detail,
+    at: incident.at,
+  }));
+  return {
+    schemaVersion: 1,
+    roomId: "room-1",
+    workspaceId: "workspace-1",
+    cwd: "C:\\repo",
+    providerFamily: "devin",
+    model: "m",
+    thinkingOption: "t",
+    seats,
+    incidents,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+}
+
+test("UX-10 projectRoomLifecycle derives honest phases from room state evidence", async () => {
+  const { projectRoomLifecycle } = await import("../../server/plugin/rpc-handlers.ts");
+
+  const absent = projectRoomLifecycle(null);
+  assert.equal(absent.phase, "absent");
+  assert.deepEqual(absent.seats, []);
+  assert.deepEqual(absent.incidents, []);
+  assert.equal(absent.lastError, null);
+
+  const starting = projectRoomLifecycle(roomStateInput({
+    seats: { supervisor: { status: "planned" }, lead: { status: "planned" }, watcher: { status: "planned" } },
+  }));
+  assert.equal(starting.phase, "starting");
+
+  const running = projectRoomLifecycle(roomStateInput({
+    seats: { supervisor: { status: "live" }, lead: { status: "live" }, watcher: { status: "live" } },
+  }));
+  assert.equal(running.phase, "running");
+  assert.equal(running.seats.length, 3);
+  assert.equal(running.seats.every((seat) => seat.status === "live"), true);
+
+  const partial = projectRoomLifecycle(roomStateInput({
+    seats: { supervisor: { status: "live" }, lead: { status: "dead" }, watcher: { status: "live" } },
+    incidents: [{ kind: "seat-dead", seatId: "lead", detail: "seat lead agent died", at: "2026-01-01T00:01:00.000Z" }],
+  }));
+  assert.equal(partial.phase, "partial-failed");
+  assert.equal(partial.lastError, "seat lead agent died");
+  assert.equal(partial.incidents.length, 1);
+  assert.equal(partial.incidents[0]?.kind, "seat-dead");
+
+  const launchFailure = projectRoomLifecycle(roomStateInput({
+    seats: { supervisor: { status: "live" }, lead: { status: "planned" }, watcher: { status: "live" } },
+    incidents: [{ kind: "launch-failed", seatId: "lead", detail: "provider exploded", at: "2026-01-01T00:02:00.000Z" }],
+  }));
+  assert.equal(launchFailure.phase, "partial-failed", "a launch-failed incident with live seats is partial failure, never silent starting");
+
+  const failed = projectRoomLifecycle(roomStateInput({
+    seats: { supervisor: { status: "dead" }, lead: { status: "dead" }, watcher: { status: "dead" } },
+    incidents: [{ kind: "seat-dead", seatId: "lead", detail: "all gone", at: "2026-01-01T00:03:00.000Z" }],
+  }));
+  assert.equal(failed.phase, "failed", "no live seats with failure evidence is failed, not starting");
+
+  const launchFailedAll = projectRoomLifecycle(roomStateInput({
+    seats: { supervisor: { status: "planned" }, lead: { status: "planned" }, watcher: { status: "planned" } },
+    incidents: [
+      { kind: "launch-failed", seatId: "supervisor", detail: "no provider", at: "2026-01-01T00:04:00.000Z" },
+      { kind: "launch-failed", seatId: "lead", detail: "no provider either", at: "2026-01-01T00:05:00.000Z" },
+    ],
+  }));
+  assert.equal(launchFailedAll.phase, "failed", "all seats still planned because every launch failed is failed, not starting");
+  assert.equal(launchFailedAll.lastError, "no provider either", "lastError is the latest incident detail");
+});
+
+test("UX-10 roomStatus output carries the typed projection and validates against the evolved wire schema", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: { "slp/enabled": true, "slp/room": true } };
+  const { paseo } = fakePaseoFor(workspace);
+  const room = roomStateInput({
+    seats: { supervisor: { status: "live" }, lead: { status: "dead" }, watcher: { status: "live" } },
+    incidents: [{ kind: "seat-dead", seatId: "lead", detail: "seat lead agent died", at: "2026-01-01T00:01:00.000Z" }],
+  });
+  const roomRuntime = { findRoomForWorkspace: async () => room };
+  const handlers = createRpcHandlers({ ...runtime, roomRuntime: roomRuntime as never });
+
+  const status = await handlers.roomStatus({ workspaceId: "workspace-1" }, contextWithPaseo(paseo));
+  const parsed = slpRoomStatusRpc.output.safeParse(status);
+  assert.equal(parsed.success, true, JSON.stringify(parsed.success ? {} : parsed.error?.issues).slice(0, 600));
+  const projection = (status as { projection?: { phase: string; seats: unknown[]; incidents: unknown[]; lastError: string | null } }).projection;
+  assert.notEqual(projection, undefined, "projection is present on the wire");
+  assert.equal(projection?.phase, "partial-failed");
+  assert.equal(projection?.lastError, "seat lead agent died");
+  assert.equal(projection?.seats.length, 3);
+
+  const absentHandlers = createRpcHandlers({ ...runtime, roomRuntime: { findRoomForWorkspace: async () => null } as never });
+  const absentStatus = await absentHandlers.roomStatus({ workspaceId: "workspace-1" }, contextWithPaseo(paseo));
+  assert.equal(slpRoomStatusRpc.output.safeParse(absentStatus).success, true);
+  assert.equal((absentStatus as { projection?: { phase: string } }).projection?.phase, "absent");
+});
+
+test("UX-10 status registry entries carry room truth — requested metadata plus existence phase", async (t) => {
+  const roomCwd = await makeTempWorkspace(t);
+  const deskCwd = await makeTempWorkspace(t);
+  const roomWs: FakeWorkspaceState = { id: "ws-room", workspaceDirectory: roomCwd, metadata: { "slp/enabled": true, "slp/room": true } };
+  const deskWs: FakeWorkspaceState = { id: "ws-desk", workspaceDirectory: deskCwd, metadata: { "slp/enabled": true } };
+  const { paseo } = fakePaseoFor([roomWs, deskWs]);
+  const runtime = await makeRuntime(t);
+  const liveRoom = roomStateInput({
+    seats: { supervisor: { status: "live" }, lead: { status: "live" }, watcher: { status: "live" } },
+  });
+  const roomRuntime = {
+    findRoomForWorkspace: async (cwd: string) => (cwd === roomCwd ? liveRoom : null),
+  };
+  const handlers = createRpcHandlers({ ...runtime, roomRuntime: roomRuntime as never });
+
+  const status = await handlers.status({}, contextWithPaseo(paseo));
+  assert.equal(slpStatusRpc.output.safeParse(status).success, true, JSON.stringify(slpStatusRpc.output.safeParse(status).success ? {} : slpStatusRpc.output.safeParse(status).error?.issues).slice(0, 600));
+  const rows = status.workspaces as Array<{ workspace: { workspaceId: string | null }; room?: { requested: boolean; phase: string | null } | null }>;
+  const roomRow = rows.find((row) => row.workspace.workspaceId === "ws-room");
+  const deskRow = rows.find((row) => row.workspace.workspaceId === "ws-desk");
+  assert.notEqual(roomRow, undefined);
+  assert.notEqual(deskRow, undefined);
+  assert.equal(roomRow?.room?.requested, true);
+  assert.equal(roomRow?.room?.phase, "running", "existing healthy room evidences running");
+  assert.equal(deskRow?.room?.requested, false, "desk-only workspace never requested a room");
+  assert.equal(deskRow?.room?.phase, "absent", "desk-only workspace has no room — not a broken room, an absent one");
+});
+
+test("UX-10 status registry room summary is honestly null when the room runtime is unavailable", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: { "slp/enabled": true, "slp/room": true } };
+  const { paseo } = fakePaseoFor(workspace);
+  const runtime = await makeRuntime(t);
+  const handlers = createRpcHandlers(runtime);
+  const status = await handlers.status({}, contextWithPaseo(paseo));
+  assert.equal(slpStatusRpc.output.safeParse(status).success, true);
+  const row = status.workspaces.find((entry) => entry.workspace.workspaceId === "workspace-1");
+  assert.equal((row as { room?: unknown } | undefined)?.room, null, "no room runtime means unknown, never false absence");
+});
+
+test("UX-10 room status strict schema rejects unknown keys and requires projection — evolution declared, never weakened", () => {
+  const valid = {
+    ok: true,
+    workspace: { workspaceId: "workspace-1", cwd: "x", key: "k" },
+    room: null,
+    seats: [],
+    projection: { phase: "absent", seats: [], incidents: [], lastError: null },
+  };
+  assert.equal(slpRoomStatusRpc.output.safeParse(valid).success, true, "the evolved contract accepts the projection shape");
+  assert.equal(
+    slpRoomStatusRpc.output.safeParse({ ...valid, smuggled: true }).success,
+    false,
+    "unknown keys remain rejected",
+  );
+  const withoutProjection = { ok: true, workspace: { workspaceId: "workspace-1", cwd: "x", key: "k" }, room: null, seats: [] };
+  assert.equal(
+    slpRoomStatusRpc.output.safeParse(withoutProjection).success,
+    false,
+    "projection is required — a silent omission can never pass as truth",
+  );
+});

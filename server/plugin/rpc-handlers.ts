@@ -36,6 +36,91 @@ interface WorkspaceResolution {
   readonly ref: unknown | null;
 }
 
+export interface RoomLifecycleProjection {
+  readonly phase: "absent" | "starting" | "running" | "partial-failed" | "failed";
+  readonly seats: Array<{ seatId: string; role: string; status: "planned" | "live" | "dead"; agentId: string | null }>;
+  readonly incidents: Array<{ id: string; kind: string; seatId: string | null; detail: string; at: string }>;
+  readonly lastError: string | null;
+}
+
+/**
+ * UX-10 room lifecycle projection. Phase semantics are current-state truth:
+ * an all-live room is running even when its history carries recovered failure
+ * incidents — the incidents stay surfaced in the projection regardless, so
+ * nothing is hidden. Failure evidence is dead seats or launch-failed incidents;
+ * liveness-check uncertainty and capability-gap records are not failure evidence.
+ */
+export function projectRoomLifecycle(room: unknown): RoomLifecycleProjection {
+  const record = asRecord(room);
+  if (record === null) {
+    return { phase: "absent", seats: [], incidents: [], lastError: null };
+  }
+  const seatsRaw = asRecord(record.seats);
+  const seatValues: unknown[] = Array.isArray(record.seats) ? record.seats : seatsRaw !== null ? Object.values(seatsRaw) : [];
+  const seats: RoomLifecycleProjection["seats"] = [];
+  for (const value of seatValues) {
+    const seat = asRecord(value);
+    if (seat === null) continue;
+    seats.push({
+      seatId: typeof seat.seatId === "string" ? seat.seatId : "unknown",
+      role: typeof seat.role === "string" ? seat.role : "unknown",
+      status: seat.status === "live" || seat.status === "dead" ? seat.status : "planned",
+      agentId: typeof seat.agentId === "string" ? seat.agentId : null,
+    });
+  }
+  const incidents: RoomLifecycleProjection["incidents"] = [];
+  if (Array.isArray(record.incidents)) {
+    for (const value of record.incidents) {
+      const incident = asRecord(value);
+      if (incident === null) continue;
+      incidents.push({
+        id: typeof incident.id === "string" ? incident.id : "unknown",
+        kind: typeof incident.kind === "string" ? incident.kind : "unknown",
+        seatId: typeof incident.seatId === "string" ? incident.seatId : null,
+        detail: typeof incident.detail === "string" ? incident.detail.slice(0, 8192) : "",
+        at: typeof incident.at === "string" ? incident.at : "",
+      });
+    }
+  }
+  const live = seats.filter((seat) => seat.status === "live").length;
+  const dead = seats.filter((seat) => seat.status === "dead").length;
+  const failureEvidence = dead > 0 || incidents.some((incident) => incident.kind === "launch-failed");
+  let phase: RoomLifecycleProjection["phase"];
+  if (seats.length === 0) {
+    phase = "starting";
+  } else if (live === seats.length) {
+    phase = "running";
+  } else if (failureEvidence) {
+    phase = live > 0 ? "partial-failed" : "failed";
+  } else {
+    phase = "starting";
+  }
+  const lastError = incidents.length > 0 ? incidents[incidents.length - 1]?.detail ?? null : null;
+  return { phase, seats, incidents, lastError };
+}
+
+/**
+ * UX-10 badge truth input. null means unknown — the room runtime is unavailable
+ * or the lookup failed or the workspace has no host id to key a room by; a
+ * non-null summary always carries honest phase evidence. Never false absence.
+ */
+async function workspaceRoomSummary(
+  runtime: RpcHandlerRuntime,
+  cwd: string,
+  workspaceId: string | null,
+  metadata: Readonly<Record<string, unknown>>,
+  context: PluginHandlerContext,
+): Promise<{ requested: boolean; phase: RoomLifecycleProjection["phase"] } | null> {
+  const requested = metadata["slp/room"] === true || metadata["slp/room"] === "true";
+  if (runtime.roomRuntime === undefined || workspaceId === null) return null;
+  try {
+    const room = await runtime.roomRuntime.findRoomForWorkspace(cwd, workspaceId, context.paseo as unknown as PaseoRoomApi);
+    return { requested, phase: projectRoomLifecycle(room).phase };
+  } catch {
+    return null;
+  }
+}
+
 interface WorkspaceRefLike {
   current(): unknown;
   refresh?(): Promise<unknown> | unknown;
@@ -451,6 +536,7 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
             enabled: resolution.metadata["slp/enabled"] === true,
             desk,
             operations,
+            room: await workspaceRoomSummary(runtime, resolution.cwd, resolution.workspaceId, resolution.metadata, context),
           };
         } catch {
           selectedWorkspace = null;
@@ -471,11 +557,13 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
         if (cwd === null) continue;
         const desk = await runtime.deskRuntime.status(cwd);
         const operations = await buildWorkspaceOperations(runtime, cwd);
+        const workspaceId = hostWorkspaceIdFrom(entry);
         registry.push({
-          workspace: runtime.mergeAdapter.workspaceRef(cwd, hostWorkspaceIdFrom(entry)),
+          workspace: runtime.mergeAdapter.workspaceRef(cwd, workspaceId),
           enabled: metadata["slp/enabled"] === true,
           desk,
           operations,
+          room: await workspaceRoomSummary(runtime, cwd, workspaceId, metadata, context),
         });
       }
       registry.sort((left, right) =>
@@ -708,11 +796,11 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
       const resolution = await resolveWorkspace(input, context);
       const workspace = workspaceRef(runtime, resolution);
       if (runtime.roomRuntime === undefined || resolution.workspaceId === null) {
-        return { ok: true, workspace, room: null, seats: [] };
+        return { ok: true, workspace, room: null, seats: [], projection: projectRoomLifecycle(null) };
       }
       const room = await runtime.roomRuntime.findRoomForWorkspace(resolution.cwd, resolution.workspaceId, context.paseo as unknown as PaseoRoomApi);
       const seats = await buildSeatExposure(context, room);
-      return { ok: true, workspace, room: room as unknown as Record<string, unknown> | null, seats };
+      return { ok: true, workspace, room: room as unknown as Record<string, unknown> | null, seats, projection: projectRoomLifecycle(room) };
     },
 
     async mergeQueueStatus(

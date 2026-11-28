@@ -47,6 +47,9 @@ function snapshot(enabled: boolean): SlpStatusSnapshot {
           error: null,
         },
         operations,
+        // UX-10 fixture-shape update: room summary required; null carries
+        // honest unavailability — the fixture does not model room state.
+        room: null,
       },
     ],
   };
@@ -158,6 +161,7 @@ test("findWorkspaceSummary resolves registry entries by exact workspace id and n
       desk: base.workspaces[0]!.desk,
       // SLP-UX-02 fixture-shape update: operations truth section required.
       operations: base.workspaces[0]!.operations,
+      room: null,
     },
   };
 

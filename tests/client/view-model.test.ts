@@ -593,6 +593,9 @@ function overviewFixture(input: {
       mergeQueue: { depth: 0, queued: 0, running: 0 },
       notes: [],
     },
+    // UX-10 fixture-shape update: room summary required; null carries
+    // honest unavailability — these fixtures do not model room state.
+    room: null,
   });
   return {
     ok: true,
@@ -728,4 +731,100 @@ test("buildLifecycleTruth with absent or empty operations is honest null-state, 
   assert.equal(absent.verified, null);
   assert.equal(absent.accepted, false);
   assert.equal(absent.integrated, false);
+});
+
+// ---------------------------------------------------------------------------
+// SLP-UX-10: projection normalization, incident surfacing, badge truth
+// ---------------------------------------------------------------------------
+
+test("UX-10 normalizeRoomProjection surfaces incidents, seats, phase, and lastError from the wire projection", async () => {
+  const { normalizeRoomProjection } = await import("../../client/view-model.ts");
+  const result = normalizeRoomProjection({
+    projection: {
+      phase: "partial-failed",
+      seats: [
+        { seatId: "supervisor", role: "supervisor", status: "live", agentId: "a1" },
+        { seatId: "lead", role: "lead", status: "dead", agentId: "a2" },
+      ],
+      incidents: [
+        { id: "incident-1", kind: "seat-dead", seatId: "lead", detail: "seat lead agent died", at: "2026-01-01T00:01:00Z" },
+        { id: "incident-2", kind: "launch-failed", seatId: "lead", detail: "provider exploded", at: "2026-01-01T00:02:00Z" },
+      ],
+      lastError: "provider exploded",
+    },
+  });
+  assert.equal(result.recognized, true);
+  assert.equal(result.value.phase, "partial-failed");
+  assert.equal(result.value.seats.length, 2);
+  assert.equal(result.value.seats[1]?.status, "dead");
+  assert.equal(result.value.incidents.length, 2, "incidents recorded by room machinery reach the view model");
+  assert.equal(result.value.incidents[0]?.kind, "seat-dead");
+  assert.equal(result.value.incidents[1]?.detail, "provider exploded");
+  assert.equal(result.value.lastError, "provider exploded");
+});
+
+test("UX-10 normalizeRoomProjection is honest about absent rooms and malformed payloads", async () => {
+  const { normalizeRoomProjection } = await import("../../client/view-model.ts");
+  const absent = normalizeRoomProjection({ projection: { phase: "absent", seats: [], incidents: [], lastError: null } });
+  assert.equal(absent.recognized, true);
+  assert.equal(absent.value.phase, "absent");
+
+  const malformed = normalizeRoomProjection({ projection: "garbage" });
+  assert.equal(malformed.recognized, false, "malformed input never invents a phase");
+  const missing = normalizeRoomProjection({});
+  assert.equal(missing.recognized, false);
+});
+
+test("UX-10 workspaceRoomTruth distinguishes desk-only from room-running and never lies about unknown", async () => {
+  const { workspaceRoomTruth } = await import("../../client/view-model.ts");
+
+  const running = workspaceRoomTruth({ enabled: true, room: { requested: true, phase: "running" } });
+  assert.equal(running.roomExists, true);
+  assert.equal(running.phase, "running");
+  assert.equal(running.requested, true);
+
+  const deskOnly = workspaceRoomTruth({ enabled: true, room: { requested: false, phase: "absent" } });
+  assert.equal(deskOnly.roomExists, false, "absent room on a desk-only workspace is honest absence, not breakage");
+  assert.equal(deskOnly.requested, false);
+
+  const degraded = workspaceRoomTruth({ enabled: true, room: { requested: true, phase: "partial-failed" } });
+  assert.equal(degraded.roomExists, true, "a degraded room still exists — existence and health are separate truths");
+  assert.equal(degraded.phase, "partial-failed");
+
+  const unknown = workspaceRoomTruth({ enabled: true, room: null });
+  assert.equal(unknown.roomExists, null, "null room summary means unknown — never false absence, never false presence");
+  assert.equal(unknown.phase, null);
+
+  const missingRequested = workspaceRoomTruth({ enabled: true, room: { requested: true, phase: "absent" } });
+  assert.equal(missingRequested.requested, true, "a requested-but-absent room keeps the request truth visible");
+  assert.equal(missingRequested.roomExists, false);
+});
+
+test("UX-10 countExistingRooms counts only evidenced rooms, never desks or unknowns", async () => {
+  const { countExistingRooms } = await import("../../client/view-model.ts");
+  const entries = [
+    { enabled: true, room: { requested: true, phase: "running" } },
+    { enabled: true, room: { requested: false, phase: "absent" } },
+    { enabled: true, room: { requested: true, phase: "partial-failed" } },
+    { enabled: true, room: null },
+    { enabled: false, room: { requested: true, phase: "running" } },
+  ];
+  assert.equal(countExistingRooms(entries), 2, "running + partial-failed count; desk-only, unknown, and disabled never do");
+});
+
+test("UX-10 render truth: every banner state maps to projection truth and retry renders only when genuinely reachable", async () => {
+  const { roomPhaseLabel, roomPhaseTone, roomRetryReachable } = await import("../../client/view-model.ts");
+  const phases = ["absent", "starting", "running", "partial-failed", "failed"] as const;
+  const labels = new Set(phases.map((phase) => roomPhaseLabel(phase)));
+  assert.equal(labels.size, phases.length, "every phase renders a distinct honest label — no collapsed states");
+  assert.equal(roomPhaseTone("running"), "success");
+  assert.equal(roomPhaseTone("failed"), "danger");
+  assert.equal(roomPhaseTone("partial-failed"), "warning");
+
+  assert.equal(roomRetryReachable("failed", true), true, "failed room retry is meaningful");
+  assert.equal(roomRetryReachable("partial-failed", true), true);
+  assert.equal(roomRetryReachable("absent", true), true, "requested-but-absent room can be started");
+  assert.equal(roomRetryReachable("absent", false), false, "an unrequested absent room has nothing to retry — decorative affordance forbidden");
+  assert.equal(roomRetryReachable("running", true), false, "a healthy room has no retry to offer");
+  assert.equal(roomRetryReachable("starting", true), false, "a starting room is already in motion");
 });

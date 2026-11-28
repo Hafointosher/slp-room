@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, type ComponentType } from "react";
+import { useCallback, useEffect, useMemo, useState, type ComponentType } from "react";
 import { Text, View } from "react-native";
 import { useRpc, useWorkspace, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import { describeRpcError, slpAttentionListRpc, slpMergeQueueStatusRpc, slpRoomStatusRpc, slpStatusRpc } from "./rpc.ts";
+import { describeRpcError, slpAttentionListRpc, slpMergeQueueStatusRpc, slpRoomStartRpc, slpRoomStatusRpc, slpStatusRpc } from "./rpc.ts";
 import { requestSlpRefresh, subscribeSlpRefresh } from "./refresh-bus.ts";
 import { useResource, type Resource } from "./use-resource.ts";
 import {
@@ -10,11 +10,16 @@ import {
   mergeRoomData,
   normalizeAttentionList,
   normalizeMergeQueueStatus,
+  normalizeRoomProjection,
   normalizeRoomStatusSeats,
   normalizeSlpStatus,
+  roomPhaseLabel,
+  roomPhaseTone,
+  roomRetryReachable,
   type AttentionItemView,
   type MergeQueueItemView,
   type Normalized,
+  type RoomProjectionView,
   type RoomStatusSeats,
   type SlpStatusView,
 } from "./view-model.ts";
@@ -113,9 +118,12 @@ export function RoomPanel({
     return { raw, normalized: normalizeMergeQueueStatus(raw) };
   }, [callMergeQueue, workspaceId]);
   const callRoomStatus = useRpc(slpRoomStatusRpc);
-  const loadRoomStatus = useCallback(async (): Promise<Loaded<RoomStatusSeats>> => {
+  const callRoomStart = useRpc(slpRoomStartRpc);
+  const loadRoomStatus = useCallback(async (): Promise<Loaded<RoomStatusSeats> & { projection: Normalized<RoomProjectionView> }> => {
     const raw = await callRoomStatus({ workspaceId });
-    return { raw, normalized: normalizeRoomStatusSeats(raw) };
+    // UX-10: projection normalization rides the same load — incidents and
+    // lifecycle phase reach the view model in one pass, never reconstructed.
+    return { raw, normalized: normalizeRoomStatusSeats(raw), projection: normalizeRoomProjection(raw) };
   }, [callRoomStatus, workspaceId]);
 
   // KI-04 freshness: panel resources self-revalidate on an interval while
@@ -131,6 +139,29 @@ export function RoomPanel({
     reloadMergeQueue();
     reloadRoomStatus();
   }, [reloadStatus, reloadAttention, reloadMergeQueue, reloadRoomStatus]);
+
+  // UX-10 retry: wired to the real slp_room_start mutation. Success and
+  // failure both surface honestly — a failed retry is truth, not silence.
+  const [retryState, setRetryState] = useState<{ pending: boolean; error: string | null; note: string | null }>({
+    pending: false,
+    error: null,
+    note: null,
+  });
+  const onRetryRoomStart = useCallback(async () => {
+    setRetryState({ pending: true, error: null, note: null });
+    try {
+      const result = await callRoomStart({ workspaceId });
+      const outcome = result as { status?: string; error?: string } | null;
+      if (outcome && typeof outcome === "object" && outcome.status === "error") {
+        setRetryState({ pending: false, error: outcome.error ?? "slp_room_start trả về lỗi không rõ", note: null });
+      } else {
+        setRetryState({ pending: false, error: null, note: "Đã gửi lệnh khởi động phòng — trạng thái đang làm mới." });
+      }
+    } catch (error) {
+      setRetryState({ pending: false, error: error instanceof Error ? error.message : String(error), note: null });
+    }
+    reloadRoomStatus();
+  }, [callRoomStart, workspaceId, reloadRoomStatus]);
 
   useEffect(
     () =>
@@ -164,6 +195,18 @@ export function RoomPanel({
     [status.data, attention.data, mergeQueue.data],
   );
 
+  // UX-10 banner truth: render only a recognized projection — an
+  // unrecognized wire shape degrades to data-quality notes, never to an
+  // invented phase. Retry renders only where genuinely reachable.
+  const projection =
+    roomStatus.data !== null && roomStatus.data !== undefined && roomStatus.data.projection.recognized
+      ? roomStatus.data.projection.value
+      : null;
+  // requested truth rides the slp_status wire (selectedWorkspace.room) —
+  // the workspace snapshot carries no metadata, and inventing absence is forbidden.
+  const roomRequested = status.data?.normalized.value.roomRequested === true;
+  const retryVisible = projection !== null && roomRetryReachable(projection.phase, roomRequested);
+
   return (
     <ScreenScroll styles={styles}>
       <Hero title="Phòng SLP" styles={styles}>
@@ -185,6 +228,44 @@ export function RoomPanel({
       <RpcFailure resource={status} method="slp_status" styles={styles} />
       <RpcFailure resource={attention} method="slp_attention_list" styles={styles} />
       <RpcFailure resource={mergeQueue} method="slp_merge_queue_status" styles={styles} />
+      <RpcFailure resource={roomStatus} method="slp_room_status" styles={styles} />
+      {projection !== null ? (
+        <Section
+          title="Vòng đời phòng"
+          description="Trạng thái suy ra từ room state thật — seat sống/chết và incident, không bao giờ từ metadata bật/tắt."
+          styles={styles}
+        >
+          <View style={styles.row}>
+            <StatusPill label={roomPhaseLabel(projection.phase)} tone={roomPhaseTone(projection.phase)} styles={styles} theme={theme} />
+            <Text style={styles.smallText}>
+              {`${projection.seats.filter((seat) => seat.status === "live").length}/${projection.seats.length} seat live`}
+              {projection.incidents.length > 0 ? ` · ${projection.incidents.length} incident` : ""}
+            </Text>
+            {retryVisible ? (
+              <ActionButton
+                label="Khởi động lại phòng"
+                kind="secondary"
+                onPress={() => void onRetryRoomStart()}
+                pending={retryState.pending}
+                styles={styles}
+                theme={theme}
+              />
+            ) : null}
+          </View>
+          {projection.lastError !== null ? (
+            <Text style={styles.mutedText}>{`Lỗi gần nhất: ${projection.lastError}`}</Text>
+          ) : null}
+          {projection.incidents.slice(-3).reverse().map((incident, index) => (
+            <Text key={`${incident.kind}-${index}`} style={styles.smallText}>
+              {`· [${incident.kind}] ${incident.detail}`}
+            </Text>
+          ))}
+          {retryState.error !== null ? (
+            <ErrorBox title="Khởi động lại phòng thất bại" message={retryState.error} styles={styles} />
+          ) : null}
+          {retryState.note !== null ? <Text style={styles.smallText}>{retryState.note}</Text> : null}
+        </Section>
+      ) : null}
       <DataQualityNotes issues={roomResult.issues} styles={styles} theme={theme} />
       <ActivationSummary activation={room.activation} onOpenActivation={openActivation} styles={styles} theme={theme} />
       <ProviderMatrix rows={room.providers} styles={styles} theme={theme} />
