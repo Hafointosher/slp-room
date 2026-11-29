@@ -3,6 +3,9 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+// Derived, never hardcoded: the provider count truth lives in shared/roles.ts (4 families × 5 roles).
+// Node >=24 strips types natively, so this plain .mjs driver can import the .ts source of truth.
+import { SLP_PROVIDER_IDS } from "../shared/roles.ts";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -72,11 +75,11 @@ try {
   report(repeated?.noop === true && (repeated?.changedProviderIds?.length ?? -1) === 0, "repeat-apply-noop");
 
   const targetCount = planProbe.result?.plan?.targetProviderIds?.length ?? 0;
-  report(targetCount === 16, "exactly-16-providers", `${targetCount} targets`);
+  report(targetCount === SLP_PROVIDER_IDS.length, `exactly-${SLP_PROVIDER_IDS.length}-providers`, `${targetCount} targets`);
 
   const verifyProbe = await rpcProbe(["--home", home, "--host", host, "--workspace", workspace, "--method", "slp_activation_plan"]);
   const verifySummary = verifyProbe.result?.status === "ok" ? verifyProbe.result.plan?.summary : null;
-  report((verifySummary?.unchanged ?? 0) === 16, "all-16-providers-converged", JSON.stringify(verifySummary ?? {}));
+  report((verifySummary?.unchanged ?? 0) === SLP_PROVIDER_IDS.length, `all-${SLP_PROVIDER_IDS.length}-providers-converged`, JSON.stringify(verifySummary ?? {}));
 } catch (error) {
   report(false, "acceptance-run", error instanceof Error ? error.message.slice(0, 400) : String(error));
 } finally {

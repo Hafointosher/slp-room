@@ -28,7 +28,7 @@ Sau khi đã cài, mọi thay đổi code được áp dụng bằng `paseo plug
 
 Activation là một state machine ba bước qua RPC `slp_activation_plan` và `slp_activation_apply`, hoặc màn hình "Kích hoạt SLP" trong app:
 
-1. **Plan** là read-only. Server đọc Paseo config hiện tại, tính diff cho 16 provider `slp-*`, liệt kê conflict, reset cần thiết, home sẽ tạo, và trả về `planHash` — sha256 của canonical mutation set cho tổ hợp consent toggles hiện tại.
+1. **Plan** là read-only. Server đọc Paseo config hiện tại, tính diff cho 20 provider `slp-*` (4 families × 5 roles), liệt kê conflict, reset cần thiết, home sẽ tạo, và trả về `planHash` — sha256 của canonical mutation set cho tổ hợp consent toggles hiện tại.
 2. **Review** là trách nhiệm của operator. Màn hình activation hiển thị diff, các toggle consent cho từng nhóm mutation, và plan hash rút gọn.
 3. **Apply** yêu cầu `reviewedPlanHash` của đúng plan đã review. Server tính lại mutation set từ config hiện tại và từ chối với `plan-drift` nếu không còn khớp.
 
@@ -38,8 +38,8 @@ Ba toggle độc lập, server enforce từng cái:
 
 | Toggle | Mutation được phép |
 | --- | --- |
-| `writeRoutingConfig` | Patch 16 provider `slp-*` (và base codex/claude nếu chọn) vào Paseo config qua daemon config API |
-| `createHomes` | Tạo 16 thư mục provider home rỗng dưới `.paseo-slp/provider-homes` |
+| `writeRoutingConfig` | Patch 20 provider `slp-*` (và base codex/claude nếu chọn) vào Paseo config qua daemon config API |
+| `createHomes` | Tạo 20 thư mục provider home rỗng dưới `.paseo-slp/provider-homes` |
 | `enableProviders` | Bật base provider `codex` và `claude` (các slp-codex/slp-claude extend từ chúng) |
 
 `copyAuth` không tồn tại như một khả năng. Nếu truyền `copyAuth: true`, server từ chối ngay.

@@ -8,6 +8,8 @@ import {
   slpWorkspaceEnableRpc,
 } from "./rpc.ts";
 import { useResource } from "./use-resource.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { SLP_PROVIDER_IDS } from "../shared/roles.ts";
 import {
   formatDateTime,
   normalizeActivationPlan,
@@ -188,6 +190,12 @@ function ActivationWorkspaceScreen({
         Review plan trước, xác nhận explicit, rồi mới áp dụng. RPC apply hiện tại là one-shot theo plan server trả về;
         nếu plan có mutation không chấp nhận được thì không apply. Plugin không copy credential mặc định và không hiển thị secret.
       </Text>
+      <WarningBox
+        title="Phạm vi daemon-wide"
+        message="Activation patch provider config của cả Paseo daemon qua daemon config API — hiệu lực áp dụng cho mọi workspace trên daemon này, không riêng workspace đang mở. Provider homes cũng được tạo dưới user profile, dùng chung cho mọi workspace. Workspace hiện tại chỉ là ngữ cảnh mở màn hình này; không có mutation nào của activation là workspace-local."
+        styles={styles}
+        theme={theme}
+      />
       {plan.status === "loading" && plan.data === null ? <LoadingState label="Đang probe activation plan…" styles={styles} /> : null}
       {plan.error ? (
         (() => {
@@ -223,7 +231,7 @@ function ActivationWorkspaceScreen({
       >
         <ConsentToggle
           label="Ghi routing config vào Paseo"
-          detail="Patch 16 provider slp-* vào Paseo config qua daemon config API. Không ghi file nào ngoài config qua API."
+          detail={`Patch ${SLP_PROVIDER_IDS.length} provider slp-* vào Paseo config qua daemon config API. Không ghi file nào ngoài config qua API.`}
           value={consentToggles.writeRoutingConfig}
           onChange={(value) => setConsentToggles((current) => ({ ...current, writeRoutingConfig: value }))}
           styles={styles}
@@ -231,7 +239,7 @@ function ActivationWorkspaceScreen({
         />
         <ConsentToggle
           label="Tạo provider home cô lập"
-          detail="Tạo 16 thư mục home rỗng dưới .paseo-slp/provider-homes. Credential không bao giờ được copy; mỗi role đăng nhập riêng."
+          detail={`Tạo ${SLP_PROVIDER_IDS.length} thư mục home rỗng dưới .paseo-slp/provider-homes. Credential không bao giờ được copy; mỗi role đăng nhập riêng.`}
           value={consentToggles.createHomes}
           onChange={(value) => setConsentToggles((current) => ({ ...current, createHomes: value }))}
           styles={styles}

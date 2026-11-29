@@ -46,21 +46,37 @@ test("index.server.ts is a directory-plugin server contribution registering hook
   ]) {
     assert.equal((hooks.get(hook) ?? []).length, 1, hook);
   }
-  assert.deepEqual(rpcs, [
-    "slp_ping",
-    "slp_status",
-    "slp_workspace_enable",
-    "slp_workspace_disable",
-    "slp_activation_plan",
-    "slp_activation_apply",
-    "slp_attention_list",
-    "slp_room_start",
-    "slp_room_status",
-    "slp_merge_queue_status",
-    "slp_merge_gate_run",
-    "slp_seat_replace",
-    "slp_operator_attest_integration",
-  ]);
+  // KI-20: completeness pin — the SHOULD-set is every RPC contract definition exported
+  // from shared/rpc.ts, discovered structurally, never a hand-maintained count. Both
+  // directions are asserted without counts: a missing registration fails the forward
+  // direction; an extra registration (or a broken discovery filter, which would vacuously
+  // pass forward-only) fails the reverse. Count-based pinning is subsumed and retired.
+  const rpcModule = await import("../../shared/rpc.ts");
+  // Structural discovery honestly requires unknown typing: the module exports a precise
+  // union of schemas and contracts, and the whole point is to discover contract-shaped
+  // exports without enumerating them by hand.
+  const contracts = Object.values(rpcModule as Record<string, unknown>).filter(
+    (value): value is { name: string; input: { safeParse: unknown }; output: { safeParse: unknown } } =>
+      value !== null &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      typeof (value as { name?: unknown }).name === "string" &&
+      (value as { name: string }).name.startsWith("slp_") &&
+      typeof (value as { input?: { safeParse?: unknown } }).input?.safeParse === "function" &&
+      typeof (value as { output?: { safeParse?: unknown } }).output?.safeParse === "function",
+  );
+  for (const contract of contracts) {
+    assert.ok(
+      rpcs.includes(contract.name),
+      `${contract.name} is exported from shared/rpc.ts but never registered in index.server.ts — a dead operator path (KI-16k/FIX-08 shape)`,
+    );
+  }
+  for (const name of rpcs) {
+    assert.ok(
+      contracts.some((contract) => contract.name === name),
+      `${name} is registered but no contract export was discovered for it — discovery vacuity or a contract defined outside shared/rpc.ts`,
+    );
+  }
   assert.equal(typeof cleanup, "function");
 
   await cleanup();

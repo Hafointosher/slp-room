@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { readLocalCredentialForTarget } from "./paseo-rpc-client.mjs";
+// Derived, never hardcoded: the provider count truth lives in shared/roles.ts (4 families × 5 roles).
+// Node >=24 strips types natively, so this plain .mjs driver can import the .ts source of truth.
+import { SLP_PROVIDER_IDS } from "../shared/roles.ts";
 
 function arg(name, fallback = undefined) {
   const index = process.argv.indexOf(`--${name}`);
@@ -52,7 +55,7 @@ try {
       `added=${summary.added ?? "?"} updated=${summary.updated ?? "?"} unchanged=${summary.unchanged ?? "?"} conflicts=${summary.conflicts ?? "?"}`,
     );
     const targets = Array.isArray(plan.targetProviderIds) ? plan.targetProviderIds.length : 0;
-    report(targets === 16, "plan covers exactly 16 slp providers", `${targets} targets`);
+    report(targets === SLP_PROVIDER_IDS.length, `plan covers exactly ${SLP_PROVIDER_IDS.length} slp providers`, `${targets} targets`);
   }
 
   const clientSdk = await import("@getpaseo/client");
