@@ -237,6 +237,12 @@ export interface ReconcileDigestPermissionCount {
   readonly count: number | null;
 }
 
+export interface ReconcileDigestExpectationCounts {
+  readonly admitted: number | null;
+  readonly escalated: number | null;
+  readonly pickedUp: number | null;
+}
+
 export interface ReconcileDigest {
   readonly status: "ok" | "absent" | "unavailable";
   readonly incidents: readonly ReconcileDigestIncident[];
@@ -244,6 +250,7 @@ export interface ReconcileDigest {
   readonly assignments: readonly ReconcileDigestAssignment[];
   readonly mergeQueue: readonly ReconcileDigestMergeItem[];
   readonly pendingPermissions: readonly ReconcileDigestPermissionCount[];
+  readonly dispatchExpectations: ReconcileDigestExpectationCounts;
   readonly notes: readonly string[];
 }
 
@@ -291,10 +298,25 @@ interface ReconcilePermissionInput {
   readonly permissionNotes?: readonly string[];
 }
 
+// WS4-02b: open dispatch expectations surface as per-state-class scalar
+// counts, mirroring the permission-count pattern exactly. The probe is
+// independent of desk state, so the input rides all three digest kinds;
+// null is the honest unavailable marker and is never rewritten to zero.
+export interface ReconcileExpectationSource {
+  readonly admitted: number;
+  readonly escalated: number;
+  readonly pickedUp: number;
+}
+
+interface ReconcileExpectationInput {
+  readonly expectationCounts?: ReconcileExpectationSource | null;
+  readonly expectationNotes?: readonly string[];
+}
+
 export type ReconcileDigestInput =
-  | ({ readonly kind: "snapshot"; readonly incidents: readonly ReconcileIncidentSource[]; readonly capabilityGaps: readonly ReconcileGapSource[]; readonly assignments?: readonly ReconcileAssignmentSource[]; readonly mergeQueue?: readonly ReconcileMergeItemSource[] } & ReconcilePermissionInput)
-  | ({ readonly kind: "absent" } & ReconcilePermissionInput)
-  | ({ readonly kind: "unavailable"; readonly error: string } & ReconcilePermissionInput);
+  | ({ readonly kind: "snapshot"; readonly incidents: readonly ReconcileIncidentSource[]; readonly capabilityGaps: readonly ReconcileGapSource[]; readonly assignments?: readonly ReconcileAssignmentSource[]; readonly mergeQueue?: readonly ReconcileMergeItemSource[] } & ReconcilePermissionInput & ReconcileExpectationInput)
+  | ({ readonly kind: "absent" } & ReconcilePermissionInput & ReconcileExpectationInput)
+  | ({ readonly kind: "unavailable"; readonly error: string } & ReconcilePermissionInput & ReconcileExpectationInput);
 
 const RECONCILE_INCIDENTS_MAX = 32;
 const RECONCILE_GAPS_MAX = 32;
@@ -346,16 +368,42 @@ function permissionSlice(input: ReconcileDigestInput, notes: string[]): readonly
   return sorted.slice(0, RECONCILE_PERMISSIONS_MAX);
 }
 
+// Scalar counts need no truncation bound: the three state classes are a
+// fixed closed shape, so the counts are bounded by construction. Every
+// non-truthful input degrades to explicit nulls with an explanatory note -
+// zero is a genuine observation and is never invented. Terminal states
+// (completed, expired-unknown) carry no open-work signal and are excluded
+// by the probe, not here.
+function expectationSlice(input: ReconcileDigestInput, notes: string[]): ReconcileDigestExpectationCounts {
+  for (const note of input.expectationNotes ?? []) {
+    notes.push(clampNote(note));
+  }
+  const counts = input.expectationCounts;
+  if (counts === undefined) {
+    notes.push(clampNote("dispatch expectation counts were not probed for this digest; null is explicit unavailability, never an invented zero"));
+    return { admitted: null, escalated: null, pickedUp: null };
+  }
+  if (counts === null) {
+    if ((input.expectationNotes ?? []).length === 0) {
+      notes.push(clampNote("dispatch expectation counts are unavailable; null is explicit unavailability, never an invented zero"));
+    }
+    return { admitted: null, escalated: null, pickedUp: null };
+  }
+  return { admitted: counts.admitted, escalated: counts.escalated, pickedUp: counts.pickedUp };
+}
+
 export function buildReconcileDigest(input: ReconcileDigestInput): ReconcileDigest {
   if (input.kind === "absent") {
     const notes = ["no persistent desk exists for this workspace"];
     const pendingPermissions = permissionSlice(input, notes);
-    return { status: "absent", incidents: [], capabilityGaps: [], assignments: [], mergeQueue: [], pendingPermissions, notes };
+    const dispatchExpectations = expectationSlice(input, notes);
+    return { status: "absent", incidents: [], capabilityGaps: [], assignments: [], mergeQueue: [], pendingPermissions, dispatchExpectations, notes };
   }
   if (input.kind === "unavailable") {
     const notes = [clampNote(input.error)];
     const pendingPermissions = permissionSlice(input, notes);
-    return { status: "unavailable", incidents: [], capabilityGaps: [], assignments: [], mergeQueue: [], pendingPermissions, notes };
+    const dispatchExpectations = expectationSlice(input, notes);
+    return { status: "unavailable", incidents: [], capabilityGaps: [], assignments: [], mergeQueue: [], pendingPermissions, dispatchExpectations, notes };
   }
   const notes: string[] = [];
   const openIncidents = input.incidents
@@ -387,6 +435,7 @@ export function buildReconcileDigest(input: ReconcileDigestInput): ReconcileDige
     notes.push(`reconcile digest truncated: ${incompleteMergeItems.length - RECONCILE_MERGE_QUEUE_MAX} more incomplete merge-queue entries omitted`);
   }
   const pendingPermissions = permissionSlice(input, notes);
+  const dispatchExpectations = expectationSlice(input, notes);
   return {
     status: "ok",
     incidents: openIncidents.slice(0, RECONCILE_INCIDENTS_MAX),
@@ -394,6 +443,7 @@ export function buildReconcileDigest(input: ReconcileDigestInput): ReconcileDige
     assignments: liveAssignments.slice(0, RECONCILE_ASSIGNMENTS_MAX),
     mergeQueue: incompleteMergeItems.slice(0, RECONCILE_MERGE_QUEUE_MAX),
     pendingPermissions,
+    dispatchExpectations,
     notes,
   };
 }
@@ -469,7 +519,7 @@ function unavailableContinuity(note: string): ContinuityEcho {
 }
 
 function unavailableReconcile(note: string): ReconcileDigest {
-  return { status: "unavailable", incidents: [], capabilityGaps: [], assignments: [], mergeQueue: [], pendingPermissions: [], notes: [clampNote(note)] };
+  return { status: "unavailable", incidents: [], capabilityGaps: [], assignments: [], mergeQueue: [], pendingPermissions: [], dispatchExpectations: { admitted: null, escalated: null, pickedUp: null }, notes: [clampNote(note)] };
 }
 
 export function formatSweepRequest(batches: readonly CoalescedDoorbellBatch[], inputs?: SweepInputs): string {
@@ -487,6 +537,7 @@ export function formatSweepRequest(batches: readonly CoalescedDoorbellBatch[], i
       "- Resume from the continuity echo in the payload; it is your only durable memory across compaction. If continuity.status is not ok, say so in unknowns and never invent prior state.",
       "- Reconcile the open items in the payload reconcile digest against current evidence: an open item with no progress is an attention candidate; a resolved item still open is a hygiene signal.",
       "- The digest also carries non-terminal assignments, incomplete merge-queue entries and per-seat pending-permission counts: a stalled assignment, a stuck merge-queue entry or an unanswered permission count is an attention candidate. A null count is explicit unavailability, never zero - carry it into unknowns instead of treating it as clear.",
+      "- The digest carries open dispatch-expectation counts per state class (admitted, escalated, pickedUp): a stalled or growing count is a continuation-stall attention candidate. Null counts are explicit unavailability, never zero - carry them into unknowns instead of treating them as clear.",
       "- Set asOf on every attention item to the ISO timestamp of the newest primary evidence backing it, or null only when no timestamped evidence exists.",
       "- A fresh unresolved permission request is never urgent absent stall evidence; a keyword or doorbell alone is never a verdict.",
       "- Quote exact evidence, at most ten lines per quote, with canonical refs.",

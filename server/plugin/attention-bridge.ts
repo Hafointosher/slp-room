@@ -135,6 +135,13 @@ interface BridgeRoomEntry {
   // is documented residual risk, and restart survival is anchored in the
   // durable expectation states, not in these observations.
   pendingCompletions: CompletionObservation[];
+  // WS4-02b: cached urgency signals consumed by the heartbeat fallback
+  // evaluation, updated only where evidence actually flows - the dispatch
+  // expectation scan each pump and the sweep gather. A failed or absent
+  // read never rewrites the last-known cache: absence of evidence flow is
+  // not evidence of absence. Both start false before the first evidence.
+  urgencyExpectationOpen: boolean;
+  urgencyDeskWorkOpen: boolean;
 }
 
 const CONTROL_PLANE_ROLES = new Set(["watcher", "supervisor"]);
@@ -412,6 +419,46 @@ export class PluginAttentionBridge {
   }
 
   /**
+   * WS4-02b: probe the durable dispatch expectation store for open
+   * per-state-class scalar counts. Counts only - expectation text and
+   * payloads never enter the digest. An absent store is a truthful zero:
+   * no expectations exist. Every failure mode (corrupt/unreadable store,
+   * thrown read) yields explicit null counts plus a note; null is never
+   * rewritten to zero because zero is a genuine observation. Terminal
+   * states (completed, expired-unknown) carry no open-work signal and are
+   * never counted. Never throws.
+   */
+  private async probeExpectationCounts(
+    entry: BridgeRoomEntry,
+  ): Promise<{ counts: { admitted: number; escalated: number; pickedUp: number } | null; notes: string[] }> {
+    try {
+      const store = expectationStoreFor(path.join(this.deskRuntime.deskDirFor(entry.cwd), "dispatch-expectations.json"));
+      const read = await store.read();
+      if (read.kind === "absent") {
+        return { counts: { admitted: 0, escalated: 0, pickedUp: 0 }, notes: [] };
+      }
+      if (read.kind === "unavailable") {
+        return {
+          counts: null,
+          notes: [`dispatch expectation counts unavailable: ${read.error} - explicit null, never an invented zero`.slice(0, 256)],
+        };
+      }
+      const counts = { admitted: 0, escalated: 0, pickedUp: 0 };
+      for (const expectation of read.expectations) {
+        if (expectation.state === "admitted") counts.admitted += 1;
+        else if (expectation.state === "escalated") counts.escalated += 1;
+        else if (expectation.state === "picked-up") counts.pickedUp += 1;
+      }
+      return { counts, notes: [] };
+    } catch (error) {
+      return {
+        counts: null,
+        notes: [`dispatch expectation counts probe failed: ${error instanceof Error ? error.message : String(error)} - explicit null, never an invented zero`.slice(0, 256)],
+      };
+    }
+  }
+
+  /**
    * Gather the durable inputs for one sweep: the continuity echo from the
    * state file and the reconcile digest from desk-durable open items. The
    * desk read mirrors the DeskRuntime.status guard - events/ledger existence
@@ -435,6 +482,7 @@ export class PluginAttentionBridge {
     }
 
     const permissions = await this.probePermissionCounts(room, paseo);
+    const expectations = await this.probeExpectationCounts(entry);
 
     const deskDir = this.deskRuntime.deskDirFor(entry.cwd);
     let persistentDeskExists = false;
@@ -451,7 +499,7 @@ export class PluginAttentionBridge {
     }
     let reconcile: ReconcileDigest;
     if (!persistentDeskExists) {
-      reconcile = buildReconcileDigest({ kind: "absent", pendingPermissions: permissions.entries, permissionNotes: permissions.notes });
+      reconcile = buildReconcileDigest({ kind: "absent", pendingPermissions: permissions.entries, permissionNotes: permissions.notes, expectationCounts: expectations.counts, expectationNotes: expectations.notes });
     } else {
       try {
         const store = await this.deskRuntime.open(entry.cwd);
@@ -475,10 +523,23 @@ export class PluginAttentionBridge {
           })),
           pendingPermissions: permissions.entries,
           permissionNotes: permissions.notes,
+          expectationCounts: expectations.counts,
+          expectationNotes: expectations.notes,
         });
       } catch (error) {
-        reconcile = buildReconcileDigest({ kind: "unavailable", error: error instanceof Error ? error.message : String(error), pendingPermissions: permissions.entries, permissionNotes: permissions.notes });
+        reconcile = buildReconcileDigest({ kind: "unavailable", error: error instanceof Error ? error.message : String(error), pendingPermissions: permissions.entries, permissionNotes: permissions.notes, expectationCounts: expectations.counts, expectationNotes: expectations.notes });
       }
+    }
+    // WS4-02b: the digest content is this pump's desk-work evidence.
+    // Non-terminal assignments or incomplete merge entries mean open work;
+    // an absent desk truthfully means none; an unavailable desk is no
+    // evidence flow, so the last-known cache stands. Incidents and
+    // capability gaps are deliberately excluded - they are attention
+    // records, not work items.
+    if (reconcile.status === "ok") {
+      entry.urgencyDeskWorkOpen = reconcile.assignments.length > 0 || reconcile.mergeQueue.length > 0;
+    } else if (reconcile.status === "absent") {
+      entry.urgencyDeskWorkOpen = false;
     }
     return { continuity, reconcile };
   }
@@ -528,21 +589,26 @@ export class PluginAttentionBridge {
 
   /**
    * Heartbeat fallback evaluation inside the existing pump - no new
-   * timers. The primitive is pure; the bridge owns the two mutable
-   * signals. A room is active when non-heartbeat activity has been seen
-   * since the most recent heartbeat fired (or ever, before the first
-   * one): continuous work never fires because the activity reference
-   * keeps the measurement fresh, and once work stops the active cadence
-   * produces exactly one fast fallback sweep before the room settles
-   * into the idle cadence. Firing stamps the heartbeat reference and
-   * enqueues a heartbeat doorbell whose detail carries the decision
-   * reason verbatim, so the watcher can tell a fallback sweep from
-   * event-driven ones.
+   * timers. The primitive is pure; the bridge owns the mutable signals.
+   * A room is active when non-heartbeat activity has been seen since the
+   * most recent heartbeat fired (or ever, before the first one), OR when
+   * a cached urgency signal says open work exists: unresolved dispatch
+   * expectations in the admitted/escalated classes, or non-terminal desk
+   * work. Urgency is inclusion-only - activity-only rooms are never
+   * demoted. The cached signals lag the scan/gather evidence by at most
+   * one pump because evaluation runs first in pump order; that lag is
+   * bounded and documented. Firing stamps the heartbeat reference and
+   * enqueues a heartbeat doorbell whose detail names exactly which signal
+   * class or classes drove the active determination (activity,
+   * expectation-open, desk-work-open) ahead of the primitive's verbatim
+   * reason, so the watcher can tell urgency-driven fallback sweeps from
+   * activity-driven ones. An idle determination carries no driver label.
    */
   private evaluateHeartbeatForEntry(entry: BridgeRoomEntry): void {
     if (entry.workspaceId === null) return;
     const now = this.clock();
-    const active = entry.lastActivityAt !== null && (entry.lastHeartbeatAt === null || entry.lastActivityAt > entry.lastHeartbeatAt);
+    const activityActive = entry.lastActivityAt !== null && (entry.lastHeartbeatAt === null || entry.lastActivityAt > entry.lastHeartbeatAt);
+    const active = activityActive || entry.urgencyExpectationOpen || entry.urgencyDeskWorkOpen;
     const decision = evaluateHeartbeat({
       now,
       active,
@@ -551,10 +617,18 @@ export class PluginAttentionBridge {
     });
     if (!decision.due) return;
     entry.lastHeartbeatAt = now;
+    // The pure primitive cannot know which evidence class drove the
+    // active determination, so the bridge composes the driver label
+    // itself - exactly the true classes in one deterministic order.
+    const drivers: string[] = [];
+    if (activityActive) drivers.push("activity");
+    if (entry.urgencyExpectationOpen) drivers.push("expectation-open");
+    if (entry.urgencyDeskWorkOpen) drivers.push("desk-work-open");
+    const detail = active ? `active-signals: ${drivers.join("+")} | ${decision.reason}` : decision.reason;
     entry.service.enqueueDoorbell({
       event: "heartbeat",
       workspaceId: entry.workspaceId,
-      detail: decision.reason,
+      detail,
     });
   }
 
@@ -582,7 +656,11 @@ export class PluginAttentionBridge {
     if (entry.workspaceId === null) return;
     const store = expectationStoreFor(path.join(this.deskRuntime.deskDirFor(entry.cwd), "dispatch-expectations.json"));
     const read = await store.read();
-    if (read.kind === "absent") return;
+    if (read.kind === "absent") {
+      // Truthful closed urgency: an absent store means no expectations exist.
+      entry.urgencyExpectationOpen = false;
+      return;
+    }
     if (read.kind === "unavailable") {
       entry.service.enqueueDoorbell({
         event: "desk.blocker",
@@ -641,6 +719,14 @@ export class PluginAttentionBridge {
 
     const reread = await store.read();
     if (reread.kind !== "ok") return;
+    // WS4-02b: the post-scan reread is the freshest open-work evidence
+    // this pump. Admitted and escalated are exactly the urgency-driving
+    // classes - picked-up is verifiably in-flight work and terminal
+    // states carry no open signal. A failed reread is no evidence flow,
+    // so the last-known cache stands rather than inventing either answer.
+    entry.urgencyExpectationOpen = reread.expectations.some(
+      (expectation) => expectation.state === "admitted" || expectation.state === "escalated",
+    );
     for (const expectation of reread.expectations) {
       if (expectation.state !== "picked-up" || expectation.completionNotifiedAt !== null) continue;
       const match = entry.pendingCompletions.find((observation) => completionMatches(expectation, observation));
@@ -746,7 +832,7 @@ export class PluginAttentionBridge {
       resolveAgentId: (role) => (role === "watcher" ? seatCache.watcher : seatCache.supervisor),
     });
     const canonicalCwd = canonicalizePath(cwd);
-    const entry: BridgeRoomEntry = { cwd: canonicalCwd, service, seatCache, workspaceId, roomSeen: false, unroutableDoorbells: 0, continuityWriteError: null, lastActivityAt: null, lastHeartbeatAt: null, pendingCompletions: [] };
+    const entry: BridgeRoomEntry = { cwd: canonicalCwd, service, seatCache, workspaceId, roomSeen: false, unroutableDoorbells: 0, continuityWriteError: null, lastActivityAt: null, lastHeartbeatAt: null, pendingCompletions: [], urgencyExpectationOpen: false, urgencyDeskWorkOpen: false };
     this.rooms.set(key, entry);
     return entry;
   }

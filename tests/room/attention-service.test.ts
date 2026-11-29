@@ -522,6 +522,11 @@ test("buildReconcileDigest keeps only open and acknowledged items, sorted, with 
       { id: "gap-a", status: "acknowledged", capability: "watcher seat" },
       { id: "gap-resolved", status: "resolved", capability: "old gap" },
     ],
+    // SLP-WS4-02b in-place update justification: an unprobed expectation input
+    // now degrades to explicit null counts plus an explanatory note. This pin's
+    // intent is field shape with empty notes, so the fixture probes truthfully;
+    // no assertion is weakened or removed.
+    expectationCounts: { admitted: 0, escalated: 0, pickedUp: 0 },
   } as never);
   assert.equal(digest.status, "ok");
   assert.deepEqual(
@@ -729,4 +734,63 @@ test("WS4-01: sweep instructions name assignments, merge-queue entries and permi
   assert.match(text, /merge[- ]queue/i, "instructions cover incomplete merge-queue entries");
   assert.match(text, /permission/i, "instructions cover pending-permission counts");
   assertInstructionsAscii(text, "sweep instructions stay ASCII");
+});
+
+
+// ---------------------------------------------------------------------------
+// SLP-WS4-02b: reconcile digest dispatch-expectation counts - scalar, bounded,
+// explicit null plus notes on every failure mode, never invented zeroes
+// ---------------------------------------------------------------------------
+
+test("WS4-02b: digest carries exact per-state-class dispatch expectation counts as scalars only", () => {
+  const digest = buildReconcileDigest({
+    kind: "snapshot",
+    incidents: [],
+    capabilityGaps: [],
+    assignments: [],
+    mergeQueue: [],
+    pendingPermissions: [],
+    expectationCounts: { admitted: 2, escalated: 1, pickedUp: 3 },
+  } as never);
+  assert.equal(digest.status, "ok");
+  assert.deepEqual(digest.dispatchExpectations, { admitted: 2, escalated: 1, pickedUp: 3 }, "exact scalar counts per state class");
+  assert.deepEqual(Object.keys(digest.dispatchExpectations).sort(), ["admitted", "escalated", "pickedUp"], "count entries carry no text or payload keys");
+});
+
+test("WS4-02b: expectation read failure yields explicit null counts plus notes, never invented zeroes", () => {
+  const digest = buildReconcileDigest({
+    kind: "snapshot",
+    incidents: [],
+    capabilityGaps: [],
+    assignments: [],
+    mergeQueue: [],
+    pendingPermissions: [],
+    expectationCounts: null,
+    expectationNotes: ["dispatch expectation counts unavailable: store corrupt - explicit null, never an invented zero"],
+  } as never);
+  assert.equal(digest.status, "ok");
+  assert.deepEqual(digest.dispatchExpectations, { admitted: null, escalated: null, pickedUp: null }, "failure is explicit null, never zero");
+  assert.equal(digest.notes.some((note) => note.includes("never an invented zero")), true, "the failure note survives into the digest");
+});
+
+test("WS4-02b: absent and unavailable digest kinds still carry independently probed expectation counts", () => {
+  const absent = buildReconcileDigest({ kind: "absent", expectationCounts: { admitted: 1, escalated: 0, pickedUp: 0 } } as never);
+  assert.deepEqual(absent.dispatchExpectations, { admitted: 1, escalated: 0, pickedUp: 0 }, "truthful counts ride the absent shape - the probe is independent of desk state");
+  const unavailable = buildReconcileDigest({ kind: "unavailable", error: "ledger quarantined", expectationCounts: null, expectationNotes: ["store corrupt mid-read"] } as never);
+  assert.deepEqual(unavailable.dispatchExpectations, { admitted: null, escalated: null, pickedUp: null }, "null counts ride the unavailable shape");
+  assert.equal(unavailable.notes.some((note) => note.includes("store corrupt mid-read")), true, "probe notes survive the unavailable shape");
+});
+
+test("WS4-02b: an unprobed digest degrades to explicit null counts with an explanatory note, never silent zeroes", () => {
+  const digest = buildReconcileDigest({ kind: "snapshot", incidents: [], capabilityGaps: [], assignments: [], mergeQueue: [], pendingPermissions: [] } as never);
+  assert.deepEqual(digest.dispatchExpectations, { admitted: null, escalated: null, pickedUp: null }, "unprobed is explicit null - zero would be a genuine observation claim");
+  assert.equal(digest.notes.some((note) => /not probed/.test(note) && /never/.test(note)), true, "the unprobed note explains the nulls");
+});
+
+test("WS4-02b: sweep instructions teach expectation-count reconciliation honesty in exact ASCII", async () => {
+  const { formatSweepRequest } = await import("../../server/room/attention-service.ts");
+  const text = formatSweepRequest([], undefined);
+  assert.match(text, /dispatch-expectation counts per state class/, "instructions name the expectation counts");
+  assert.match(text, /[Nn]ull counts are explicit unavailability, never zero/, "instructions carry the null-is-never-zero doctrine");
+  assertInstructionsAscii(text, "sweep instructions");
 });

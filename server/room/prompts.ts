@@ -108,6 +108,23 @@ const ASYNC_MESSAGING_DOCTRINE = [
 ].join("\n");
 
 /**
+ * Dispatch migration hardening doctrine binding every role. The dispatch
+ * wrapper is the critical-dispatch path once the reloaded plugin is live;
+ * its honesty semantics are not negotiable: admission is never pickup,
+ * completion notices are control-plane observations, expired-unknown is
+ * terminal-unknown, and expectation state is never fabricated. ASCII-only:
+ * this text enters runtime contracts.
+ */
+const DISPATCH_MIGRATION_DOCTRINE = [
+  "Dispatch migration doctrine:",
+  "- Critical room dispatches go through slp_dispatch_send once the reloaded plugin is live. Direct send_agent_prompt remains the migration path for non-critical or pre-reload traffic.",
+  "- A dispatch send resolution is admission only: the wrapper never claims pickup. Verify pickup through evidence before acting on it.",
+  "- Room completion notices are control-plane observation notices, never recipient-authored replies; verify substantive results through the desk before acting on them.",
+  "- expired-unknown is terminal-unknown, never proof of loss. Never declare a dispatched message lost or dropped; escalate through the room instead.",
+  "- Seats never fabricate expectation state: when the evidence cannot be read, say unknown - never invent admission, pickup or completion.",
+].join("\n");
+
+/**
  * Compose the initial prompt for one seat. Deterministic: same inputs
  * produce byte-identical prompts, so seat launches are reproducible.
  */
@@ -120,6 +137,8 @@ export function buildRolePrompt(input: RolePromptInput): string {
     SHARED_BOUNDARIES,
     "",
     ASYNC_MESSAGING_DOCTRINE,
+    "",
+    DISPATCH_MIGRATION_DOCTRINE,
     "",
     "Room facts:",
     `- Room id: ${input.roomId}`,

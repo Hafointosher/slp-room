@@ -513,3 +513,23 @@ test("WS4-01: every role prompt carries the exact ASCII async messaging doctrine
     assert.match(prompt, /never end a turn without at least one continuation source/i, role + ": continuation source rule");
   }
 });
+
+
+// ---------------------------------------------------------------------------
+// SLP-WS4-02b: dispatch migration hardening doctrine is exact ASCII in every role
+// ---------------------------------------------------------------------------
+
+test("WS4-02b: every role prompt carries the exact ASCII dispatch migration doctrine", async () => {
+  const { buildRolePrompt } = await import("../../server/room/prompts.ts");
+  for (const role of ["supervisor", "lead", "watcher", "peer"] as const) {
+    const prompt = buildRolePrompt({ role, roomId: "room-1", workspaceId: "ws-1", cwd: "C:/x", providerFamily: "devin" });
+    assertAsciiOnly(prompt, role + " prompt");
+    assert.match(prompt, /slp_dispatch_send once the reloaded plugin is live/, role + ": critical dispatches through the wrapper once live");
+    assert.match(prompt, /send_agent_prompt remains the migration path for non-critical or pre-reload traffic/, role + ": direct send migration path");
+    assert.match(prompt, /admission only: the wrapper never claims pickup/, role + ": wrapper admission is never pickup");
+    assert.match(prompt, /control-plane observation notices, never recipient-authored replies/, role + ": completion notices are control-plane observations");
+    assert.match(prompt, /verify substantive results through the desk before acting/, role + ": verify through the desk");
+    assert.match(prompt, /expired-unknown is terminal-unknown, never proof of loss/, role + ": expired-unknown honesty");
+    assert.match(prompt, /never fabricate expectation state/, role + ": never fabricate expectation state");
+  }
+});
