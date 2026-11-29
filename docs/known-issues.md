@@ -12,6 +12,7 @@ Trạng thái: `open` | `in-progress` | `blocked-external` | `closed`
 - Working tree Windows là pure CRLF, git `core.autocrlf=true` normalize committed blobs sang LF. Snapshot digest theo working-tree bytes có nghĩa local trên máy này nhưng không portable qua line-ending conventions.
 - Đã accept như Windows-first v1 limitation (incident `incident-81899833-3394-4420-9933-f07ff614f717`).
 - Remediation (chưa schedule): quyết định canonical form cho digest (ví dụ normalize line endings trước khi hash, hoặc pin digest theo committed blob bytes) khi cần cross-machine evidence.
+- **Adjacent machinery note (registered 2026-11-29, UX-13 reopen evidence):** slp.snapshot.v1 has NO absence representation — exact-scope-set enforcement + resolveFile refusal means a scope containing a deleted file cannot be digested at all. Deletion-heavy tranches must re-pin to live paths and vouch deletions qua review evidence (porcelain + completeness pins + typecheck), as UX-13 did. Machinery v2 candidate: explicit absence entries in the digest input so deletions are digest-vouched not just review-vouched. Same digest-hygiene family; implement when the next deletion-heavy tranche justifies it.
 
 ### KI-07 — Permission lease/provenance design chưa làm (open)
 
