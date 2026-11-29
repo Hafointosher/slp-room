@@ -147,6 +147,46 @@ Multi-agent adversarial review (3 seats, pstack interrogate) của thesis Window
 
 - Seats spawn strictly serially (orchestrator.ts:268-271) each awaiting full ACP startup (process spawn + initialize handshake + session/new + config round-trips). Parallelization possible but SECONDARY to permission fix; must satisfy benchmark-checklist before/after evidence. Registered and parked.
 
+### KI-24 — Client truth-render false-green cluster (open — production lies the Human watches daily; UX-17 designated, evidence doc `.paseo-slp/bughunt-2026-11-29.md` section A)
+
+- **A1 CRITICAL:** `buildSeatExposure` never unwraps the `.agent` envelope (rpc-handlers.ts:455-475) — every seat renders green `0 chờ` even when permission-blocked; the exact invisibility behind the KI-21 production evidence. Test fixtures wrong-shaped (unwrapped) — wrong-fixture defect family instance. Surgical fix exists: agentRefetchResult semantics (room-runtime.ts:56-59) already in codebase.
+- **A2 CRITICAL-HIGH:** lifecycle phase is last-written state never re-validated; `liveness-check-failed` explicitly excluded from failure evidence — unknown-liveness rooms project green `running`; recovery trap hides retry precisely when agents die out-of-band. Room store header itself warns agent ids are never proof of liveness.
+- **A3 HIGH:** selected-workspace resolution failure renders ANOTHER workspace's truth in the panel (swallowed resolution + wrong-nesting matcher fallback to first registry entry).
+- **A4-A6:** capability-gap/acceptance sections structurally starved by contract (false-negative empty states); useResource starvation-cancel for RPCs over 15s; duplicate React keys, accepted-truth conflation, enablement/activation conflation. Detail in evidence doc.
+- **A7 negative results:** seat-replace wiring correct in tree; slp_room_status failure IS surfaced; status-store polling clean.
+
+### KI-25 — Desk storage deep-hardening cluster (open — program-level future tranches, evidence doc section B)
+
+- **B1 CRITICAL:** lock recovery validate-then-remove race permits two simultaneous writers (lock.ts:183-222); release deletes unproven locks (fail-open inverted). FIX-06 tail-revalidation is detection not mutual exclusion — two illegitimate holders can both validate seq N and append divergent N+1. Direction: OS-level mutex primitive; never release-delete unproven.
+- **B2 HIGH:** tail validation trusts claimed seq/hash without validating the final event itself — corruption preserving two fields passes; single-event-no-trailing-newline concatenation corruption. Fix: validate full final event, recompute hash, terminal newline, document mid-file blindness.
+- **B3 HIGH:** repair tail-truncate never verifies ledger head hash against proven prefix — compound corruption can destroy committed truth while reporting nothing lost.
+- **B4 HIGH:** attestation completes unrelated queue item (no assignment/candidate/revision match check); idempotency compare ignores evidence/timestamp fields + scan outside serialization.
+- **B5 HIGH-when-triggered:** NFC/lowercase canonicalization invents equivalences NTFS doesn't have — NFC/NFD sibling collapse writes wrong desk. Never Unicode-normalize for identity. Tests pin wrong model — defect-family instance.
+- **B6 lower + B7 negative results:** timestamp string-compare ordering, mutable snapshot leak, accepted-candidate staleness, atomic-write divergence, complexity notes. Known-solid: full-open event validation genuinely complete, crash-recovery correct, atomic-write sound — registered so solid machinery is KNOWN-solid not assumed.
+
+### KI-26 — Heartbeat machinery dead production code (open — the autonomy item transformed, evidence doc C2)
+
+- `server/attention/heartbeat.ts` implements evaluateHeartbeat but NOTHING in production wiring evaluates/enqueues heartbeats — tests compositional only. Additionally `create_schedule`/`create_heartbeat` absent from lead/supervisor allow-sets (catalog.ts:137-150) — provider policy would block seat-driven scheduling even if prompts mentioned it. The self-perpetuation item (see unprompted-continuation stall class) transforms from build-new to wire-existing plus policy admission — significantly cheaper than assessed.
+
+### KI-27 — Seat prompt contracts carry zero turn-end discipline (open — root cause of the stall class, evidence doc C1)
+
+- prompts.ts contracts contain no turn-end discipline anywhere: supervisor told to 'wait', watcher 'when asked', peer only to 'begin' (prompts.ts:19-25,84-92). The AGENTS.md continuation-source rule never propagated into seat contracts — explains why peer corrections needed explicit dispatch text rather than contract inheritance. Feeds UX-15 orientation tranche directly; contract patch belongs there or in a dedicated prompt-hardening pass.
+
+### KI-28 — Orchestration integrity cluster (open — partially scoped in UX-16, residuals here; evidence doc C7/C8/C9/C11/C12)
+
+- **C7:** launches non-transactional — create succeeds then store mutate fails or reload hits mid-create = untracked live agent, duplicate on retry; closeAll doesn't drain in-flight launches. (UX-16 item 4 covers the slp_peer_assign bind-ordering slice; the general transactional-launch problem is residual.)
+- **C8:** desk authority not bound to live incarnation — stale replaced agents retain full authority.
+- **C9:** same-cwd sibling workspaces conflate into cross-room contamination.
+- **C11/C12:** entryFor not concurrency-safe (no opening-promise cache); RoomStore single-open protection process-local only — cross-process room.json clobbering possible on reload overlap; serialized() hung-launcher blocks all mutations forever — no timeouts.
+
+### KI-29 — Attention pipeline erosion cluster (open — evidence doc C10)
+
+- Silence generates no doorbell (the absence-of-signal signal is invisible); transient room lookup errors PERMANENTLY drop events (attention-bridge.ts:354-397); desk doorbell kinds have no production producers; inbox jsonl unbounded; fingerprint state memory-only.
+
+### Named defect family — wrong-fixture/wrong-model pinning (registered 2026-11-29, 3+ instances)
+
+- Instances: (1) registration pin enshrined the missing-registration gap (KI-20 anatomy); (2) buildSeatExposure test fixtures return unwrapped shape while production wraps (A1); (3) paths.test.ts pins a canonicalization model NTFS doesn't have (B5). Pattern: tests green not because behavior is correct but because the fixture/model was wrong-shaped from the start — distinct from tautological tests (KI-16h family) in that the test IS meaningful but pins a false premise. Review consequence: fixture shape must be verified against production evidence, not just test logic.
+
 ### Process discipline extension — turn-end-without-terminal-artifact detection (ratified 2026-11-28, Lead dispatch loop)
 
 - **Tuition:** twice in one day (FIX-08 morning, UX-10 afternoon) a peer turn ended at a checkpoint with zero artifacts and the Lead read intent as motion — notification MISREADING not loss: the finished-event envelope itself was the turn-end evidence. Discipline addition binding: when ANY peer turn ends, check the desk for the terminal artifact the turn was supposed to produce (candidate/handoff/reopen). Absent = stall = immediate re-prompt, never standby. Peer-side binding correction: turns end only at evidence-chain completion, reopen submission, or explicit blockage.
