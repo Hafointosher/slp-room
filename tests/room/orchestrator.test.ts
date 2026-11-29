@@ -416,3 +416,81 @@ test("selected provider family override propagates to provider id and metadata",
   assert.equal(leadLaunch?.thinkingOption, "low");
   assert.equal(leadLaunch?.metadata["slp/providerFamily"], "claude");
 });
+
+// ---------------------------------------------------------------------------
+// SLP-UX-16: seat-lifecycle authority hardening
+// ---------------------------------------------------------------------------
+
+test("UX-16 replaceSeat refuses typed-distinct on UNKNOWN liveness — fail closed, never conflated with still-live", async (t) => {
+  const { orchestrator, liveness } = await setup(t);
+  const started = await orchestrator.startRoom(startInput);
+  const room = await orchestrator.getRoom(started.roomId);
+  const leadAgent = room?.seats["lead"]?.agentId;
+  assert.ok(leadAgent);
+  liveness.answers.set(leadAgent, "unknown");
+  await assert.rejects(
+    orchestrator.replaceSeat(started.roomId, "lead"),
+    (error) =>
+      error instanceof Error &&
+      "code" in error &&
+      (error as { code: string }).code === "SLP_ROOM_SEAT_LIVENESS_UNVERIFIED" &&
+      error.message.includes("verify daemon/agent state and retry") &&
+      error.message.includes("never death evidence"),
+    "unknown liveness refuses with its own typed code carrying the operator guidance — verify and retry, never implicit force",
+  );
+  liveness.answers.set(leadAgent, "alive");
+  await assert.rejects(
+    orchestrator.replaceSeat(started.roomId, "lead"),
+    (error) => error instanceof Error && "code" in error && (error as { code: string }).code === "SLP_ROOM_SEAT_STILL_LIVE",
+    "alive still refuses with the distinct still-live code — the two truths never collapse",
+  );
+});
+
+test("UX-16 replaceSeat PROCEEDS on positively-dead evidence — non-vacuous opposite direction", async (t) => {
+  const { orchestrator, liveness } = await setup(t);
+  const started = await orchestrator.startRoom(startInput);
+  const room = await orchestrator.getRoom(started.roomId);
+  const leadAgent = room?.seats["lead"]?.agentId;
+  assert.ok(leadAgent);
+  liveness.answers.set(leadAgent, "dead");
+  const result = await orchestrator.replaceSeat(started.roomId, "lead");
+  assert.equal(result.action, "replaced", "positive death evidence permits replacement");
+  assert.notEqual(result.agentId, leadAgent, "a genuinely new agent launches");
+});
+
+test("UX-16 launchPeer typed-refuses a dead-recorded lead even when actor.id matches its agentId", async (t) => {
+  const { orchestrator, liveness } = await setup(t);
+  const started = await orchestrator.startRoom(startInput);
+  const room = await orchestrator.getRoom(started.roomId);
+  const leadAgent = room?.seats["lead"]?.agentId;
+  assert.ok(leadAgent);
+  liveness.answers.set(leadAgent, "dead");
+  await orchestrator.startRoom(startInput);
+  const after = await orchestrator.getRoom(started.roomId);
+  assert.equal(after?.seats["lead"]?.status, "dead", "lead death is recorded");
+  await assert.rejects(
+    orchestrator.launchPeer(started.roomId, { id: leadAgent, role: "lead" }, { title: "peer" }),
+    (error) => error instanceof Error && "code" in error && (error as { code: string }).code === "SLP_ROOM_LEAD_SEAT_NOT_LIVE",
+    "identity match on a dead lead is not authority — typed distinctly",
+  );
+});
+
+test("UX-16 lead replacement reparents peer records and records the honest caveat incident", async (t) => {
+  const { orchestrator, liveness, launcher } = await setup(t);
+  const started = await orchestrator.startRoom(startInput);
+  const room = await orchestrator.getRoom(started.roomId);
+  const leadAgent = room?.seats["lead"]?.agentId;
+  assert.ok(leadAgent);
+  const peer = await orchestrator.launchPeer(started.roomId, { id: leadAgent, role: "lead" }, { title: "peer one" });
+  liveness.answers.set(leadAgent, "dead");
+  await orchestrator.replaceSeat(started.roomId, "lead");
+  const after = await orchestrator.getRoom(started.roomId);
+  const newLead = after?.seats["lead"]?.agentId;
+  assert.ok(newLead);
+  assert.notEqual(newLead, leadAgent);
+  assert.equal(after?.seats[peer.seatId]?.parentLeadAgentId, newLead, "peer record reparented to the new lead — routing never silently stranded");
+  const incident = after?.incidents.find((entry) => entry.kind === "lead-replaced-peers-reparented");
+  assert.ok(incident, "the reparenting is surfaced as an incident, never silent");
+  assert.ok(incident.detail.includes("host-parented"), "the immutable live-parent caveat rides the incident honestly");
+  assert.ok(launcher.requests.length > 0);
+});

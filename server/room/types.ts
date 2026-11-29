@@ -90,6 +90,10 @@ export const RoomIncidentKindSchema = z.enum([
   "launch-failed",
   "liveness-check-failed",
   "capability-gap",
+  // UX-16: lead replacement reparents peer records; the incident carries the
+  // honest caveat that live peers stay host-parented to the prior lead until
+  // their own relaunch — never silent, never misclassified as a capability gap.
+  "lead-replaced-peers-reparented",
 ]);
 export type RoomIncidentKind = z.infer<typeof RoomIncidentKindSchema>;
 

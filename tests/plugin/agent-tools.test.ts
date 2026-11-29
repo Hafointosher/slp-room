@@ -835,3 +835,37 @@ test("candidate registration artifact binding: sha256 claims verify against real
   );
   assert.equal(selfReport.isError, false, "sha256-less self-report stays accepted within the documented residual");
 });
+
+// ---------------------------------------------------------------------------
+// SLP-UX-16 revision: bind-failure compensation pin (verdict-89461914 answer)
+// ---------------------------------------------------------------------------
+
+test("UX-16 slp_peer_assign bind failure surfaces typed actionable error — never silent stranding, never false success", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const deskRuntime = new DeskRuntime({ clock: makeIsoClock(), idFactory: makeIdFactory() });
+  t.after(async () => deskRuntime.closeAll());
+  const launchedSeatId = "peer-seat-bindfail-1";
+  const roomRuntime = {
+    findRoomForWorkspace: async () => ({ roomId: "room-1" }),
+    launchPeer: async () => ({ seatId: launchedSeatId, role: "peer", action: "launched", agentId: "transient-agent-bindfail" }),
+  };
+  const tools = createSlpDeskTools({
+    deskRuntime,
+    roomRuntime: roomRuntime as never,
+    workspaceCwdForAgent: async (agent) => agent.cwd,
+  });
+  const lead = agentFor(cwd, "lead");
+  // A nonexistent assignment id makes the bind fail AFTER the launch succeeds —
+  // exactly the stranded-peer window the compensation exists for.
+  const result = await executeTool(tools, "slp_peer_assign", { roomId: "room-1", title: "bind failure probe", assignmentId: "assignment-nonexistent-000" }, lead);
+  const content = structured(result);
+  assert.equal(result.isError, true, "bind failure is never reported as success");
+  assert.equal(content.ok, false);
+  const error = content.error as Record<string, unknown>;
+  assert.equal(error.code, "SLP_PEER_ASSIGN_BIND_FAILED", "the compensation carries its exact typed code");
+  const message = String(error.message ?? "");
+  assert.ok(message.includes("transient-agent-bindfail"), "the launched peer agentId survives actionably in the error");
+  assert.ok(message.includes(launchedSeatId), "the peer seatId survives actionably");
+  assert.ok(message.includes("room-1"), "the roomId survives actionably");
+  assert.ok(message.includes("rebind"), "operator guidance rides the error — recovery is named, not abandoned");
+});

@@ -262,10 +262,22 @@ export function createSlpDeskTools(options: SlpDeskToolsOptions): AgentToolDefin
           });
           let assignment = null;
           if (input.assignmentId !== undefined) {
-            assignment = await (await store(prepared.cwd)).updateAssignment(prepared.trusted.actor, input.assignmentId, {
-              owner: { agentId: peer.seatId, role: "peer" },
-              status: "in_progress",
-            });
+            // UX-16: bind-first is semantically impossible — the owner binding
+            // references the launch-created seat identity. So the honest shape
+            // is compensation: a bind failure must never strand silently. The
+            // peer stays room-tracked, and the typed error carries the exact
+            // actionable identity the Lead needs to rebind or recover.
+            try {
+              assignment = await (await store(prepared.cwd)).updateAssignment(prepared.trusted.actor, input.assignmentId, {
+                owner: { agentId: peer.seatId, role: "peer" },
+                status: "in_progress",
+              });
+            } catch (bindError) {
+              throw new ToolAuthorizationError(
+                "SLP_PEER_ASSIGN_BIND_FAILED",
+                `peer launched and room-tracked but assignment bind failed — peer agentId ${String(peer.agentId)}, seatId ${String(peer.seatId)}, roomId ${roomId}: rebind the assignment to this seat or replace the seat; cause: ${bindError instanceof Error ? bindError.message : String(bindError)}`,
+              );
+            }
           }
           return ok({ peer, assignment, roomId, actor: prepared.trusted.actor, actorTrust: prepared.trusted.trust }, `Peer ${peer.agentId} launched.`);
         } catch (error) {

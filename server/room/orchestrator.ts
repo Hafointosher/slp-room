@@ -191,7 +191,7 @@ export class RoomOrchestrator {
     return request;
   }
 
-  private async recordIncident(roomId: string, kind: "seat-dead" | "launch-failed" | "liveness-check-failed" | "capability-gap", seatId: string | null, detail: string): Promise<void> {
+  private async recordIncident(roomId: string, kind: "seat-dead" | "launch-failed" | "liveness-check-failed" | "capability-gap" | "lead-replaced-peers-reparented", seatId: string | null, detail: string): Promise<void> {
     await this.store.mutateRoom(roomId, (room) => {
       if (hasIncident(room, kind, seatId, detail)) {
         return room;
@@ -402,6 +402,18 @@ export class RoomOrchestrator {
             agentId: seat.agentId,
           });
         }
+        // UX-16 fail-closed: unknown liveness is not death evidence. Replacing
+        // on unknown risks two live incarnations of one seat — the exact
+        // duplication hazard the still-live refusal exists against. Only
+        // positively-dead evidence permits replacement, and unknown is typed
+        // distinctly so the operator sees unverifiable, never conflated.
+        if (answer === "unknown") {
+          throw new RoomError(RoomErrorCodes.SEAT_LIVENESS_UNVERIFIED, "refusing to replace a seat whose liveness cannot be verified — unknown is never death evidence and never implicit force; verify daemon/agent state and retry the replacement once the check can complete", {
+            roomId,
+            seatId,
+            agentId: seat.agentId,
+          });
+        }
       }
       const priorAgentIds = seat.agentId !== null ? [...seat.priorAgentIds, seat.agentId] : [...seat.priorAgentIds];
       const now = this.clock();
@@ -435,6 +447,32 @@ export class RoomOrchestrator {
       if (outcome.action !== "launched" || outcome.agentId === null) {
         throw new RoomError(RoomErrorCodes.WRITE_FAILED, "replacement launch failed; incident recorded", { roomId, seatId });
       }
+      // UX-16: replacing the LEAD must not silently strand peer routing. Peer
+      // records carry parentLeadAgentId, which drives every future launch —
+      // reparent them to the new lead incarnation. The honest caveat: host
+      // parenting is immutable for already-live peers; they stay parented to
+      // the prior (dead) lead agent until their own relaunch, and the incident
+      // says exactly that rather than misclassifying or hiding it.
+      if (seat.role === "lead") {
+        const reparentedAt = this.clock();
+        await this.store.mutateRoom(roomId, (current) => {
+          const seats: typeof current.seats = { ...current.seats };
+          let changed = false;
+          for (const [id, peerSeat] of Object.entries(current.seats)) {
+            if (peerSeat.role === "peer" && peerSeat.parentLeadAgentId !== outcome.agentId) {
+              seats[id] = { ...peerSeat, parentLeadAgentId: outcome.agentId, updatedAt: reparentedAt };
+              changed = true;
+            }
+          }
+          return changed ? { ...current, seats, updatedAt: reparentedAt } : current;
+        });
+        await this.recordIncident(
+          roomId,
+          "lead-replaced-peers-reparented",
+          seatId,
+          `lead seat replaced with agent ${outcome.agentId}; peer records reparented for future launches — live peers remain host-parented to the prior lead agent until their own relaunch`,
+        );
+      }
       return { seatId, role: seat.role, action: "replaced", agentId: outcome.agentId };
     });
   }
@@ -459,6 +497,17 @@ export class RoomOrchestrator {
           actorId: actor.id,
           actorRole: actor.role,
           roomId,
+        });
+      }
+      // UX-16: identity match is not enough — a dead-recorded lead seat whose
+      // agentId still matches the actor must not spawn peers. Peer authority
+      // derives from a LIVE lead incarnation; typed distinctly from the
+      // not-the-lead refusal because recovery, not impersonation, is the answer.
+      if (leadSeat !== undefined && leadSeat.status !== "live") {
+        throw new RoomError(RoomErrorCodes.LEAD_SEAT_NOT_LIVE, "the lead seat is not live — replace the dead lead before creating peers", {
+          actorId: actor.id,
+          roomId,
+          leadStatus: leadSeat.status,
         });
       }
       const seatId = this.idFactory("peer-seat");
