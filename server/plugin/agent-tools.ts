@@ -8,6 +8,8 @@ import { z } from "zod";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import {
   AssignmentCreateInputSchema,
+  AssignmentGetInputSchema,
+  AssignmentListInputSchema,
   AssignmentUpdateInputSchema,
   CandidateRegisterInputSchema,
   CapabilityGapInputSchema,
@@ -18,9 +20,11 @@ import {
   IntegrationEnqueueInputSchema,
   ReviewSubmitInputSchema,
   VerdictRecordInputSchema,
+  type Assignment,
+  type AssignmentSummary,
 } from "../../shared/desk-schema.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { isDeskError } from "../desk/index.ts";
+import { DeskError, DeskErrorCodes, isDeskError } from "../desk/index.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { deriveDeskActor, type TrustedSlpActor } from "./actors.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
@@ -121,6 +125,23 @@ async function verifyEvidenceArtifactBinding(input: { worktree: string; evidence
   }
 }
 
+// CW-01: the summary projection is constructed key-by-key — exactly the nine
+// contract keys, never a spread-then-delete that could silently leak future
+// full-object fields into the control-plane projection.
+function assignmentSummary(assignment: Assignment): AssignmentSummary {
+  return {
+    id: assignment.id,
+    title: assignment.title,
+    status: assignment.status,
+    revision: assignment.revision,
+    candidateRev: assignment.candidateRev,
+    owner: assignment.owner,
+    dependencies: assignment.dependencies,
+    createdAt: assignment.createdAt,
+    updatedAt: assignment.updatedAt,
+  };
+}
+
 function requireTrustedRole(trusted: TrustedSlpActor, role: "lead" | "peer" | "reviewer", code: string): void {
   if (trusted.trust !== "slp-metadata" || trusted.actor.role !== role) {
     throw new ToolAuthorizationError(code, `only a trusted ${role} actor may perform this mutation`);
@@ -182,14 +203,34 @@ export function createSlpDeskTools(options: SlpDeskToolsOptions): AgentToolDefin
     defineAgentTool({
       name: "slp_assignment_list",
       title: "List SLP assignments",
-      description: "List durable SLP assignments for the current workspace.",
-      input: EmptyInputSchema,
-      async execute(_input, context) {
+      description: "List durable SLP assignments for the current workspace. Defaults to the full projection; the optional summary projection returns exactly the nine control-plane keys per assignment.",
+      input: AssignmentListInputSchema,
+      async execute(input, context) {
         try {
           const prepared = await prepare(context);
           const snapshot = await (await store(prepared.cwd)).getSnapshot();
           const assignments = Object.values(snapshot.assignments).sort((left, right) => left.createdAt.localeCompare(right.createdAt));
-          return ok({ assignments, actor: prepared.trusted.actor, actorTrust: prepared.trusted.trust }, `Listed ${assignments.length} assignments.`);
+          const projected = input.projection === "summary" ? assignments.map(assignmentSummary) : assignments;
+          return ok({ assignments: projected, actor: prepared.trusted.actor, actorTrust: prepared.trusted.trust }, `Listed ${projected.length} assignments.`);
+        } catch (error) {
+          return fail(error);
+        }
+      },
+    }),
+    defineAgentTool({
+      name: "slp_assignment_get",
+      title: "Get SLP assignment",
+      description: "Read one durable SLP assignment by exact id. Read-only: no desk mutation and no sequence advance. Unknown ids are typed-refused.",
+      input: AssignmentGetInputSchema,
+      async execute(input, context) {
+        try {
+          const prepared = await prepare(context);
+          const snapshot = await (await store(prepared.cwd)).getSnapshot();
+          const assignment = snapshot.assignments[input.assignmentId];
+          if (assignment === undefined) {
+            throw new DeskError(DeskErrorCodes.ASSIGNMENT_NOT_FOUND, "assignment does not exist", { assignmentId: input.assignmentId });
+          }
+          return ok({ assignment, actor: prepared.trusted.actor, actorTrust: prepared.trusted.trust }, `Assignment ${assignment.id} read.`);
         } catch (error) {
           return fail(error);
         }

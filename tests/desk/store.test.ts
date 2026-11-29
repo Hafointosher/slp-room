@@ -6,7 +6,7 @@ import test from "node:test";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { DeskError, DeskErrorCodes, DeskStore } from "../../server/desk/index.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { TEST_COMMIT_SHA, TEST_COMMIT_SHA_2, assignmentInput, deskDirFor, evidence, leadActor, makeClock, makeIdFactory, makeTempRepo, openTestStore, otherPeerActor, peerActor, reviewerActor, supervisorActor } from "./test-helpers.ts";
+import { TEST_COMMIT_SHA, TEST_COMMIT_SHA_2, assignmentInput, deskDirFor, evidence, leadActor, makeClock, makeIdFactory, makeTempRepo, openTestStore, otherPeerActor, peerActor, reviewerActor, seedAcceptedQueueItem, supervisorActor } from "./test-helpers.ts";
 
 async function assertDeskRejection(promise: Promise<unknown>, code: string): Promise<void> {
   await assert.rejects(promise, (error: unknown) => {
@@ -678,4 +678,137 @@ test("readEventLogTailTip correctness: empty, single-line, multi-line, giant-lin
   await writeFile(target, `${one}\nnot json at all\n`, "utf8");
   const bad = await readEventLogTailTip(target);
   assert.equal(bad.status, "unparseable");
+});
+
+// CW-01: integration-attempt timestamps are structurally truthful. Validation
+// uses the store clock — a fixed clock makes the exact recording instant
+// deterministic, so equality/past/future are pinned without wall-clock flakiness.
+test("integration-attempt future-dating is refused before append; equality, ordering and past reconstruction stay truthful", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const recordingNow = "2026-06-01T12:00:00.000Z";
+  const fixedClock = () => recordingNow;
+  const store = await DeskStore.open({ deskDir, clock: fixedClock, idFactory: makeIdFactory() });
+  t.after(async () => {
+    await store.close().catch(() => undefined);
+  });
+
+  const past = "2026-06-01T11:00:00.000Z";
+  const pastLater = "2026-06-01T11:30:00.000Z";
+  const future = "2026-06-01T13:00:00.000Z";
+  const futureLater = "2026-06-01T13:30:00.000Z";
+
+  // --- Rejection direction, all against the first item: nothing may land. ---
+  const first = await seedAcceptedQueueItem(store);
+  const sequenceAfterSeed = (await store.getSnapshot()).lastSequence;
+
+  // Running attempt with a future start — in-flight markers are not future truth.
+  await assertDeskRejection(
+    store.recordIntegrationAttempt(leadActor, {
+      queueItemId: first.queueItem.id,
+      status: "running",
+      gateEvidenceRefs: [evidence("gate", "gate")],
+      error: null,
+      startedAt: future,
+    }),
+    DeskErrorCodes.SCHEMA_VALIDATION_FAILED,
+  );
+
+  // Future-dated finishedAt on a terminal outcome.
+  await assertDeskRejection(
+    store.recordIntegrationAttempt(leadActor, {
+      queueItemId: first.queueItem.id,
+      status: "succeeded",
+      gateEvidenceRefs: [evidence("gate", "gate")],
+      error: null,
+      commitSha: TEST_COMMIT_SHA,
+      startedAt: past,
+      finishedAt: future,
+    }),
+    DeskErrorCodes.SCHEMA_VALIDATION_FAILED,
+  );
+
+  // Future-dated startedAt on a terminal outcome.
+  await assertDeskRejection(
+    store.recordIntegrationAttempt(leadActor, {
+      queueItemId: first.queueItem.id,
+      status: "succeeded",
+      gateEvidenceRefs: [evidence("gate", "gate")],
+      error: null,
+      commitSha: TEST_COMMIT_SHA,
+      startedAt: future,
+      finishedAt: futureLater,
+    }),
+    DeskErrorCodes.SCHEMA_VALIDATION_FAILED,
+  );
+
+  // finishedAt preceding startedAt remains invalid — both in the past, so the
+  // refusal is isolated to the ordering rule, never the future-dating rule.
+  await assertDeskRejection(
+    store.recordIntegrationAttempt(leadActor, {
+      queueItemId: first.queueItem.id,
+      status: "succeeded",
+      gateEvidenceRefs: [evidence("gate", "gate")],
+      error: null,
+      commitSha: TEST_COMMIT_SHA,
+      startedAt: pastLater,
+      finishedAt: past,
+    }),
+    DeskErrorCodes.SCHEMA_VALIDATION_FAILED,
+  );
+
+  // The rejections are total: no sequence advance, no attempt recorded.
+  assert.equal((await store.getSnapshot()).lastSequence, sequenceAfterSeed, "refused future-dated inputs must never append");
+  assert.equal((await store.getSnapshot()).mergeQueue[first.queueItem.id]?.attemptIds.length, 0, "no attempt may be recorded by a refusal");
+  assert.equal((await store.getSnapshot()).mergeQueue[first.queueItem.id]?.status, "queued");
+
+  // --- Equality direction: timestamps exactly at the recording instant are valid. ---
+  const second = await seedAcceptedQueueItem(store);
+  const running = await store.recordIntegrationAttempt(leadActor, {
+    queueItemId: second.queueItem.id,
+    status: "running",
+    gateEvidenceRefs: [evidence("gate", "gate")],
+    error: null,
+    startedAt: recordingNow,
+  });
+  assert.equal(running.startedAt, recordingNow, "equality with the recording time is witnessed truth, not future-dating");
+  assert.equal(running.finishedAt, null);
+
+  const completed = await store.recordIntegrationAttempt(leadActor, {
+    queueItemId: second.queueItem.id,
+    status: "succeeded",
+    gateEvidenceRefs: [evidence("gate", "gate")],
+    error: null,
+    commitSha: TEST_COMMIT_SHA,
+    startedAt: recordingNow,
+    finishedAt: recordingNow,
+  });
+  assert.equal(completed.finishedAt, recordingNow, "finishedAt equality with the recording time is valid");
+
+  // --- Past direction: witnessed-live explicit past startedAt lands exactly. ---
+  const third = await seedAcceptedQueueItem(store);
+  const witnessed = await store.recordIntegrationAttempt(leadActor, {
+    queueItemId: third.queueItem.id,
+    status: "running",
+    gateEvidenceRefs: [evidence("gate", "gate")],
+    error: null,
+    startedAt: past,
+  });
+  assert.equal(witnessed.startedAt, past, "an explicit past start is recorded exactly, never rewritten to now");
+
+  // --- Reconstruction direction: reconstructed-historical past timestamps remain valid. ---
+  const fourth = await seedAcceptedQueueItem(store);
+  const reconstructed = await store.recordIntegrationAttempt(leadActor, {
+    queueItemId: fourth.queueItem.id,
+    status: "succeeded",
+    gateEvidenceRefs: [evidence("operator-git-log", "command")],
+    error: null,
+    commitSha: TEST_COMMIT_SHA,
+    startedAt: past,
+    finishedAt: pastLater,
+    provenance: "reconstructed-historical",
+  });
+  assert.equal(reconstructed.startedAt, past);
+  assert.equal(reconstructed.finishedAt, pastLater);
+  assert.equal(reconstructed.provenance, "reconstructed-historical");
 });

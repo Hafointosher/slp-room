@@ -1189,6 +1189,28 @@ export class DeskStore {
       }
       const startedAt = parsedInput.startedAt ?? at;
       const finishedAt = parsedInput.status === "running" ? null : parsedInput.finishedAt ?? at;
+      // CW-01: future-dating is synthetic truth. An explicit operator timestamp
+      // that postdates the actual recording instant claims the desk witnessed a
+      // future it cannot have witnessed — refused structurally, before append,
+      // inside the mutation boundary where the store clock is authoritative.
+      // Equality is valid (the recording instant is witnessed); past timestamps
+      // stay valid, which is exactly what reconstructed-historical backfill
+      // carries. Comparisons parse to epoch milliseconds so ISO precision
+      // variance cannot smuggle ordering inversions past string comparison.
+      if (parsedInput.startedAt !== undefined && Date.parse(parsedInput.startedAt) > Date.parse(at)) {
+        throw new DeskError(DeskErrorCodes.SCHEMA_VALIDATION_FAILED, "explicit startedAt postdates the desk recording timestamp — future-dated attempts are synthetic history", {
+          queueItemId: item.id,
+          startedAt: parsedInput.startedAt,
+          recordingAt: at,
+        });
+      }
+      if (parsedInput.finishedAt !== undefined && Date.parse(parsedInput.finishedAt) > Date.parse(at)) {
+        throw new DeskError(DeskErrorCodes.SCHEMA_VALIDATION_FAILED, "explicit finishedAt postdates the desk recording timestamp — future-dated attempts are synthetic history", {
+          queueItemId: item.id,
+          finishedAt: parsedInput.finishedAt,
+          recordingAt: at,
+        });
+      }
       if (finishedAt !== null && finishedAt < startedAt) {
         throw new DeskError(DeskErrorCodes.SCHEMA_VALIDATION_FAILED, "finishedAt precedes startedAt", { queueItemId: item.id });
       }

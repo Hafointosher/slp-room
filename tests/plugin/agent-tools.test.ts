@@ -154,6 +154,7 @@ test("required SLP desk tools are present with valid snake_case names and strict
     [
       "slp_desk_status",
       "slp_assignment_list",
+      "slp_assignment_get",
       "slp_assignment_create",
       "slp_assignment_update",
       "slp_peer_assign",
@@ -868,4 +869,101 @@ test("UX-16 slp_peer_assign bind failure surfaces typed actionable error — nev
   assert.ok(message.includes(launchedSeatId), "the peer seatId survives actionably");
   assert.ok(message.includes("room-1"), "the roomId survives actionably");
   assert.ok(message.includes("rebind"), "operator guidance rides the error — recovery is named, not abandoned");
+});
+
+// ---------------------------------------------------------------------------
+// SLP-CW-01: assignment read surface — get + list projection pins
+// ---------------------------------------------------------------------------
+
+test("slp_assignment_get returns the exact assignment object, refuses unknown ids typed, and never mutates (CW-01)", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { tools, deskRuntime } = await makeTools(t, cwd);
+  const lead = agentFor(cwd, "lead");
+
+  // Exactly-once inventory pin: the tool exists and is not duplicated.
+  assert.equal(tools.filter((candidate) => candidate.name === "slp_assignment_get").length, 1);
+
+  // Strict input: exactly assignmentId — actor injection and unknown keys schema-refused.
+  const getTool = tool(tools, "slp_assignment_get");
+  assert.equal(getTool.input.safeParse({ assignmentId: "assignment-x" }).success, true);
+  assert.equal(getTool.input.safeParse({}).success, false);
+  assert.equal(getTool.input.safeParse({ assignmentId: "" }).success, false);
+  assert.equal(getTool.input.safeParse({ assignmentId: "assignment-x", actor: { id: "attacker", role: "lead" } }).success, false);
+  assert.equal(getTool.input.safeParse({ assignmentId: "assignment-x", projection: "summary" }).success, false);
+
+  const created = await executeTool(tools, "slp_assignment_create", assignmentInput(), lead);
+  assert.equal(created.isError, false);
+  const assignment = structured(created).assignment as Record<string, unknown>;
+  const sequenceBefore = (await deskRuntime.status(cwd)).lastSequence;
+
+  const found = await executeTool(tools, "slp_assignment_get", { assignmentId: assignment.id as string }, lead);
+  assert.equal(found.isError, false, JSON.stringify(structured(found)));
+  const foundContent = structured(found);
+  assert.equal(foundContent.ok, true);
+  assert.deepEqual(foundContent.assignment, assignment, "the returned object is the exact assignment object, not a projection or subset");
+
+  const missing = await executeTool(tools, "slp_assignment_get", { assignmentId: "assignment-does-not-exist" }, lead);
+  assert.equal(missing.isError, true);
+  const missingContent = structured(missing);
+  assert.equal(missingContent.ok, false);
+  assert.equal((missingContent.error as Record<string, unknown>).code, "SLP_DESK_ASSIGNMENT_NOT_FOUND");
+
+  // Reads never mutate: sequence unchanged after both the hit and the miss.
+  const sequenceAfter = (await deskRuntime.status(cwd)).lastSequence;
+  assert.equal(sequenceAfter, sequenceBefore, "a read must never advance the desk sequence");
+});
+
+test("slp_assignment_list defaults to full projection and supports the exact-key summary projection (CW-01)", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { tools } = await makeTools(t, cwd);
+  const lead = agentFor(cwd, "lead");
+
+  // Strict input: optional projection enum only — invalid projections schema-refused.
+  const listTool = tool(tools, "slp_assignment_list");
+  assert.equal(listTool.input.safeParse({}).success, true);
+  assert.equal(listTool.input.safeParse({ projection: "full" }).success, true);
+  assert.equal(listTool.input.safeParse({ projection: "summary" }).success, true);
+  assert.equal(listTool.input.safeParse({ projection: "bogus" }).success, false);
+  assert.equal(listTool.input.safeParse({ projection: "FULL" }).success, false);
+  assert.equal(listTool.input.safeParse({ actor: { id: "attacker", role: "lead" } }).success, false);
+  assert.equal(listTool.input.safeParse({ projection: "full", extra: 1 }).success, false);
+
+  const created = await executeTool(tools, "slp_assignment_create", assignmentInput(), lead);
+  assert.equal(created.isError, false);
+  const assignment = structured(created).assignment as Record<string, unknown>;
+
+  // Backward compatibility: {} returns the full projection exactly as before.
+  const defaulted = await executeTool(tools, "slp_assignment_list", {}, lead);
+  assert.equal(defaulted.isError, false, JSON.stringify(structured(defaulted)));
+  const fullList = structured(defaulted).assignments as Array<Record<string, unknown>>;
+  assert.equal(fullList.length, 1);
+  assert.deepEqual(fullList[0], assignment, "default projection is the unchanged full assignment object");
+  for (const key of ["goal", "acceptance", "scope", "schemaVersion", "createdBy"]) {
+    assert.equal(key in fullList[0]!, true, `full projection keeps ${key}`);
+  }
+
+  const explicitFull = await executeTool(tools, "slp_assignment_list", { projection: "full" }, lead);
+  assert.equal(explicitFull.isError, false);
+  assert.deepEqual((structured(explicitFull).assignments as Array<Record<string, unknown>>)[0], assignment);
+
+  // Summary: exactly the nine contract keys — nothing more, nothing less.
+  const summarized = await executeTool(tools, "slp_assignment_list", { projection: "summary" }, lead);
+  assert.equal(summarized.isError, false, JSON.stringify(structured(summarized)));
+  const summaryList = structured(summarized).assignments as Array<Record<string, unknown>>;
+  assert.equal(summaryList.length, 1);
+  const entry = summaryList[0]!;
+  assert.deepEqual(
+    Object.keys(entry).sort(),
+    ["candidateRev", "createdAt", "dependencies", "id", "owner", "revision", "status", "title", "updatedAt"],
+    "summary projection is exactly the nine contract keys",
+  );
+  assert.equal(entry.id, assignment.id);
+  assert.equal(entry.title, assignment.title);
+  assert.equal(entry.status, assignment.status);
+  assert.equal(entry.revision, assignment.revision);
+  assert.deepEqual(entry.owner, assignment.owner);
+  assert.deepEqual(entry.dependencies, assignment.dependencies);
+  for (const omitted of ["goal", "acceptance", "scope", "schemaVersion", "createdBy"]) {
+    assert.equal(omitted in entry, false, `summary omits ${omitted}`);
+  }
 });

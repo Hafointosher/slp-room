@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { AssignmentSchema, CandidateSchema, CapabilityGapSchema, DeskEventSchema, DeskSnapshotSchema, HandoffSchema, IncidentSchema, IntegrationAttemptSchema, MergeQueueItemSchema, ReviewSchema } from "../../shared/desk-schema.ts";
+import { AssignmentGetInputSchema, AssignmentListInputSchema, AssignmentSchema, AssignmentSummarySchema, CandidateSchema, CapabilityGapSchema, DeskEventSchema, DeskSnapshotSchema, HandoffSchema, IncidentSchema, IntegrationAttemptSchema, MergeQueueItemSchema, ReviewSchema } from "../../shared/desk-schema.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { TEST_COMMIT_SHA, TEST_SNAPSHOT_SHA, evidence, leadActor, peerActor, reviewerActor } from "./test-helpers.ts";
 
@@ -230,4 +230,43 @@ test("desk snapshot schema validates the materialized ledger shape", () => {
   };
   assert.equal(DeskSnapshotSchema.safeParse(snapshot).success, true);
   assert.equal(DeskSnapshotSchema.safeParse({ ...snapshot, schemaVersion: 0 }).success, false);
+});
+
+test("CW-01: assignment read-projection schemas are strict contract shapes", () => {
+  // The summary projection is exactly the nine contract keys.
+  const summary = {
+    id: "assignment-1",
+    title: "Implement desk",
+    status: "open",
+    revision: 1,
+    candidateRev: null,
+    owner: { agentId: peerActor.id, role: "peer" },
+    dependencies: [],
+    createdAt: at,
+    updatedAt: at,
+  };
+  assert.equal(AssignmentSummarySchema.safeParse(summary).success, true);
+
+  // Strict: full-projection extras are refused — summary can never silently morph.
+  assert.equal(AssignmentSummarySchema.safeParse({ ...summary, goal: "smuggled goal" }).success, false);
+  assert.equal(AssignmentSummarySchema.safeParse({ ...summary, acceptance: ["x"] }).success, false);
+  assert.equal(AssignmentSummarySchema.safeParse({ ...summary, scope: { paths: ["x"] } }).success, false);
+  assert.equal(AssignmentSummarySchema.safeParse({ ...summary, schemaVersion: 1 }).success, false);
+
+  // Missing keys are refused — the projection is exact, never partial.
+  const { updatedAt: _omitted, ...missingKey } = summary;
+  assert.equal(AssignmentSummarySchema.safeParse(missingKey).success, false);
+
+  // List input: {} and both projections valid; anything else schema-refused.
+  assert.equal(AssignmentListInputSchema.safeParse({}).success, true);
+  assert.equal(AssignmentListInputSchema.safeParse({ projection: "full" }).success, true);
+  assert.equal(AssignmentListInputSchema.safeParse({ projection: "summary" }).success, true);
+  assert.equal(AssignmentListInputSchema.safeParse({ projection: "bogus" }).success, false);
+  assert.equal(AssignmentListInputSchema.safeParse({ projection: "full", actor: { id: "attacker", role: "lead" } }).success, false);
+
+  // Get input: exactly assignmentId, nothing else.
+  assert.equal(AssignmentGetInputSchema.safeParse({ assignmentId: "assignment-1" }).success, true);
+  assert.equal(AssignmentGetInputSchema.safeParse({}).success, false);
+  assert.equal(AssignmentGetInputSchema.safeParse({ assignmentId: "" }).success, false);
+  assert.equal(AssignmentGetInputSchema.safeParse({ assignmentId: "assignment-1", actor: { id: "attacker", role: "lead" } }).success, false);
 });

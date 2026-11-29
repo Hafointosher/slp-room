@@ -120,6 +120,23 @@ export const AssignmentSchema = z
   })
   .strict();
 
+// CW-01: the control-plane summary projection is a contract shape, not a
+// client-side pick — exactly these nine keys, strict in both directions, so a
+// summary can never silently morph into (or drift from) the full object.
+export const AssignmentSummarySchema = z
+  .strictObject({
+    id: EntityIdSchema,
+    title: boundedString(DESK_LIMITS.shortText),
+    status: AssignmentStatusSchema,
+    revision: z.number().int().positive(),
+    candidateRev: z.number().int().positive().nullable(),
+    owner: AssignmentOwnerSchema,
+    dependencies: DependencyListSchema,
+    createdAt: IsoDateTimeSchema,
+    updatedAt: IsoDateTimeSchema,
+  })
+  .strict();
+
 export const CandidateStatusSchema = z.enum(["active", "stale", "accepted", "rejected"]);
 
 export const CandidateSchema = z
@@ -388,6 +405,22 @@ export const AssignmentUpdateInputSchema = z
   .refine((input) => Object.values(input).some((value) => value !== undefined), {
     message: "assignment update requires at least one field",
   });
+
+// CW-01: read-surface input contracts. Both are strict — actor injection and
+// unknown keys are schema-refused, exactly like the mutation inputs.
+export const AssignmentGetInputSchema = z
+  .strictObject({
+    assignmentId: EntityIdSchema,
+  })
+  .strict();
+
+export const AssignmentProjectionSchema = z.enum(["full", "summary"]);
+
+export const AssignmentListInputSchema = z
+  .strictObject({
+    projection: AssignmentProjectionSchema.optional(),
+  })
+  .strict();
 
 export const HandoffInputSchema = z
   .strictObject({
@@ -717,6 +750,10 @@ export type CandidateVerdict = z.infer<typeof CandidateVerdictSchema>;
 export type CandidateInvalidation = z.infer<typeof CandidateInvalidationSchema>;
 export type AssignmentCreateInput = z.infer<typeof AssignmentCreateInputSchema>;
 export type AssignmentUpdateInput = z.infer<typeof AssignmentUpdateInputSchema>;
+export type AssignmentGetInput = z.infer<typeof AssignmentGetInputSchema>;
+export type AssignmentListInput = z.infer<typeof AssignmentListInputSchema>;
+export type AssignmentProjection = z.infer<typeof AssignmentProjectionSchema>;
+export type AssignmentSummary = z.infer<typeof AssignmentSummarySchema>;
 export type HandoffInput = z.infer<typeof HandoffInputSchema>;
 export type CandidateRegisterInput = z.infer<typeof CandidateRegisterInputSchema>;
 export type ReviewFindingInput = z.infer<typeof ReviewFindingInputSchema>;
