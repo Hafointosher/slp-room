@@ -58,6 +58,7 @@ test("index.server.ts is a directory-plugin server contribution registering hook
     "slp_room_status",
     "slp_merge_queue_status",
     "slp_merge_gate_run",
+    "slp_seat_replace",
     "slp_operator_attest_integration",
   ]);
   assert.equal(typeof cleanup, "function");

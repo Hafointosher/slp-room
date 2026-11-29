@@ -803,6 +803,44 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
       return { ok: true, workspace, room: room as unknown as Record<string, unknown> | null, seats, projection: projectRoomLifecycle(room) };
     },
 
+    // UX-11: replaceSeat operator surface. The traversal resolves the room
+    // for the workspace honestly (absent room is a typed failure, never a
+    // synthetic success) and hands off to the orchestrator implementation —
+    // recovery-only semantics (SEAT_STILL_LIVE) are enforced there and the
+    // typed refusal rides errorShape back uncollapsed.
+    async seatReplace(
+      input: { workspaceId?: string | undefined; workspaceCwd?: string | undefined; seatId: string },
+      context: PluginHandlerContext,
+    ) {
+      const resolution = await resolveWorkspace(input, context);
+      const workspace = workspaceRef(runtime, resolution);
+      if (runtime.roomRuntime === undefined) {
+        return { status: "error" as const, workspace, error: { code: "SLP_ROOM_RUNTIME_UNAVAILABLE", message: "room runtime is not registered" } };
+      }
+      if (resolution.workspaceId === null) {
+        return { status: "error" as const, workspace, error: { code: "SLP_ROOM_WORKSPACE_ID_REQUIRED", message: "seat replacement requires an authoritative workspaceId" } };
+      }
+      try {
+        const room = await runtime.roomRuntime.findRoomForWorkspace(resolution.cwd, resolution.workspaceId, context.paseo as unknown as PaseoRoomApi);
+        if (room === null) {
+          return {
+            status: "error" as const,
+            workspace,
+            error: { code: "SLP_ROOM_ROOM_NOT_FOUND", message: "no room exists for this workspace — start one before replacing seats" },
+          };
+        }
+        const result = await runtime.roomRuntime.replaceSeat({
+          cwd: resolution.cwd,
+          roomId: room.roomId,
+          seatId: input.seatId,
+          paseo: context.paseo as unknown as PaseoRoomApi,
+        });
+        return { status: "ok" as const, workspace, ...result };
+      } catch (error) {
+        return { status: "error" as const, workspace, error: errorShape(error) };
+      }
+    },
+
     async mergeQueueStatus(
       input: { workspaceId?: string | undefined; workspaceCwd?: string | undefined },
       context: PluginHandlerContext,

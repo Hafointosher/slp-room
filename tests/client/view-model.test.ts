@@ -828,3 +828,65 @@ test("UX-10 render truth: every banner state maps to projection truth and retry 
   assert.equal(roomRetryReachable("running", true), false, "a healthy room has no retry to offer");
   assert.equal(roomRetryReachable("starting", true), false, "a starting room is already in motion");
 });
+
+test("UX-11 recovery truth: the start affordance renders only when restart genuinely recovers, replace only for dead seats", async () => {
+  const { roomStartAffordanceUseful, seatReplaceUseful } = await import("../../client/view-model.ts");
+  type Projection = import("../../client/view-model.js").RoomProjectionView;
+  const projection = (
+    seats: Array<{ seatId: string; status: "planned" | "live" | "dead" }>,
+    phase: Projection["phase"],
+  ): Projection => ({
+    phase,
+    seats: seats.map((seat) => ({ seatId: seat.seatId, role: seat.seatId, status: seat.status, agentId: null })),
+    incidents: [],
+    lastError: null,
+  });
+
+  // Upgrade path: requested room that never materialized — start creates it.
+  assert.equal(roomStartAffordanceUseful(projection([], "absent"), true), true, "absent+requested is the genuine upgrade case");
+  assert.equal(roomStartAffordanceUseful(projection([], "absent"), false), false, "unrequested absence has nothing to start");
+
+  // Restart genuinely re-launches planned seats (never-launched or launch-failed).
+  const withPlanned = projection(
+    [
+      { seatId: "supervisor", status: "live" },
+      { seatId: "lead", status: "planned" },
+      { seatId: "watcher", status: "live" },
+    ],
+    "partial-failed",
+  );
+  assert.equal(roomStartAffordanceUseful(withPlanned, true), true, "planned seats are exactly what restart recovers");
+
+  // A dead-only degraded room: restart recovers nothing — rendering start there is decorative (KI-16k).
+  const allDead = projection(
+    [
+      { seatId: "supervisor", status: "dead" },
+      { seatId: "lead", status: "dead" },
+      { seatId: "watcher", status: "dead" },
+    ],
+    "failed",
+  );
+  assert.equal(roomStartAffordanceUseful(allDead, true), false, "dead seats do not resurrect through restart — replaceSeat is the genuine path");
+
+  // Healthy and in-motion rooms never offer the affordance.
+  const running = projection(
+    [
+      { seatId: "supervisor", status: "live" },
+      { seatId: "lead", status: "live" },
+      { seatId: "watcher", status: "live" },
+    ],
+    "running",
+  );
+  assert.equal(roomStartAffordanceUseful(running, true), false);
+  const starting = projection([{ seatId: "lead", status: "planned" }], "starting");
+  assert.equal(roomStartAffordanceUseful(starting, true), false, "a starting room is already in motion — no duplicate launch");
+
+  // Per-seat replace: dead seats only — live seats are refused by the orchestrator anyway,
+  // and planned seats need no replacement since restart launches them.
+  const deadSeat = { seatId: "lead", role: "lead", status: "dead", agentId: "agent-old" };
+  const liveSeat = { seatId: "lead", role: "lead", status: "live", agentId: "agent-cur" };
+  const plannedSeat = { seatId: "lead", role: "lead", status: "planned", agentId: null };
+  assert.equal(seatReplaceUseful(deadSeat), true);
+  assert.equal(seatReplaceUseful(liveSeat), false);
+  assert.equal(seatReplaceUseful(plannedSeat), false);
+});

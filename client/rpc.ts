@@ -6,6 +6,7 @@ export {
   slpMergeQueueStatusRpc,
   slpRoomStartRpc,
   slpRoomStatusRpc,
+  slpSeatReplaceRpc,
   slpStatusRpc,
   slpWorkspaceEnableRpc,
 } from "../shared/rpc.ts";

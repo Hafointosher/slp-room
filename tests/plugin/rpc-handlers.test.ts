@@ -1015,3 +1015,149 @@ test("UX-10 room status strict schema rejects unknown keys and requires projecti
     "projection is required — a silent omission can never pass as truth",
   );
 });
+
+// ---------------------------------------------------------------------------
+// SLP-UX-11: recovery paths — replaceSeat operator surface
+// ---------------------------------------------------------------------------
+
+/**
+ * Agent-capable fake paseo: workspaces.ref gains agents.create (the launch
+ * path) and agents.ref gains refresh (the liveness path) so the REAL
+ * PluginRoomRuntime → RoomOrchestrator chain can run end-to-end in-process.
+ */
+function fakePaseoWithAgents(workspace: FakeWorkspaceState) {
+  const base = fakePaseoFor(workspace);
+  const createdAgents: Array<{ id: string; options: unknown }> = [];
+  const deadAgents = new Set<string>();
+  let counter = 0;
+  const paseo = {
+    workspaces: {
+      ...base.paseo.workspaces,
+      ref(id: string) {
+        const inner = base.paseo.workspaces.ref(id) as Record<string, unknown>;
+        return {
+          ...inner,
+          agents: {
+            create: async (options: unknown) => {
+              counter += 1;
+              const agentId = `fake-agent-${counter}`;
+              createdAgents.push({ id: agentId, options });
+              return { id: agentId };
+            },
+          },
+        };
+      },
+    },
+    agents: {
+      ref(agentId: string) {
+        return {
+          refresh: async () => ({
+            agent: deadAgents.has(agentId)
+              ? { id: agentId, status: "archived", archivedAt: "2026-01-01T00:00:00.000Z" }
+              : { id: agentId, status: "running", archivedAt: null },
+          }),
+        };
+      },
+    },
+  };
+  return { paseo, createdAgents, deadAgents };
+}
+
+test("UX-11 seatReplace reaches the real orchestrator end-to-end — genuine seat replacement, never a shim", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const { PluginRoomRuntime } = await import("../../server/plugin/room-runtime.ts");
+  const roomRuntime = new PluginRoomRuntime({ deskRuntime: runtime.deskRuntime });
+  t.after(async () => {
+    await roomRuntime.closeAll();
+  });
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: { "slp/enabled": true, "slp/room": true } };
+  const { paseo, createdAgents, deadAgents } = fakePaseoWithAgents(workspace);
+  const handlers = createRpcHandlers({ ...runtime, roomRuntime: roomRuntime as never });
+  const context = contextWithPaseo(paseo);
+
+  const started = (await handlers.roomStart({ workspaceId: "workspace-1" }, context)) as { status: string };
+  assert.equal(started.status, "ok", "room start through the real chain succeeds");
+  const before = await roomRuntime.findRoomForWorkspace(cwd, "workspace-1", paseo as never);
+  assert.notEqual(before, null);
+  const leadBefore = before?.seats.lead;
+  assert.equal(leadBefore?.status, "live");
+  const oldAgentId = leadBefore?.agentId ?? null;
+  assert.notEqual(oldAgentId, null);
+  deadAgents.add(oldAgentId as string);
+
+  const result = (await handlers.seatReplace({ workspaceId: "workspace-1", seatId: "lead" }, context)) as {
+    status: string;
+    action?: string;
+    agentId?: string;
+    error?: { code?: string };
+  };
+  assert.equal(result.status, "ok", JSON.stringify(result.error ?? {}));
+  assert.equal(result.action, "replaced");
+  assert.notEqual(result.agentId, oldAgentId, "a genuinely new agent replaces the dead one");
+  assert.equal(
+    createdAgents.some((agent) => agent.id === result.agentId),
+    true,
+    "the replacement agent was really launched through the host workspace path — invocation reaches the orchestrator implementation",
+  );
+
+  const after = await roomRuntime.findRoomForWorkspace(cwd, "workspace-1", paseo as never);
+  const leadAfter = after?.seats.lead;
+  assert.equal(leadAfter?.status, "live");
+  assert.equal(leadAfter?.incarnation, 2, "replacement bumps the seat incarnation");
+  assert.deepEqual(leadAfter?.priorAgentIds, [oldAgentId], "the dead agent id is preserved for forensics");
+  assert.equal(leadAfter?.agentId, result.agentId);
+});
+
+test("UX-11 seatReplace refuses a still-live seat with the typed code carried, never collapsed", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const { PluginRoomRuntime } = await import("../../server/plugin/room-runtime.ts");
+  const roomRuntime = new PluginRoomRuntime({ deskRuntime: runtime.deskRuntime });
+  t.after(async () => {
+    await roomRuntime.closeAll();
+  });
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: { "slp/enabled": true, "slp/room": true } };
+  const { paseo, createdAgents } = fakePaseoWithAgents(workspace);
+  const handlers = createRpcHandlers({ ...runtime, roomRuntime: roomRuntime as never });
+  const context = contextWithPaseo(paseo);
+  await handlers.roomStart({ workspaceId: "workspace-1" }, context);
+  const launchesBefore = createdAgents.length;
+
+  const result = (await handlers.seatReplace({ workspaceId: "workspace-1", seatId: "lead" }, context)) as {
+    status: string;
+    error?: { code?: string; message?: string };
+  };
+  assert.equal(result.status, "error", "a live seat is never casually replaced — recovery-only semantics");
+  assert.equal(result.error?.code, "SLP_ROOM_SEAT_STILL_LIVE", "the typed refusal code survives the wire traversal");
+  assert.equal(createdAgents.length, launchesBefore, "no replacement launch happens on refusal");
+});
+
+test("UX-11 seatReplace on a workspace with no room fails honestly, and unknown seats carry SEAT_NOT_FOUND", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const { PluginRoomRuntime } = await import("../../server/plugin/room-runtime.ts");
+  const roomRuntime = new PluginRoomRuntime({ deskRuntime: runtime.deskRuntime });
+  t.after(async () => {
+    await roomRuntime.closeAll();
+  });
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: { "slp/enabled": true, "slp/room": true } };
+  const { paseo } = fakePaseoWithAgents(workspace);
+  const handlers = createRpcHandlers({ ...runtime, roomRuntime: roomRuntime as never });
+  const context = contextWithPaseo(paseo);
+
+  const noRoom = (await handlers.seatReplace({ workspaceId: "workspace-1", seatId: "lead" }, context)) as {
+    status: string;
+    error?: { code?: string };
+  };
+  assert.equal(noRoom.status, "error");
+  assert.equal(noRoom.error?.code, "SLP_ROOM_ROOM_NOT_FOUND", "absent room is an honest typed failure, never a synthetic success");
+
+  await handlers.roomStart({ workspaceId: "workspace-1" }, context);
+  const noSeat = (await handlers.seatReplace({ workspaceId: "workspace-1", seatId: "nonexistent-seat" }, context)) as {
+    status: string;
+    error?: { code?: string };
+  };
+  assert.equal(noSeat.status, "error");
+  assert.equal(noSeat.error?.code, "SLP_ROOM_SEAT_NOT_FOUND");
+});

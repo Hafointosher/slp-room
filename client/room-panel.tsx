@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type ComponentType } from "react";
 import { Text, View } from "react-native";
 import { useRpc, useWorkspace, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import { describeRpcError, slpAttentionListRpc, slpMergeQueueStatusRpc, slpRoomStartRpc, slpRoomStatusRpc, slpStatusRpc } from "./rpc.ts";
+import { describeRpcError, slpAttentionListRpc, slpMergeQueueStatusRpc, slpRoomStartRpc, slpRoomStatusRpc, slpSeatReplaceRpc, slpStatusRpc } from "./rpc.ts";
 import { requestSlpRefresh, subscribeSlpRefresh } from "./refresh-bus.ts";
 import { useResource, type Resource } from "./use-resource.ts";
 import {
@@ -15,7 +15,8 @@ import {
   normalizeSlpStatus,
   roomPhaseLabel,
   roomPhaseTone,
-  roomRetryReachable,
+  roomStartAffordanceUseful,
+  seatReplaceUseful,
   type AttentionItemView,
   type MergeQueueItemView,
   type Normalized,
@@ -163,6 +164,36 @@ export function RoomPanel({
     reloadRoomStatus();
   }, [callRoomStart, workspaceId, reloadRoomStatus]);
 
+  // UX-11 seat replacement: wired to the real slp_seat_replace mutation.
+  // One replacement at a time honestly; refusal codes (SEAT_STILL_LIVE and
+  // kin) surface verbatim — a refused replacement is truth, never silence.
+  const callSeatReplace = useRpc(slpSeatReplaceRpc);
+  const [replaceState, setReplaceState] = useState<{ seatId: string | null; error: string | null; note: string | null }>({
+    seatId: null,
+    error: null,
+    note: null,
+  });
+  const onReplaceSeat = useCallback(
+    async (seatId: string) => {
+      setReplaceState({ seatId, error: null, note: null });
+      try {
+        const result = await callSeatReplace({ workspaceId, seatId });
+        const outcome = result as { status?: string; error?: { code?: string; message?: string } } | null;
+        if (outcome && typeof outcome === "object" && outcome.status === "error") {
+          const code = outcome.error?.code;
+          const message = outcome.error?.message ?? "slp_seat_replace trả về lỗi không rõ";
+          setReplaceState({ seatId: null, error: code !== undefined ? `[${code}] ${message}` : message, note: null });
+        } else {
+          setReplaceState({ seatId: null, error: null, note: `Seat ${seatId} đã được thay — trạng thái đang làm mới.` });
+        }
+      } catch (error) {
+        setReplaceState({ seatId: null, error: error instanceof Error ? error.message : String(error), note: null });
+      }
+      reloadRoomStatus();
+    },
+    [callSeatReplace, workspaceId, reloadRoomStatus],
+  );
+
   useEffect(
     () =>
       subscribeSlpRefresh((targetWorkspaceId) => {
@@ -205,7 +236,9 @@ export function RoomPanel({
   // requested truth rides the slp_status wire (selectedWorkspace.room) —
   // the workspace snapshot carries no metadata, and inventing absence is forbidden.
   const roomRequested = status.data?.normalized.value.roomRequested === true;
-  const retryVisible = projection !== null && roomRetryReachable(projection.phase, roomRequested);
+  // UX-11: the start affordance renders only when restart genuinely recovers
+  // something — dead-only degraded rooms are served by per-seat replacement.
+  const retryVisible = projection !== null && roomStartAffordanceUseful(projection, roomRequested);
 
   return (
     <ScreenScroll styles={styles}>
@@ -255,6 +288,33 @@ export function RoomPanel({
           {projection.lastError !== null ? (
             <Text style={styles.mutedText}>{`Lỗi gần nhất: ${projection.lastError}`}</Text>
           ) : null}
+          {projection.seats.length > 0 ? (
+            <View style={styles.stackItem}>
+              {projection.seats.map((seat) => (
+                <View key={seat.seatId} style={styles.rowBetween}>
+                  <Text style={styles.smallText}>{`${seat.role} (${seat.seatId})`}</Text>
+                  <View style={styles.row}>
+                    <StatusPill
+                      label={seat.status}
+                      tone={seat.status === "live" ? "success" : seat.status === "dead" ? "danger" : "muted"}
+                      styles={styles}
+                      theme={theme}
+                    />
+                    {seatReplaceUseful(seat) ? (
+                      <ActionButton
+                        label="Thay seat"
+                        kind="secondary"
+                        onPress={() => void onReplaceSeat(seat.seatId)}
+                        pending={replaceState.seatId === seat.seatId}
+                        styles={styles}
+                        theme={theme}
+                      />
+                    ) : null}
+                  </View>
+                </View>
+              ))}
+            </View>
+          ) : null}
           {projection.incidents.slice(-3).reverse().map((incident, index) => (
             <Text key={`${incident.kind}-${index}`} style={styles.smallText}>
               {`· [${incident.kind}] ${incident.detail}`}
@@ -264,6 +324,10 @@ export function RoomPanel({
             <ErrorBox title="Khởi động lại phòng thất bại" message={retryState.error} styles={styles} />
           ) : null}
           {retryState.note !== null ? <Text style={styles.smallText}>{retryState.note}</Text> : null}
+          {replaceState.error !== null ? (
+            <ErrorBox title="Thay seat thất bại" message={replaceState.error} styles={styles} />
+          ) : null}
+          {replaceState.note !== null ? <Text style={styles.smallText}>{replaceState.note}</Text> : null}
         </Section>
       ) : null}
       <DataQualityNotes issues={roomResult.issues} styles={styles} theme={theme} />

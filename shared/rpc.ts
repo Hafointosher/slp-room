@@ -744,6 +744,38 @@ export const slpMergeGateRunRpc = defineRpc({
   ]),
 });
 
+/**
+ * UX-11: replaceSeat operator surface. Seat replacement is a recovery
+ * mutation — operator/lead-class by construction, exactly the slp_room_start
+ * authority posture: the plugin RPC surface is reachable through daemon
+ * operator access (the UI operator acting on their own workspace), never
+ * injected into agent sessions. The orchestrator enforces recovery-only
+ * semantics server-side regardless (SEAT_STILL_LIVE refusal); the wire
+ * carries that typed truth uncollapsed so the operator sees exactly why a
+ * replacement was refused.
+ */
+export const slpSeatReplaceRpc = defineRpc({
+  name: "slp_seat_replace",
+  input: SlpWorkspaceSelectorSchema.extend({
+    seatId: z.string().min(1).max(256),
+  }).strict(),
+  output: z.discriminatedUnion("status", [
+    z.strictObject({
+      status: z.literal("ok"),
+      workspace: WorkspaceIdentitySchema,
+      seatId: z.string().min(1).max(256),
+      role: z.string().min(1).max(64),
+      action: z.literal("replaced"),
+      agentId: z.string().min(1).max(256),
+    }),
+    z.strictObject({
+      status: z.literal("error"),
+      workspace: WorkspaceIdentitySchema,
+      error: ErrorShapeSchema,
+    }),
+  ]),
+});
+
 export const slpRpcContracts = [
   slpPingRpc,
   slpStatusRpc,
@@ -756,4 +788,5 @@ export const slpRpcContracts = [
   slpRoomStatusRpc,
   slpMergeQueueStatusRpc,
   slpMergeGateRunRpc,
+  slpSeatReplaceRpc,
 ] as const;

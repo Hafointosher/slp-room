@@ -1598,6 +1598,26 @@ export function roomRetryReachable(phase: RoomPhase, requested: boolean): boolea
   return phase === "absent" && requested;
 }
 
+/**
+ * UX-11 recovery truth, extending roomRetryReachable honestly rather than
+ * duplicating it: the phase-level gate answers whether start can mean
+ * anything at all, and this seat-level refinement answers whether it would
+ * genuinely RECOVER something. Restart re-launches planned seats
+ * (never-launched or launch-failed); dead seats do not resurrect through it —
+ * replacement is their only genuine path. Rendering the start affordance for
+ * a dead-only degraded room would be decorative wiring (KI-16k).
+ */
+export function roomStartAffordanceUseful(projection: RoomProjectionView, requested: boolean): boolean {
+  if (!roomRetryReachable(projection.phase, requested)) return false;
+  if (projection.phase === "absent") return true;
+  return projection.seats.some((seat) => seat.status === "planned");
+}
+
+/** Per-seat replace reachability: dead seats only. Live seats are refused by the orchestrator regardless; planned seats need no replacement since restart launches them. */
+export function seatReplaceUseful(seat: { status: string }): boolean {
+  return seat.status === "dead";
+}
+
 export function buildOverviewModel(
   hostWorkspaceIds: readonly string[],
   status: SlpOverviewStatus | null,

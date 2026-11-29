@@ -169,6 +169,11 @@ export class PluginRoomRuntime {
     return await entry.orchestrator.launchPeer(input.roomId, input.actor, { title: input.title });
   }
 
+  async replaceSeat(input: { cwd: string; roomId: string; seatId: string; paseo: PaseoRoomApi }) {
+    const entry = await this.entryFor(input.cwd, input.paseo);
+    return await entry.orchestrator.replaceSeat(input.roomId, input.seatId);
+  }
+
   async closeAll(): Promise<void> {
     const entries = [...this.entries.values()];
     this.entries.clear();

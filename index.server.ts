@@ -37,6 +37,7 @@ import {
   slpPingRpc,
   slpRoomStartRpc,
   slpRoomStatusRpc,
+  slpSeatReplaceRpc,
   slpStatusRpc,
   slpWorkspaceDisableRpc,
   slpWorkspaceEnableRpc,
@@ -136,6 +137,7 @@ export default function contribute(server: Parameters<PluginServerContribution>[
   server.handle(slpRoomStatusRpc, handlers.roomStatus);
   server.handle(slpMergeQueueStatusRpc, handlers.mergeQueueStatus);
   server.handle(slpMergeGateRunRpc, handlers.mergeGateRun);
+  server.handle(slpSeatReplaceRpc, handlers.seatReplace);
   server.handle(slpOperatorAttestIntegrationRpc, handlers.operatorAttestIntegration);
 
   return async () => {

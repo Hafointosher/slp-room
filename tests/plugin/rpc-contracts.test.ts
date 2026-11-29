@@ -32,6 +32,9 @@ test("all required RPC contracts are exported with valid Paseo method names", ()
       "slp_room_status",
       "slp_merge_queue_status",
       "slp_merge_gate_run",
+      // UX-11 declared evolution: the seat-replace operator surface joins the
+      // UI-consumed contract registry (same posture as slp_room_start).
+      "slp_seat_replace",
     ],
   );
   for (const contract of slpRpcContracts) {
@@ -271,4 +274,66 @@ test("merge queue and gate contracts are strict, bounded, and expose no auto-mer
     integrationAttemptRecorded: false,
   });
   assert.equal(completed.success, true, JSON.stringify(completed.success ? {} : completed.error.issues));
+});
+
+test("UX-11 slp_seat_replace wire contract: strict input, discriminated output, typed error codes carried", async () => {
+  const { slpSeatReplaceRpc } = await import("../../shared/rpc.ts");
+  const identity = { workspaceId: "ws-1", cwd: "C:\\repo", key: "workspace-v1:" + "0".repeat(64) };
+
+  // Input: seatId required, selector strict — smuggled keys rejected.
+  assert.equal(slpSeatReplaceRpc.input.safeParse({ workspaceId: "ws-1", seatId: "lead" }).success, true);
+  assert.equal(slpSeatReplaceRpc.input.safeParse({ workspaceId: "ws-1" }).success, false, "seatId is required — replacement is always explicit");
+  assert.equal(slpSeatReplaceRpc.input.safeParse({ workspaceId: "ws-1", seatId: "lead", smuggled: true }).success, false);
+
+  // Output ok branch: replacement truth — action, new agent identity, no synthetic padding.
+  const ok = slpSeatReplaceRpc.output.safeParse({
+    status: "ok",
+    workspace: identity,
+    seatId: "lead",
+    role: "lead",
+    action: "replaced",
+    agentId: "agent-new",
+  });
+  assert.equal(ok.success, true, JSON.stringify(ok.success ? {} : ok.error.issues));
+
+  // Output error branch: typed refusal codes ride ErrorShape — still-live is
+  // a first-class honest outcome, never collapsed into a generic failure.
+  const refusal = slpSeatReplaceRpc.output.safeParse({
+    status: "error",
+    workspace: identity,
+    error: { code: "SLP_ROOM_SEAT_STILL_LIVE", message: "refusing to replace a seat whose agent is still alive" },
+  });
+  assert.equal(refusal.success, true, JSON.stringify(refusal.success ? {} : refusal.error.issues));
+
+  // Strictness: unknown keys rejected in both branches — evolution declared, never weakened.
+  assert.equal(
+    slpSeatReplaceRpc.output.safeParse({
+      status: "ok",
+      workspace: identity,
+      seatId: "lead",
+      role: "lead",
+      action: "replaced",
+      agentId: "agent-new",
+      extra: true,
+    }).success,
+    false,
+  );
+  // The action literal is exact — a misspelled or synthetic action cannot pass as replacement truth.
+  assert.equal(
+    slpSeatReplaceRpc.output.safeParse({
+      status: "ok",
+      workspace: identity,
+      seatId: "lead",
+      role: "lead",
+      action: "restarted",
+      agentId: "agent-new",
+    }).success,
+    false,
+  );
+});
+
+test("UX-11 slpRpcContracts registry includes the UI-consumed seat replace contract", async () => {
+  const { slpRpcContracts } = await import("../../shared/rpc.ts");
+  const names = slpRpcContracts.map((contract) => contract.name);
+  assert.equal(names.includes("slp_seat_replace"), true, "the panel invocation surface is a registered client contract like room start");
 });

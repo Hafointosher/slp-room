@@ -3,6 +3,7 @@ import { ActivationScreen } from "./client/activation-screen.tsx";
 import { OverviewScreen } from "./client/overview-screen.tsx";
 import { createRoomPanel } from "./client/room-panel.tsx";
 import { requestSlpRefresh } from "./client/refresh-bus.ts";
+import { slpRoomStartRpc } from "./client/rpc.ts";
 import { SlpSettingsScreen } from "./client/settings-screen.tsx";
 import { SlpSidebarItem, SLP_OVERVIEW_SCREEN_ID } from "./client/slp-sidebar.tsx";
 import { SlpWorkspaceBadge } from "./client/workspace-badge.tsx";
@@ -103,6 +104,38 @@ export default function contribute(client: PluginClientContext) {
       keywords: ["slp", "refresh", "làm mới", "trạng thái"],
       context: "workspace",
       onSelect(context) {
+        requestSlpRefresh(context.workspace.id);
+        context.openPanel("slp-room");
+      },
+    }),
+    // UX-11: genuine room-start invocation — covers the desk-to-room upgrade
+    // and retry-after-failure. Not decorative: the real mutation is invoked
+    // here, and its outcome surfaces through the UX-10 projection substrate
+    // in the panel (phase transitions, launch-failure incidents). RPC-level
+    // errors never white-swallow — console.error is the floor, and the panel
+    // opens regardless so the operator sees the true resulting state.
+    client.addCommandCenterItem({
+      id: "slp-room-start",
+      title: "Khởi động phòng SLP",
+      icon: "Play",
+      keywords: ["slp", "start", "khởi động", "phòng", "room"],
+      context: "workspace",
+      async onSelect(context) {
+        try {
+          const result = (await context.rpc(slpRoomStartRpc, { workspaceId: context.workspace.id })) as {
+            status?: string;
+            error?: { code?: string; message?: string };
+          };
+          if (result !== null && typeof result === "object" && result.status === "error") {
+            console.error(
+              `[slp-room] khởi động phòng thất bại cho workspace ${context.workspace.id}: ${result.error?.code ?? "UNKNOWN"} — ${result.error?.message ?? "không rõ"}`,
+            );
+          }
+        } catch (error) {
+          console.error(
+            `[slp-room] slp_room_start invocation failed for workspace ${context.workspace.id}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
         requestSlpRefresh(context.workspace.id);
         context.openPanel("slp-room");
       },
