@@ -583,17 +583,25 @@ test("slp_room_status exposes per-seat pending-permission state through the host
   const runtime = await makeRuntime(t);
   const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: {} };
   const { paseo } = fakePaseoFor(workspace);
+  // UX-17 A1 wrong-fixture correction: refresh() in production resolves the
+  // PaseoAgentRefetchResult ENVELOPE { agent, project } — never the bare agent
+  // (verified against @getpaseo/client index.d.ts PaseoAgentHandle). The
+  // pre-UX-17 fixture returned the unwrapped shape here, which is exactly why
+  // the missing envelope unwrap shipped invisible false-green permission rows.
   const agents = {
     ref(id: string) {
       if (id === "agent-lead") {
         return {
           current: () => null,
           refresh: async () => ({
-            id,
-            pendingPermissions: [
-              { id: "perm-1", provider: "devin", name: "shell", kind: "tool", title: "Run npm test" },
-              { id: "perm-2", provider: "devin", name: "write_file", kind: "tool" },
-            ],
+            agent: {
+              id,
+              pendingPermissions: [
+                { id: "perm-1", provider: "devin", name: "shell", kind: "tool", title: "Run npm test" },
+                { id: "perm-2", provider: "devin", name: "write_file", kind: "tool" },
+              ],
+            },
+            project: null,
           }),
         };
       }
@@ -643,6 +651,228 @@ test("slp_room_status without a room exposes empty seats honestly", async (t) =>
   const parsed = slpRoomStatusRpc.output.safeParse(result);
   assert.equal(parsed.success, true, JSON.stringify(parsed.success ? {} : parsed.error?.issues));
   assert.deepEqual(result.seats, []);
+});
+
+// --- UX-17 A1: refresh outcome distinction — never conflated, never false-green ---
+
+function exposureFixture(agents: unknown) {
+  return {
+    roomRuntime: {
+      findRoomForWorkspace: async () => ({
+        roomId: "room-1",
+        seats: {
+          lead: { seatId: "seat-lead", role: "lead", agentId: "agent-lead", status: "live" },
+        },
+      }),
+    },
+    agents,
+  };
+}
+
+test("UX-17 A1: refresh-null renders explicit unavailable, never conflated with genuine empty", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: {} };
+  const { paseo } = fakePaseoFor(workspace);
+  const { roomRuntime, agents } = exposureFixture({
+    ref() {
+      return {
+        current: () => null,
+        refresh: async () => null,
+      };
+    },
+  });
+  const handlers = createRpcHandlers({ ...runtime, roomRuntime: roomRuntime as never });
+
+  const result = await handlers.roomStatus({ workspaceId: "workspace-1" }, contextWithPaseo({ ...paseo, agents }));
+  const lead = result.seats.find((seat: { role: string }) => seat.role === "lead");
+  assert.equal(lead?.permissions.state, "unavailable", "refresh-null is unavailable truth, never a green zero");
+  assert.deepEqual(lead?.permissions.pending, []);
+  assert.match(lead?.permissions.error ?? "", /unavailable|null|snapshot/i, "the error names the refresh-null outcome distinctly");
+});
+
+test("UX-17 A1: malformed snapshot (agent record without a pendingPermissions array) is unavailable, never false-green", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: {} };
+  const { paseo } = fakePaseoFor(workspace);
+  const { roomRuntime, agents } = exposureFixture({
+    ref() {
+      return {
+        current: () => null,
+        // Envelope present and well-formed, but the agent record itself lacks
+        // the required pendingPermissions array — production schema requires it,
+        // so absence means a malformed/foreign snapshot, never an empty list.
+        refresh: async () => ({ agent: { id: "agent-lead" }, project: null }),
+      };
+    },
+  });
+  const handlers = createRpcHandlers({ ...runtime, roomRuntime: roomRuntime as never });
+
+  const result = await handlers.roomStatus({ workspaceId: "workspace-1" }, contextWithPaseo({ ...paseo, agents }));
+  const lead = result.seats.find((seat: { role: string }) => seat.role === "lead");
+  assert.equal(lead?.permissions.state, "unavailable", "a malformed snapshot is unreadable truth, never green");
+  assert.deepEqual(lead?.permissions.pending, []);
+  assert.match(lead?.permissions.error ?? "", /malformed|shape|pendingPermissions/i, "the error names the malformed outcome distinctly");
+});
+
+test("UX-17 A1: genuine-empty is the only green — envelope with an empty pendingPermissions array reads zero-pending truth", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: {} };
+  const { paseo } = fakePaseoFor(workspace);
+  const { roomRuntime, agents } = exposureFixture({
+    ref() {
+      return {
+        current: () => null,
+        refresh: async () => ({ agent: { id: "agent-lead", pendingPermissions: [] }, project: null }),
+      };
+    },
+  });
+  const handlers = createRpcHandlers({ ...runtime, roomRuntime: roomRuntime as never });
+
+  const result = await handlers.roomStatus({ workspaceId: "workspace-1" }, contextWithPaseo({ ...paseo, agents }));
+  const lead = result.seats.find((seat: { role: string }) => seat.role === "lead");
+  assert.equal(lead?.permissions.state, "ok", "a genuinely read empty array is the only honest green");
+  assert.deepEqual(lead?.permissions.pending, []);
+  assert.equal(lead?.permissions.error, null);
+});
+
+test("UX-17 A1: bare-shape snapshot from the current() fast path unwraps identically — both production shapes read through one semantics", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: {} };
+  const { paseo } = fakePaseoFor(workspace);
+  const { roomRuntime, agents } = exposureFixture({
+    ref() {
+      return {
+        // current() in production returns the BARE PaseoAgent (no envelope) —
+        // this is the legitimate unwrapped shape, unlike refresh().
+        current: () => ({ id: "agent-lead", pendingPermissions: [{ id: "perm-9", name: "shell", kind: "tool", title: null }] }),
+        refresh: async () => { throw new Error("refresh must not be consulted when current() has a snapshot"); },
+      };
+    },
+  });
+  const handlers = createRpcHandlers({ ...runtime, roomRuntime: roomRuntime as never });
+
+  const result = await handlers.roomStatus({ workspaceId: "workspace-1" }, contextWithPaseo({ ...paseo, agents }));
+  const lead = result.seats.find((seat: { role: string }) => seat.role === "lead");
+  assert.equal(lead?.permissions.state, "ok");
+  assert.equal(lead?.permissions.pending.length, 1);
+  assert.equal(lead?.permissions.pending[0]?.id, "perm-9");
+});
+
+test("UX-17 A6 ride-along: seat exposure carries seatId so multi-peer rows never collide on a role key", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: {} };
+  const { paseo } = fakePaseoFor(workspace);
+  const roomRuntime = {
+    findRoomForWorkspace: async () => ({
+      roomId: "room-1",
+      seats: {
+        lead: { seatId: "seat-lead", role: "lead", agentId: null, status: "live" },
+      },
+    }),
+  };
+  const handlers = createRpcHandlers({ ...runtime, roomRuntime: roomRuntime as never });
+
+  const result = await handlers.roomStatus({ workspaceId: "workspace-1" }, contextWithPaseo(paseo));
+  const parsed = slpRoomStatusRpc.output.safeParse(result);
+  assert.equal(parsed.success, true, JSON.stringify(parsed.success ? {} : parsed.error?.issues));
+  const lead = result.seats.find((seat: { role: string }) => seat.role === "lead") as { seatId?: string } | undefined;
+  assert.equal(lead?.seatId, "seat-lead", "the wire exposure carries the seat identity, not just the colliding role");
+});
+
+// --- UX-17 A2: lifecycle projection declares its liveness basis honestly ---
+
+test("UX-17 A2: room projection wire carries explicit last-known-write liveness basis — never implied confidence", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: {} };
+  const { paseo } = fakePaseoFor(workspace);
+  const roomRuntime = {
+    findRoomForWorkspace: async () => ({
+      roomId: "room-1",
+      seats: {
+        lead: { seatId: "seat-lead", role: "lead", agentId: "agent-lead", status: "live" },
+      },
+      incidents: [],
+    }),
+  };
+  const handlers = createRpcHandlers({ ...runtime, roomRuntime: roomRuntime as never });
+
+  const result = await handlers.roomStatus({ workspaceId: "workspace-1" }, contextWithPaseo(paseo));
+  const parsed = slpRoomStatusRpc.output.safeParse(result);
+  assert.equal(parsed.success, true, JSON.stringify(parsed.success ? {} : parsed.error?.issues));
+  const projection = result.projection as { livenessBasis?: string };
+  assert.equal(
+    projection.livenessBasis,
+    "last-known-write",
+    "seat liveness is persisted last-write, never re-validated on read — the wire declares exactly that",
+  );
+});
+
+// --- UX-17 A3: resolution failure surfaces typed error, never silent null ---
+
+test("UX-17 A3: selected-workspace resolution failure carries typed selectionError instead of silent null", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: {} };
+  const { paseo } = fakePaseoFor(workspace);
+  const handlers = createRpcHandlers(runtime);
+
+  const result = await handlers.status({ workspaceId: "workspace-never-existed" }, contextWithPaseo(paseo));
+  const parsed = slpStatusRpc.output.safeParse(result);
+  assert.equal(parsed.success, true, JSON.stringify(parsed.success ? {} : parsed.error?.issues));
+  assert.equal(result.selectedWorkspace, null, "no resolution means no workspace truth — and never another workspace's");
+  const shaped = result as { selectionError?: { code: string; message: string } | null };
+  assert.equal(typeof shaped.selectionError?.code, "string", "the failure is typed truth on the wire, not a swallowed silent null");
+  assert.equal(typeof shaped.selectionError?.message, "string");
+});
+
+test("UX-17 A3: successful resolution carries null selectionError — the nullable alone carries unavailability", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: {} };
+  const { paseo } = fakePaseoFor(workspace);
+  const handlers = createRpcHandlers(runtime);
+
+  const result = await handlers.status({ workspaceId: "workspace-1" }, contextWithPaseo(paseo));
+  const parsed = slpStatusRpc.output.safeParse(result);
+  assert.equal(parsed.success, true, JSON.stringify(parsed.success ? {} : parsed.error?.issues));
+  const shaped = result as { selectionError?: unknown };
+  assert.equal(shaped.selectionError, null, "resolution success is explicit null, never an absent field");
+});
+
+// --- UX-17 A4: capability gaps transport through the strict wire ---
+
+test("UX-17 A4: desk-recorded capability gaps transport through operations — never a false-negative empty state", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = await makeRuntime(t);
+  const workspace: FakeWorkspaceState = { id: "workspace-1", workspaceDirectory: cwd, metadata: {} };
+  const { paseo } = fakePaseoFor(workspace);
+  const handlers = createRpcHandlers(runtime);
+
+  const store = await runtime.deskRuntime.open(cwd);
+  await store.recordCapabilityGap(leadActor, {
+    family: "host",
+    capability: "provider-activation",
+    missingPrimitive: "activation module is not registered",
+    neededBy: "SLP activation control plane",
+    ownerAction: "Register the provider activation module before applying activation",
+    evidenceRefs: [],
+  });
+
+  const result = await handlers.status({ workspaceId: "workspace-1" }, contextWithPaseo(paseo));
+  const parsed = slpStatusRpc.output.safeParse(result);
+  assert.equal(parsed.success, true, `strict output schema must accept the transported gaps: ${JSON.stringify(parsed.success ? {} : parsed.error?.issues)}`);
+  const selected = result.selectedWorkspace as { operations?: { capabilityGaps?: Array<Record<string, unknown>> } } | null;
+  const gaps = selected?.operations?.capabilityGaps;
+  assert.equal(Array.isArray(gaps), true, "operations carries the gap list — the desk truth reaches the wire");
+  assert.equal(gaps?.length, 1, "the recorded gap is no longer structurally starved");
+  assert.equal(gaps?.[0]?.capability, "provider-activation");
+  assert.equal(gaps?.[0]?.missingPrimitive, "activation module is not registered");
 });
 
 test("merge queue status exposes integration truth fields through the strict output schema (FIX-05, KI-12 finding 5)", async (t) => {
@@ -1000,7 +1230,7 @@ test("UX-10 room status strict schema rejects unknown keys and requires projecti
     workspace: { workspaceId: "workspace-1", cwd: "x", key: "k" },
     room: null,
     seats: [],
-    projection: { phase: "absent", seats: [], incidents: [], lastError: null },
+    projection: { phase: "absent", seats: [], incidents: [], lastError: null, livenessBasis: "last-known-write" },
   };
   assert.equal(slpRoomStatusRpc.output.safeParse(valid).success, true, "the evolved contract accepts the projection shape");
   assert.equal(

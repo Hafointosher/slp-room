@@ -53,7 +53,15 @@ function labelsAsRecord(labels: readonly string[]): Record<string, string> {
   return Object.fromEntries(labels.map((label) => [label, "true"]));
 }
 
-function agentRefetchResult(value: unknown): Record<string, unknown> | null {
+/**
+ * Production host read-path unwrap semantics. refresh() resolves the
+ * PaseoAgentRefetchResult ENVELOPE { agent, project } while current()
+ * returns the BARE PaseoAgent — both legitimate shapes read through this
+ * one helper, so no consumer ever keys fields off the envelope itself.
+ * (UX-17 A1: exported for the permission-exposure read path; previously
+ * private to the liveness path, which is why the exposure never unwrapped.)
+ */
+export function agentRefetchResult(value: unknown): Record<string, unknown> | null {
   const record = asRecord(value);
   return asRecord(record?.agent) ?? record;
 }

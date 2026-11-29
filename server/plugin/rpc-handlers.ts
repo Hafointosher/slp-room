@@ -15,6 +15,8 @@ import type { DeskRuntime } from "./desk-runtime.ts";
 import type { MergeIntegrationAdapter } from "./merge-adapter.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import type { PluginRoomRuntime, PaseoRoomApi } from "./room-runtime.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { agentRefetchResult } from "./room-runtime.ts";
 
 export interface SlpActivationModule {
   plan(input: Record<string, unknown>): Promise<Record<string, unknown>> | Record<string, unknown>;
@@ -41,6 +43,7 @@ export interface RoomLifecycleProjection {
   readonly seats: Array<{ seatId: string; role: string; status: "planned" | "live" | "dead"; agentId: string | null }>;
   readonly incidents: Array<{ id: string; kind: string; seatId: string | null; detail: string; at: string }>;
   readonly lastError: string | null;
+  readonly livenessBasis: "last-known-write";
 }
 
 /**
@@ -53,7 +56,7 @@ export interface RoomLifecycleProjection {
 export function projectRoomLifecycle(room: unknown): RoomLifecycleProjection {
   const record = asRecord(room);
   if (record === null) {
-    return { phase: "absent", seats: [], incidents: [], lastError: null };
+    return { phase: "absent", seats: [], incidents: [], lastError: null, livenessBasis: "last-known-write" };
   }
   const seatsRaw = asRecord(record.seats);
   const seatValues: unknown[] = Array.isArray(record.seats) ? record.seats : seatsRaw !== null ? Object.values(seatsRaw) : [];
@@ -96,7 +99,10 @@ export function projectRoomLifecycle(room: unknown): RoomLifecycleProjection {
     phase = "starting";
   }
   const lastError = incidents.length > 0 ? incidents[incidents.length - 1]?.detail ?? null : null;
-  return { phase, seats, incidents, lastError };
+  // UX-17 A2: seat.status is persisted last-write, never re-validated on
+  // this read path — the projection declares exactly that basis so no
+  // rendering surface ever presents unvalidated liveness as confident truth.
+  return { phase, seats, incidents, lastError, livenessBasis: "last-known-write" };
 }
 
 /**
@@ -260,6 +266,7 @@ function emptyOperations(status: "absent" | "unavailable", notes: string[]) {
     latestVerdict: null,
     mergeQueue: { depth: 0, queued: 0, running: 0 },
     notes,
+    capabilityGaps: [],
   };
 }
 
@@ -289,6 +296,10 @@ async function buildWorkspaceOperations(runtime: RpcHandlerRuntime, cwd: string)
     const queueItems = Object.values(snapshot.mergeQueue);
     const queued = queueItems.filter((item) => item.status === "queued").length;
     const running = queueItems.filter((item) => item.status === "running").length;
+    // UX-17 A4: desk-recorded capability gaps transport verbatim — the wire
+    // truth is exactly the ledger truth (FIX-05 posture). Sorted stable so the
+    // exposure is deterministic; the tri-state status governs interpretation.
+    const capabilityGaps = Object.values(snapshot.capabilityGaps).sort((left, right) => left.id.localeCompare(right.id));
     return {
       status: "ok" as const,
       activeAssignment: active === null ? null : { id: active.id, status: active.status, revision: active.revision },
@@ -300,6 +311,7 @@ async function buildWorkspaceOperations(runtime: RpcHandlerRuntime, cwd: string)
         : { id: verdict.id, candidateId: verdict.candidateId, decision: verdict.decision, createdAt: verdict.createdAt },
       mergeQueue: { depth: queued + running, queued, running },
       notes: [],
+      capabilityGaps,
     };
   } catch (error) {
     return emptyOperations("unavailable", [(error instanceof Error ? error.message : String(error)).slice(0, 512)]);
@@ -422,6 +434,7 @@ interface SeatPermissionWire {
 
 interface SeatExposureWire {
   readonly role: string;
+  readonly seatId: string;
   readonly agentId: string | null;
   readonly permissions: {
     readonly state: "ok" | "unavailable";
@@ -444,6 +457,7 @@ async function buildSeatExposure(context: PluginHandlerContext, room: unknown): 
   const out: SeatExposureWire[] = [];
   for (const seat of seats) {
     const role = typeof seat.role === "string" ? seat.role : "unknown";
+    const seatId = typeof seat.seatId === "string" && seat.seatId.length > 0 ? seat.seatId : role;
     const agentId = typeof seat.agentId === "string" ? seat.agentId : null;
     let permissions: { state: "ok" | "unavailable"; pending: SeatPermissionWire[]; error: string | null };
     if (agentId === null) {
@@ -457,12 +471,22 @@ async function buildSeatExposure(context: PluginHandlerContext, room: unknown): 
         if (snapshot === null && typeof ref.refresh === "function") {
           snapshot = await ref.refresh();
         }
-        const snapshotRecord = asRecord(snapshot) ?? asRecord((snapshot as { snapshot?: unknown }) ?? null);
-        const pendingRaw = snapshotRecord !== null && Array.isArray(snapshotRecord.pendingPermissions) ? snapshotRecord.pendingPermissions : null;
-        if (pendingRaw === null && snapshot === null) {
-          permissions = { state: "unavailable", pending: [], error: "agent snapshot unavailable" };
+        // UX-17 A1: unwrap through the one production semantics — refresh()
+        // resolves the { agent, project } envelope, current() returns the bare
+        // agent. The pre-UX-17 read keyed pendingPermissions off the envelope
+        // itself, so every seat rendered a false-green zero.
+        const agent = agentRefetchResult(snapshot);
+        // Refresh outcomes are distinguished honestly, never conflated:
+        // refresh-null, malformed snapshot, and genuine empty are different
+        // truths and only the last may render green.
+        if (snapshot === null || snapshot === undefined) {
+          permissions = { state: "unavailable", pending: [], error: "agent snapshot unavailable: refresh returned null — the agent may be gone or unreachable" };
+        } else if (agent === null) {
+          permissions = { state: "unavailable", pending: [], error: "agent snapshot malformed: not a record in any recognized shape" };
+        } else if (!Array.isArray(agent.pendingPermissions)) {
+          permissions = { state: "unavailable", pending: [], error: "agent snapshot malformed: pendingPermissions is missing or not an array — production schema requires it, so its absence means a foreign shape" };
         } else {
-          const pending = (pendingRaw ?? []).slice(0, 64).map((entry) => {
+          const pending = (agent.pendingPermissions as unknown[]).slice(0, 64).map((entry) => {
             const record = asRecord(entry) ?? {};
             return {
               id: String(record.id ?? ""),
@@ -477,7 +501,7 @@ async function buildSeatExposure(context: PluginHandlerContext, room: unknown): 
         permissions = { state: "unavailable", pending: [], error: (error instanceof Error ? error.message : String(error)).slice(0, 1024) };
       }
     }
-    out.push({ role, agentId, permissions });
+    out.push({ role, seatId, agentId, permissions });
   }
   out.sort((left, right) => String(left.role).localeCompare(String(right.role)));
   return out;
@@ -526,6 +550,7 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
       context: PluginHandlerContext,
     ) {
       let selectedWorkspace = null;
+      let selectionError: { code: string; message: string } | null = null;
       if (input.workspaceId !== undefined || input.workspaceCwd !== undefined) {
         try {
           const resolution = await resolveWorkspace(input, context);
@@ -538,8 +563,12 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
             operations,
             room: await workspaceRoomSummary(runtime, resolution.cwd, resolution.workspaceId, resolution.metadata, context),
           };
-        } catch {
+        } catch (error) {
+          // UX-17 A3: resolution failure is typed wire truth, never a silent
+          // null — the client renders honest unknown with the failure detail
+          // instead of guessing, and never borrows another workspace's row.
           selectedWorkspace = null;
+          selectionError = errorShape(error);
         }
       }
 
@@ -576,6 +605,7 @@ export function createRpcHandlers(runtime: RpcHandlerRuntime) {
         plugin: { id: "slp-room" as const, deskSchemaVersion: 1 as const, deskEventSchemaVersion: 1 as const },
         activation: activationAvailable(runtime.activation),
         selectedWorkspace,
+        selectionError,
         workspaces: registry,
       };
     },

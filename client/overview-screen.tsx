@@ -12,7 +12,7 @@ import { describeRpcError, slpWorkspaceEnableRpc } from "./rpc.ts";
 // @ts-ignore
 import { useSlpGlobalStatus } from "./status-store.ts";
 // @ts-ignore
-import { buildLifecycleTruth, buildOverviewModel, countExistingRooms, type OverviewRowView } from "./view-model.ts";
+import { buildLifecycleTruth, buildOverviewModel, countExistingRooms, roomPhaseTone, workspaceRoomTruth, type OverviewRowView } from "./view-model.ts";
 // @ts-ignore
 import {
   ActionButton,
@@ -83,12 +83,21 @@ function WorkspaceRow({
   }));
   const deskError = row.summary?.desk.error ?? null;
   const counts = row.summary?.desk.counts ?? null;
+  // UX-17 A2: the room pill must never light confident green on unvalidated
+  // liveness — and never claim a room the evidence does not carry. Enablement
+  // plus desk health is not room truth; the UX-10 wire summary is.
+  const truth = workspaceRoomTruth(row.summary);
+  const roomTone = truth.phase !== null ? roomPhaseTone(truth.phase) : "muted";
   return (
     <View style={styles.stackItem}>
       <View style={styles.rowBetween}>
         <Text style={styles.bodyText}>{workspace?.title ?? workspace?.name ?? "(workspace)"}</Text>
         {row.enabled ? (
-          <StatusPill label="Phòng SLP" tone={deskError ? "danger" : "success"} styles={styles} theme={theme} />
+          truth.roomExists === true ? (
+            <StatusPill label="Phòng SLP" tone={deskError ? "danger" : roomTone} styles={styles} theme={theme} />
+          ) : (
+            <StatusPill label="Bàn SLP" tone={deskError ? "danger" : "muted"} styles={styles} theme={theme} />
+          )
         ) : (
           <StatusPill label="Chưa bật" tone="muted" styles={styles} theme={theme} />
         )}

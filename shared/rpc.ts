@@ -2,7 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { IncidentSchema, IntegrationAttemptSchema, IntegrationAttestationSchema, MergeQueueItemSchema as DeskMergeQueueItemSchema } from "./desk-schema.ts";
+import { CapabilityGapSchema, IncidentSchema, IntegrationAttemptSchema, IntegrationAttestationSchema, MergeQueueItemSchema as DeskMergeQueueItemSchema } from "./desk-schema.ts";
 
 const workspaceId = z.string().min(1).max(256);
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
@@ -114,6 +114,12 @@ const WorkspaceOperationsSchema = z.strictObject({
   latestVerdict: VerdictRefSchema.nullable(),
   mergeQueue: MergeQueueDepthSchema,
   notes: z.array(z.string().max(512)).max(8),
+  // UX-17 A4 declared evolution: desk capability-gap records transport
+  // verbatim (the FIX-05 reuse-the-desk-schema posture). The tri-state status
+  // governs reading: ok means genuine (empty is true zero-recorded), absent
+  // means no desk exists (true zero), unavailable means unknowable — the
+  // empty state never carries a false negative alone.
+  capabilityGaps: z.array(CapabilityGapSchema).max(256),
 });
 
 /**
@@ -145,6 +151,13 @@ export const RoomProjectionWireSchema = z.strictObject({
   seats: z.array(RoomProjectionSeatSchema).max(64),
   incidents: z.array(RoomIncidentWireSchema).max(256),
   lastError: z.string().max(8192).nullable(),
+  // UX-17 A2 declared evolution: seat liveness is persisted last-write,
+  // never re-validated on read — the wire declares exactly that basis so no
+  // client ever renders unvalidated state as confident truth. A literal, not
+  // an enum: anything else would be a claim the architecture cannot evidence
+  // today; a validated basis is a future strict evolution, never a smuggled
+  // value.
+  livenessBasis: z.literal("last-known-write"),
 });
 
 const WorkspaceRoomSummarySchema = z.strictObject({
@@ -394,6 +407,11 @@ export const slpStatusRpc = defineRpc({
     }),
     activation: ActivationInfoSchema,
     selectedWorkspace: WorkspaceStatusSchema.nullable(),
+    // UX-17 A3 declared evolution: resolution failure is typed wire truth —
+    // required-nullable, never optional. null carries no-failure (or no
+    // selection requested); populated carries exactly why the selection
+    // resolved to nothing, so no client ever has to guess at a silent null.
+    selectionError: ErrorShapeSchema.nullable(),
     workspaces: z.array(WorkspaceStatusSchema).max(256),
   }),
 });
@@ -615,6 +633,10 @@ const SeatPermissionsSchema = z.strictObject({
 
 const RoomSeatExposureSchema = z.strictObject({
   role: z.string().min(1).max(64),
+  // UX-17 A6 ride-along declared evolution: collision-safe seat identity.
+  // Role alone collides across peers (every peer shares role "peer"), which
+  // forced duplicate React keys on the rendering surface.
+  seatId: z.string().min(1).max(256),
   agentId: z.string().max(256).nullable(),
   permissions: SeatPermissionsSchema,
 });

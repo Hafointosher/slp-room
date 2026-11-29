@@ -14,12 +14,17 @@ function snapshot(enabled: boolean): SlpStatusSnapshot {
     latestVerdict: null,
     mergeQueue: { depth: 0, queued: 0, running: 0 },
     notes: [],
+    // UX-17 fixture-shape update: operations now transports capability gaps;
+    // the honest absent shape carries none.
+    capabilityGaps: [],
   };
   return {
     ok: true,
     plugin: { id: "slp-room", deskSchemaVersion: 1, deskEventSchemaVersion: 1 },
     activation: { available: true },
     selectedWorkspace: null,
+    // UX-17 fixture-shape update: selectionError required-nullable.
+    selectionError: null,
     workspaces: [
       {
         workspace: { workspaceId: "ws-1", cwd: "C:\\repo", key: "repo" },

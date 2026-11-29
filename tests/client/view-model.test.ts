@@ -592,6 +592,8 @@ function overviewFixture(input: {
       latestVerdict: null,
       mergeQueue: { depth: 0, queued: 0, running: 0 },
       notes: [],
+      // UX-17 fixture-shape update: operations transports capability gaps.
+      capabilityGaps: [],
     },
     // UX-10 fixture-shape update: room summary required; null carries
     // honest unavailability — these fixtures do not model room state.
@@ -601,6 +603,8 @@ function overviewFixture(input: {
     ok: true,
     plugin: { id: "slp-room", deskSchemaVersion: 1, deskEventSchemaVersion: 1 },
     activation: { available: input.activationAvailable ?? false },
+    // UX-17 fixture-shape update: selectionError required-nullable.
+    selectionError: null,
     selectedWorkspace: input.selected ? entryFor(input.selected.id, input.selected.enabled) : null,
     workspaces: (input.registry ?? []).map((entry) => entryFor(entry.id, entry.enabled, entry.cwd)),
   };
@@ -812,12 +816,16 @@ test("UX-10 countExistingRooms counts only evidenced rooms, never desks or unkno
   assert.equal(countExistingRooms(entries), 2, "running + partial-failed count; desk-only, unknown, and disabled never do");
 });
 
-test("UX-10 render truth: every banner state maps to projection truth and retry renders only when genuinely reachable", async () => {
+test("UX-10 render truth, UX-17 evolved: every banner state maps to projection truth — running is never confident green on unvalidated liveness", async () => {
   const { roomPhaseLabel, roomPhaseTone, roomRetryReachable } = await import("../../client/view-model.ts");
   const phases = ["absent", "starting", "running", "partial-failed", "failed"] as const;
   const labels = new Set(phases.map((phase) => roomPhaseLabel(phase)));
   assert.equal(labels.size, phases.length, "every phase renders a distinct honest label — no collapsed states");
-  assert.equal(roomPhaseTone("running"), "success");
+  // UX-17 A2 pin evolution (the pre-UX-17 pin asserted "success" here — it
+  // enshrined the lie): seat.status is last-known-write, never re-validated on
+  // read, so a running phase carries no validated-liveness evidence and must
+  // never render confident green. Muted is the honest no-claim tone.
+  assert.equal(roomPhaseTone("running"), "muted", "unvalidated liveness never renders confident green");
   assert.equal(roomPhaseTone("failed"), "danger");
   assert.equal(roomPhaseTone("partial-failed"), "warning");
 
@@ -825,8 +833,13 @@ test("UX-10 render truth: every banner state maps to projection truth and retry 
   assert.equal(roomRetryReachable("partial-failed", true), true);
   assert.equal(roomRetryReachable("absent", true), true, "requested-but-absent room can be started");
   assert.equal(roomRetryReachable("absent", false), false, "an unrequested absent room has nothing to retry — decorative affordance forbidden");
-  assert.equal(roomRetryReachable("running", true), false, "a healthy room has no retry to offer");
-  assert.equal(roomRetryReachable("starting", true), false, "a starting room is already in motion");
+  // UX-17 A2 recovery-trap elimination (the pre-UX-17 pin asserted false here —
+  // it enshrined the trap): startRoom re-validates every recorded-live seat
+  // through the liveness path (orchestrator ensureCoreSeat evidence), so the
+  // verify affordance is genuinely meaningful in exactly the states where
+  // agents may have died out-of-band. Hiding it trapped the operator.
+  assert.equal(roomRetryReachable("running", true), true, "running is precisely where out-of-band death hides — verification must stay reachable");
+  assert.equal(roomRetryReachable("starting", true), true, "a starting room continues interrupted launches through the same path — never a duplicate (liveness-checked, serialized)");
 });
 
 test("UX-11 recovery truth: the start affordance renders only when restart genuinely recovers, replace only for dead seats", async () => {
@@ -840,6 +853,7 @@ test("UX-11 recovery truth: the start affordance renders only when restart genui
     seats: seats.map((seat) => ({ seatId: seat.seatId, role: seat.seatId, status: seat.status, agentId: null })),
     incidents: [],
     lastError: null,
+    livenessBasis: "last-known-write",
   });
 
   // Upgrade path: requested room that never materialized — start creates it.
@@ -868,7 +882,11 @@ test("UX-11 recovery truth: the start affordance renders only when restart genui
   );
   assert.equal(roomStartAffordanceUseful(allDead, true), false, "dead seats do not resurrect through restart — replaceSeat is the genuine path");
 
-  // Healthy and in-motion rooms never offer the affordance.
+  // UX-17 A2 evolution: recorded-live seats make the affordance genuinely useful
+  // in every phase — verification is what restart means for them. The pre-UX-17
+  // pin asserted false for a running room; that enshrined the recovery trap,
+  // because out-of-band death never updates the store and the operator had no
+  // reachable path that re-validates liveness.
   const running = projection(
     [
       { seatId: "supervisor", status: "live" },
@@ -877,9 +895,9 @@ test("UX-11 recovery truth: the start affordance renders only when restart genui
     ],
     "running",
   );
-  assert.equal(roomStartAffordanceUseful(running, true), false);
+  assert.equal(roomStartAffordanceUseful(running, true), true, "live seats are re-validated through the start path — the manual verify affordance the trap hid");
   const starting = projection([{ seatId: "lead", status: "planned" }], "starting");
-  assert.equal(roomStartAffordanceUseful(starting, true), false, "a starting room is already in motion — no duplicate launch");
+  assert.equal(roomStartAffordanceUseful(starting, true), true, "planned seats continue through the same serialized, liveness-checked path — never a duplicate");
 
   // Per-seat replace: dead seats only — live seats are refused by the orchestrator anyway,
   // and planned seats need no replacement since restart launches them.
@@ -889,4 +907,165 @@ test("UX-11 recovery truth: the start affordance renders only when restart genui
   assert.equal(seatReplaceUseful(deadSeat), true);
   assert.equal(seatReplaceUseful(liveSeat), false);
   assert.equal(seatReplaceUseful(plannedSeat), false);
+});
+
+// ---------------------------------------------------------------------------
+// SLP-UX-17: truth-layer honesty repair pins
+// ---------------------------------------------------------------------------
+
+test("UX-17 A3: resolution failure never borrows another workspace's truth — no selectedWorkspace means unknown, never the first registry row", async () => {
+  const foreignEntry = {
+    workspace: { workspaceId: "ws-foreign", cwd: "C:/repo/foreign", key: "workspace-v1:foreign" },
+    enabled: true,
+    desk: deskStatus(),
+    operations: { status: "ok", activeAssignment: null, latestCandidate: null, latestVerdict: null, mergeQueue: { depth: 0, queued: 0, running: 0 }, notes: [], capabilityGaps: [] },
+    room: null,
+  };
+  const result = normalizeSlpStatus({
+    ok: true,
+    plugin: { id: "slp-room", deskSchemaVersion: 1, deskEventSchemaVersion: 1 },
+    activation: { available: true },
+    // Resolution failed server-side: selectedWorkspace is null AND the wire
+    // carries the typed selectionError. The pre-UX-17 normalizer fell back to
+    // the first registry entry in exactly this state — rendering ws-foreign's
+    // truth under the panel's own workspace name.
+    selectedWorkspace: null,
+    selectionError: { code: "SLP_PLUGIN_RPC_ERROR", message: "workspace cwd is unavailable for workspace ws-mine" },
+    workspaces: [foreignEntry],
+  });
+  assert.equal(result.value.workspaceId, null, "unknown selection renders unknown — never the foreign workspace id");
+  assert.notEqual(result.value.workspaceId, "ws-foreign", "another workspace's truth is never borrowed");
+  assert.notEqual(result.value.workspacePath, "C:/repo/foreign", "not even the foreign cwd leaks into the view");
+  assert.equal(
+    result.issues.some((issue) => issue.includes("ws-mine") || issue.includes("resolve") || issue.includes("workspace")),
+    true,
+    "the resolution failure surfaces as an honest data-quality note with the failure detail",
+  );
+});
+
+test("UX-17 A3: a well-formed selectedWorkspace still reads exactly its own truth — no regression of the honest path", async () => {
+  const result = normalizeSlpStatus({
+    ok: true,
+    plugin: { id: "slp-room", deskSchemaVersion: 1, deskEventSchemaVersion: 1 },
+    activation: { available: true },
+    selectedWorkspace: {
+      workspace: { workspaceId: "ws-mine", cwd: "C:/repo/mine", key: "workspace-v1:mine" },
+      enabled: true,
+      desk: deskStatus(),
+      operations: { status: "ok", activeAssignment: null, latestCandidate: null, latestVerdict: null, mergeQueue: { depth: 0, queued: 0, running: 0 }, notes: [], capabilityGaps: [] },
+      room: null,
+    },
+    selectionError: null,
+    workspaces: [],
+  });
+  assert.equal(result.value.workspaceId, "ws-mine");
+  assert.equal(result.recognized, true);
+});
+
+test("UX-17 A4: capability gaps transport through operations reaches the view model — the false-negative starvation is over", async () => {
+  const result = normalizeSlpStatus({
+    ok: true,
+    plugin: { id: "slp-room", deskSchemaVersion: 1, deskEventSchemaVersion: 1 },
+    activation: { available: true },
+    selectedWorkspace: {
+      workspace: { workspaceId: "ws-mine", cwd: "C:/repo/mine", key: "workspace-v1:mine" },
+      enabled: true,
+      desk: deskStatus(),
+      operations: {
+        status: "ok",
+        activeAssignment: null,
+        latestCandidate: null,
+        latestVerdict: null,
+        mergeQueue: { depth: 0, queued: 0, running: 0 },
+        notes: [],
+        capabilityGaps: [
+          {
+            schemaVersion: 1,
+            id: "gap-1",
+            family: "host",
+            capability: "provider-activation",
+            missingPrimitive: "activation module is not registered",
+            neededBy: "SLP activation control plane",
+            ownerAction: "Register the provider activation module",
+            status: "open",
+            evidenceRefs: [],
+            firstSeenAt: "2026-01-01T00:00:00Z",
+            lastSeenAt: "2026-01-01T00:00:00Z",
+          },
+        ],
+      },
+      room: null,
+    },
+    selectionError: null,
+    workspaces: [],
+  });
+  assert.equal(result.value.capabilityGaps.length, 1, "desk-recorded gaps render — never starved by contract shape again");
+  assert.equal(result.value.capabilityGaps[0]?.capability, "provider-activation");
+  assert.equal(result.value.capabilityGaps[0]?.missingPrimitive, "activation module is not registered");
+});
+
+test("UX-17 A4: unavailable operations means unknown gaps — a data-quality note, never a silent zero-recorded claim", async () => {
+  const result = normalizeSlpStatus({
+    ok: true,
+    plugin: { id: "slp-room", deskSchemaVersion: 1, deskEventSchemaVersion: 1 },
+    activation: { available: true },
+    selectedWorkspace: {
+      workspace: { workspaceId: "ws-mine", cwd: "C:/repo/mine", key: "workspace-v1:mine" },
+      enabled: true,
+      desk: deskStatus(),
+      operations: {
+        status: "unavailable",
+        activeAssignment: null,
+        latestCandidate: null,
+        latestVerdict: null,
+        mergeQueue: { depth: 0, queued: 0, running: 0 },
+        notes: ["event log corrupt"],
+        capabilityGaps: [],
+      },
+      room: null,
+    },
+    selectionError: null,
+    workspaces: [],
+  });
+  assert.equal(result.value.capabilityGaps.length, 0);
+  assert.equal(
+    result.issues.some((issue) => /capability/i.test(issue) && /(không đọc được|unavailable)/i.test(issue)),
+    true,
+    "unavailable operations surfaces unknown-gaps honesty — the empty state never carries a false zero alone",
+  );
+});
+
+test("UX-17 A2: normalizeRoomProjection carries the liveness basis and conservative-defaults unknown basis to unvalidated", async () => {
+  const { normalizeRoomProjection } = await import("../../client/view-model.ts");
+  const declared = normalizeRoomProjection({
+    projection: { phase: "running", seats: [], incidents: [], lastError: null, livenessBasis: "last-known-write" },
+  });
+  assert.equal(declared.recognized, true);
+  assert.equal(declared.value.livenessBasis, "last-known-write", "the declared wire basis reaches the view model verbatim");
+
+  const missing = normalizeRoomProjection({
+    projection: { phase: "running", seats: [], incidents: [], lastError: null },
+  });
+  assert.equal(
+    missing.value.livenessBasis,
+    "last-known-write",
+    "a missing or foreign basis degrades to the conservative unvalidated reading — never invented confidence",
+  );
+});
+
+test("UX-17 A2: the unvalidated-liveness qualifier derives for phases with live seats and never for absent truth", async () => {
+  const { roomLivenessTruthNote } = await import("../../client/view-model.ts");
+  type Projection = import("../../client/view-model.js").RoomProjectionView;
+  const projection = (seats: Array<{ status: "planned" | "live" | "dead" }>, phase: Projection["phase"]): Projection => ({
+    phase,
+    seats: seats.map((seat, index) => ({ seatId: `seat-${index}`, role: "lead", status: seat.status, agentId: null })),
+    incidents: [],
+    lastError: null,
+    livenessBasis: "last-known-write",
+  });
+  const runningNote = roomLivenessTruthNote(projection([{ status: "live" }], "running"));
+  assert.equal(typeof runningNote, "string", "recorded-live seats on last-known-write basis carry the honest unvalidated note");
+  assert.match(runningNote ?? "", /ghi nhận|xác minh/i, "the note names the last-known-write semantics in operator language");
+  assert.equal(roomLivenessTruthNote(projection([], "absent")), null, "no live seats means no liveness claim to qualify");
+  assert.equal(roomLivenessTruthNote(projection([{ status: "dead" }], "failed")), null, "dead seats are recorded truth, not unvalidated liveness");
 });

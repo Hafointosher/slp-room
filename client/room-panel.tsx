@@ -13,6 +13,7 @@ import {
   normalizeRoomProjection,
   normalizeRoomStatusSeats,
   normalizeSlpStatus,
+  roomLivenessTruthNote,
   roomPhaseLabel,
   roomPhaseTone,
   roomStartAffordanceUseful,
@@ -288,6 +289,9 @@ export function RoomPanel({
           {projection.lastError !== null ? (
             <Text style={styles.mutedText}>{`Lỗi gần nhất: ${projection.lastError}`}</Text>
           ) : null}
+          {roomLivenessTruthNote(projection) !== null ? (
+            <Text style={styles.mutedText}>{roomLivenessTruthNote(projection)}</Text>
+          ) : null}
           {projection.seats.length > 0 ? (
             <View style={styles.stackItem}>
               {projection.seats.map((seat) => (
@@ -344,7 +348,7 @@ export function RoomPanel({
           <EmptyState title="Không có seat nào hoặc chưa có room cho workspace này." styles={styles} />
         ) : (
           (roomStatus.data?.normalized.value ?? []).map((seat) => (
-            <View key={seat.role} style={styles.stackItem}>
+            <View key={seat.seatId} style={styles.stackItem}>
               <View style={styles.rowBetween}>
                 <Text style={styles.bodyText}>{seat.role}</Text>
                 <StatusPill
@@ -368,7 +372,7 @@ export function RoomPanel({
       </Section>
       <MergeQueueView items={room.mergeQueue} styles={styles} theme={theme} />
       <AcceptanceSection items={room.acceptance} styles={styles} theme={theme} />
-      <CapabilityGapsSection gaps={room.capabilityGaps} styles={styles} theme={theme} />
+      <CapabilityGapsSection gaps={room.capabilityGaps} unavailable={room.capabilityGapsUnavailable} styles={styles} theme={theme} />
       <EvidenceSection refs={room.evidenceRefs} styles={styles} />
       <Section
         title="Diagnostics contract"

@@ -142,6 +142,8 @@ export interface SlpStatusView {
   attention: AttentionItemView[];
   mergeQueue: MergeQueueItemView[];
   capabilityGaps: CapabilityGapView[];
+  /** UX-17 A4: true when operations truth is unavailable — the gaps array is then unknowable, never a genuine zero-recorded, and the rendering surface must say so instead of the empty-state copy. */
+  capabilityGapsUnavailable: boolean;
   acceptance: AcceptanceItemView[];
   evidenceRefs: EvidenceRefView[];
   generatedAt: string | null;
@@ -1130,6 +1132,7 @@ export function createEmptySlpStatus(): SlpStatusView {
     attention: [],
     mergeQueue: [],
     capabilityGaps: [],
+    capabilityGapsUnavailable: false,
     acceptance: [],
     evidenceRefs: [],
     generatedAt: null,
@@ -1137,21 +1140,19 @@ export function createEmptySlpStatus(): SlpStatusView {
   };
 }
 
+/**
+ * UX-17 A3: the selected workspace record is exactly the wire's
+ * selectedWorkspace — or nothing. The pre-UX-17 fallback matched (with the
+ * wrong nesting) or outright returned the first registry entry, so a
+ * resolution failure rendered ANOTHER workspace's truth under this
+ * workspace's name. Borrowed truth is worse than unknown: elimination, not
+ * correction — there is no legitimate fallback because the modern wire
+ * carries the selection explicitly.
+ */
 function selectWorkspaceRecord(root: Record<string, unknown>): Record<string, unknown> | null {
   const selected = root.selectedWorkspace;
   if (isRecord(selected)) return selected;
-  const entries = collectionEntries(root.workspaces, ["items", "workspaces"]).filter(
-    (entry): entry is CollectionEntry & { value: Record<string, unknown> } => isRecord(entry.value),
-  );
-  if (entries.length === 0) return null;
-  const wanted = textFrom(root, ["workspaceId", "selectedWorkspaceId", "workspace"]);
-  if (wanted) {
-    const match = entries.find((entry) =>
-      [textFrom(entry.value, ["workspaceId", "id", "workspaceKey", "key"]), entry.key].includes(wanted),
-    );
-    if (match) return match.value;
-  }
-  return entries[0]?.value ?? null;
+  return null;
 }
 
 function hasDeskStatusShape(record: Record<string, unknown>): boolean {
@@ -1171,6 +1172,7 @@ export function normalizeSlpStatus(payload: unknown): Normalized<SlpStatusView> 
         attention: [],
         mergeQueue: [],
         capabilityGaps: [],
+        capabilityGapsUnavailable: false,
         acceptance: [],
         evidenceRefs: [],
         generatedAt: null,
@@ -1195,7 +1197,12 @@ export function normalizeSlpStatus(payload: unknown): Normalized<SlpStatusView> 
   const enabled = booleanFrom(root, ["enabled", "active"]) ??
     (workspaceRecord ? booleanFrom(workspaceRecord, ["enabled", "active"]) : null) ??
     (activationRecord ? booleanFrom(activationRecord, ["enabled", "active"]) : null);
+  // UX-17 A4: the modern wire transports desk capability gaps inside the
+  // per-workspace operations truth section. The lookup prefers it there;
+  // legacy root/snapshot shapes stay readable.
+  const operationsRecord = workspaceRecord && isRecord(workspaceRecord.operations) ? workspaceRecord.operations : null;
   const gapsInput = firstPresent(root, ["capabilityGaps", "gaps"]) ??
+    (operationsRecord ? firstPresent(operationsRecord, ["capabilityGaps"]) : undefined) ??
     (workspaceRecord ? firstPresent(workspaceRecord, ["capabilityGaps", "gaps"]) : undefined) ??
     (isRecord(snapshot) ? firstPresent(snapshot, ["capabilityGaps", "gaps"]) : undefined);
   const gaps = normalizeCapabilityGaps(gapsInput);
@@ -1241,6 +1248,18 @@ export function normalizeSlpStatus(payload: unknown): Normalized<SlpStatusView> 
   };
 
   issues.push(...providers.issues, ...desk.issues, ...attention.issues, ...mergeQueue.issues, ...acceptance.issues, ...gaps.issues);
+  // UX-17 A3: a typed resolution failure surfaces as an honest note with the
+  // failure detail — the operator sees why the selection is unknown, and no
+  // borrowed row ever fills the silence.
+  if (isRecord(root.selectionError)) {
+    const detail = textFrom(root.selectionError, ["message"]) ?? "resolution failed";
+    issues.push(`Không resolve được workspace đã chọn: ${detail}`);
+  }
+  // UX-17 A4: unavailable operations means gap truth is unknowable — the
+  // empty state never carries a false zero-recorded claim alone.
+  if (operationsRecord !== null && operationsRecord.status === "unavailable") {
+    issues.push("Capability gaps không đọc được — desk operations unavailable; trạng thái trống không phải bằng chứng zero-recorded.");
+  }
   const recognized = [
     activationInput,
     providersInput,
@@ -1268,6 +1287,7 @@ export function normalizeSlpStatus(payload: unknown): Normalized<SlpStatusView> 
     attention: attention.value,
     mergeQueue: mergeQueue.value,
     capabilityGaps: gaps.value,
+    capabilityGapsUnavailable: operationsRecord !== null && operationsRecord.status === "unavailable",
     acceptance: acceptance.value,
     evidenceRefs: [],
     generatedAt: timeFrom(root, ["generatedAt", "probedAt", "updatedAt"]),
@@ -1401,6 +1421,7 @@ export interface SeatPermissionView {
 
 export interface SeatPermissionsView {
   readonly role: string;
+  readonly seatId: string;
   readonly agentId: string | null;
   readonly state: "ok" | "unavailable";
   readonly pending: readonly SeatPermissionView[];
@@ -1430,6 +1451,7 @@ export function normalizeRoomStatusSeats(input: unknown): Normalized<RoomStatusS
     }
     out.push({
       role: typeof seat.role === "string" ? seat.role : "unknown",
+      seatId: typeof seat.seatId === "string" && seat.seatId.length > 0 ? seat.seatId : (typeof seat.role === "string" ? seat.role : "unknown"),
       agentId: typeof seat.agentId === "string" ? seat.agentId : null,
       state: permissions !== null && permissions.state === "ok" ? "ok" : "unavailable",
       pending,
@@ -1466,6 +1488,7 @@ export interface RoomProjectionView {
   readonly seats: readonly RoomProjectionSeatView[];
   readonly incidents: readonly RoomIncidentView[];
   readonly lastError: string | null;
+  readonly livenessBasis: "last-known-write";
 }
 
 const ROOM_PHASES: readonly RoomPhase[] = ["absent", "starting", "running", "partial-failed", "failed"];
@@ -1475,7 +1498,7 @@ function roomPhaseFrom(value: unknown): RoomPhase | null {
 }
 
 export function normalizeRoomProjection(input: unknown): Normalized<RoomProjectionView> {
-  const fallback: RoomProjectionView = { phase: "absent", seats: [], incidents: [], lastError: null };
+  const fallback: RoomProjectionView = { phase: "absent", seats: [], incidents: [], lastError: null, livenessBasis: "last-known-write" };
   if (!isRecord(input) || !isRecord(input.projection)) {
     return { value: fallback, issues: [], recognized: false };
   }
@@ -1515,6 +1538,10 @@ export function normalizeRoomProjection(input: unknown): Normalized<RoomProjecti
       seats,
       incidents,
       lastError: typeof projection.lastError === "string" ? projection.lastError : null,
+      // UX-17 A2: the wire literal is the only honest basis the architecture
+      // can produce; anything missing or foreign degrades to the same
+      // conservative unvalidated reading — never invented confidence.
+      livenessBasis: "last-known-write",
     },
     issues: [],
     recognized: true,
@@ -1580,7 +1607,9 @@ export function roomPhaseLabel(phase: RoomPhase): string {
 export function roomPhaseTone(phase: RoomPhase): "success" | "warning" | "danger" | "muted" {
   switch (phase) {
     case "running":
-      return "success";
+      // UX-17 A2: running is last-known-write, never validated — confident
+      // green was the lie. Muted is the honest no-claim tone.
+      return "muted";
     case "starting":
       return "muted";
     case "partial-failed":
@@ -1592,10 +1621,17 @@ export function roomPhaseTone(phase: RoomPhase): "success" | "warning" | "danger
   }
 }
 
-/** Retry is genuinely reachable only when a room start can mean something: a degraded or failed room, or a requested room that never materialized. */
+/**
+ * Retry/verify is genuinely reachable whenever a room start can mean
+ * something. UX-17 A2 evolution: startRoom re-validates every recorded-live
+ * seat through the liveness path (orchestrator ensureCoreSeat evidence), so
+ * the affordance is meaningful in exactly the states where agents may have
+ * died out-of-band — running most of all, since out-of-band death never
+ * updates the store. Hiding it there was the recovery trap.
+ */
 export function roomRetryReachable(phase: RoomPhase, requested: boolean): boolean {
-  if (phase === "failed" || phase === "partial-failed") return true;
-  return phase === "absent" && requested;
+  if (phase === "absent") return requested;
+  return true;
 }
 
 /**
@@ -1610,7 +1646,24 @@ export function roomRetryReachable(phase: RoomPhase, requested: boolean): boolea
 export function roomStartAffordanceUseful(projection: RoomProjectionView, requested: boolean): boolean {
   if (!roomRetryReachable(projection.phase, requested)) return false;
   if (projection.phase === "absent") return true;
-  return projection.seats.some((seat) => seat.status === "planned");
+  // UX-17 A2 evolution: restart means two genuine things — re-launching
+  // planned seats AND re-validating recorded-live ones. Either makes the
+  // affordance useful. Only an all-dead room recovers nothing through it
+  // (replaceSeat is the genuine path there) — decorative wiring stays forbidden.
+  return projection.seats.some((seat) => seat.status === "planned" || seat.status === "live");
+}
+
+/**
+ * UX-17 A2 render truth: the unvalidated-liveness qualifier. Recorded-live
+ * seats on the last-known-write basis are never evidence of current life —
+ * the honest note says so and names the verification path. null when there
+ * is no liveness claim to qualify (no live seats, or a validated basis —
+ * which the architecture cannot produce today but must honor if it ever can).
+ */
+export function roomLivenessTruthNote(projection: RoomProjectionView): string | null {
+  if (projection.livenessBasis !== "last-known-write") return null;
+  if (!projection.seats.some((seat) => seat.status === "live")) return null;
+  return "Liveness theo ghi nhận cuối — chưa xác minh. Khởi động lại phòng để xác minh seat còn sống.";
 }
 
 /** Per-seat replace reachability: dead seats only. Live seats are refused by the orchestrator regardless; planned seats need no replacement since restart launches them. */

@@ -16,8 +16,10 @@ export function SlpWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItemPr
   // room claim. Room tone carries health: degraded phases are visible.
   const truth = workspaceRoomTruth(summary);
   if (truth.roomExists === true) {
+    // UX-17 A2: running is last-known-write, never validated — confident
+    // green was the lie. Only failure evidence earns a non-muted tone.
     const tone =
-      truth.phase === "running" ? "success" : truth.phase === "partial-failed" || truth.phase === "failed" ? "warning" : "muted";
+      truth.phase === "partial-failed" || truth.phase === "failed" ? "warning" : "muted";
     return <WorkspaceRowBadge icon="Network" label="Phòng SLP" tone={tone} />;
   }
   return <WorkspaceRowBadge icon="Network" label="Bàn SLP" tone="muted" />;

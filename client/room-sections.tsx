@@ -214,10 +214,13 @@ export function AcceptanceSection({
 
 export function CapabilityGapsSection({
   gaps,
+  unavailable = false,
   styles,
   theme,
 }: {
   gaps: readonly CapabilityGapView[];
+  /** UX-17 A4: true when the gap transport is unavailable — the empty state is then unknowable, never a genuine zero-recorded, and the copy must say so. */
+  unavailable?: boolean;
   styles: UiStyles;
   theme: Theme;
 }) {
@@ -228,11 +231,19 @@ export function CapabilityGapsSection({
       styles={styles}
     >
       {gaps.length === 0 ? (
-        <EmptyState
-          title="Chưa có capability gap nào được ghi nhận."
-          detail="Điều này chỉ đúng trong phạm vi probe hiện tại; capability chưa probe vẫn là unknown."
-          styles={styles}
-        />
+        unavailable ? (
+          <EmptyState
+            title="Không đọc được capability gaps."
+            detail="Desk operations unavailable — trạng thái trống không phải bằng chứng zero-recorded; desk có thể đang ghi nhận gaps mà client không đọc được."
+            styles={styles}
+          />
+        ) : (
+          <EmptyState
+            title="Chưa có capability gap nào được ghi nhận."
+            detail="Điều này chỉ đúng trong phạm vi probe hiện tại; capability chưa probe vẫn là unknown."
+            styles={styles}
+          />
+        )
       ) : (
         gaps.map((gap, index) => (
           <View key={gap.id} style={index === 0 ? { gap: 6 } : styles.stackItem}>

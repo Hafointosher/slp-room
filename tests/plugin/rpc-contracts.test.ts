@@ -74,6 +74,10 @@ test("status and ping outputs parse the documented English runtime shape", () =>
     plugin: { id: "slp-room", deskSchemaVersion: 1, deskEventSchemaVersion: 1 },
     activation: { available: false, reason: "activation module is not registered" },
     selectedWorkspace: null,
+    // UX-17 A3 declared evolution: resolution failure is typed truth on the
+    // wire — required-nullable, null carries no-failure (or no selection
+    // requested), never an optional field (strictness unweakened).
+    selectionError: null,
     workspaces: [],
   });
   assert.equal(status.ok, true);
@@ -107,6 +111,24 @@ test("status and ping outputs parse the documented English runtime shape", () =>
   // per-workspace operations truth section; fixtures carry it exactly as the
   // handler projects it. No assertion is weakened - the parse contract pins
   // the extended shape.
+  // UX-17 A4 declared evolution: operations transports the desk capability-gap
+  // records verbatim (same reuse-the-desk-schema posture as FIX-05). The
+  // tri-state status governs reading: ok means the list is genuine (empty is
+  // true zero-recorded), absent means no desk exists (true zero), unavailable
+  // means unknowable — never a false-negative either way.
+  const gapRecord = {
+    schemaVersion: 1,
+    id: "gap-1",
+    family: "host",
+    capability: "provider-activation",
+    missingPrimitive: "activation module is not registered",
+    neededBy: "SLP activation control plane",
+    ownerAction: "Register the provider activation module",
+    status: "open",
+    evidenceRefs: [],
+    firstSeenAt: "2026-01-01T00:00:00.000Z",
+    lastSeenAt: "2026-01-01T00:00:00.000Z",
+  };
   const operationsOk = {
     status: "ok" as const,
     activeAssignment: { id: "assignment-1", status: "in_progress", revision: 2 },
@@ -114,6 +136,7 @@ test("status and ping outputs parse the documented English runtime shape", () =>
     latestVerdict: null,
     mergeQueue: { depth: 0, queued: 0, running: 0 },
     notes: [],
+    capabilityGaps: [gapRecord],
   };
   const operationsAbsent = {
     status: "absent" as const,
@@ -122,11 +145,13 @@ test("status and ping outputs parse the documented English runtime shape", () =>
     latestVerdict: null,
     mergeQueue: { depth: 0, queued: 0, running: 0 },
     notes: [],
+    capabilityGaps: [],
   };
   const populated = slpStatusRpc.output.parse({
     ok: true,
     plugin: { id: "slp-room", deskSchemaVersion: 1, deskEventSchemaVersion: 1 },
     activation: { available: true },
+    selectionError: null,
     selectedWorkspace: {
       workspace: { workspaceId: "ws-enabled", cwd: "C:\\Users\\Test User\\demo repo", key: "workspace-v1:" + "0".repeat(64) },
       enabled: true,
@@ -336,4 +361,80 @@ test("UX-11 slpRpcContracts registry includes the UI-consumed seat replace contr
   const { slpRpcContracts } = await import("../../shared/rpc.ts");
   const names = slpRpcContracts.map((contract) => contract.name);
   assert.equal(names.includes("slp_seat_replace"), true, "the panel invocation surface is a registered client contract like room start");
+});
+
+test("UX-17 A2: room projection wire REQUIRES the liveness-basis declaration — strict evolution, never optional", () => {
+  const base = {
+    ok: true,
+    workspace: { workspaceId: "ws-1", cwd: "C:\\repo", key: "workspace-v1:" + "0".repeat(64) },
+    room: null,
+    seats: [],
+    projection: {
+      phase: "running",
+      seats: [{ seatId: "seat-lead", role: "lead", status: "live", agentId: "agent-1" }],
+      incidents: [],
+      lastError: null,
+      livenessBasis: "last-known-write",
+    },
+  };
+  assert.equal(slpRoomStatusRpc.output.safeParse(base).success, true, "the declared basis passes the strict contract");
+  const missing = { ...base, projection: { ...(base.projection as Record<string, unknown>) } as never };
+  delete (missing.projection as Record<string, unknown>).livenessBasis;
+  assert.equal(
+    slpRoomStatusRpc.output.safeParse(missing).success,
+    false,
+    "basis is required — a projection without its honesty declaration is not wire truth",
+  );
+  const foreign = { ...base, projection: { ...base.projection, livenessBasis: "continuously-monitored" } };
+  assert.equal(
+    slpRoomStatusRpc.output.safeParse(foreign).success,
+    false,
+    "a basis the architecture cannot evidence is rejected — confidence can never be smuggled",
+  );
+});
+
+test("UX-17 A6: seat exposure wire REQUIRES seatId — role alone collides across peers", () => {
+  const seat = {
+    role: "peer",
+    seatId: "peer-seat-abc",
+    agentId: "agent-1",
+    permissions: { state: "ok", pending: [], error: null },
+  };
+  const base = {
+    ok: true,
+    workspace: { workspaceId: "ws-1", cwd: "C:\\repo", key: "workspace-v1:" + "0".repeat(64) },
+    room: null,
+    seats: [seat],
+    projection: { phase: "running", seats: [], incidents: [], lastError: null, livenessBasis: "last-known-write" },
+  };
+  assert.equal(slpRoomStatusRpc.output.safeParse(base).success, true);
+  const missing = { ...base, seats: [{ role: "peer", agentId: "agent-1", permissions: { state: "ok", pending: [], error: null } }] };
+  assert.equal(slpRoomStatusRpc.output.safeParse(missing).success, false, "seatId is required — collision-safe identity is wire truth");
+});
+
+test("UX-17 A3/A4: status output strictness unweakened — smuggled keys rejected alongside the declared evolution", () => {
+  const valid = {
+    ok: true,
+    plugin: { id: "slp-room", deskSchemaVersion: 1, deskEventSchemaVersion: 1 },
+    activation: { available: true },
+    selectedWorkspace: null,
+    selectionError: null,
+    workspaces: [],
+  };
+  assert.equal(slpStatusRpc.output.safeParse(valid).success, true);
+  assert.equal(
+    slpStatusRpc.output.safeParse({ ...valid, unknownSmuggledField: true }).success,
+    false,
+    "unknown keys remain rejected — the evolution declared new fields, it did not weaken strictness",
+  );
+  // selectionError required: omitting it entirely is not wire truth.
+  const omitted: Record<string, unknown> = { ...valid };
+  delete omitted.selectionError;
+  assert.equal(slpStatusRpc.output.safeParse(omitted).success, false, "required-nullable carries unavailability — never optional");
+  // Typed failure shape passes.
+  assert.equal(
+    slpStatusRpc.output.safeParse({ ...valid, selectionError: { code: "SLP_PLUGIN_RPC_ERROR", message: "resolution failed" } }).success,
+    true,
+    "the typed resolution failure is first-class wire truth",
+  );
 });
