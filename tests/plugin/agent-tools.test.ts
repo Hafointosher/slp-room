@@ -158,6 +158,7 @@ test("required SLP desk tools are present with valid snake_case names and strict
       "slp_assignment_create",
       "slp_assignment_update",
       "slp_peer_assign",
+      "slp_dispatch_send",
       "slp_handoff_submit",
       "slp_candidate_register",
       "slp_snapshot_compute",
@@ -966,4 +967,159 @@ test("slp_assignment_list defaults to full projection and supports the exact-key
   for (const omitted of ["goal", "acceptance", "scope", "schemaVersion", "createdBy"]) {
     assert.equal(omitted in entry, false, `summary omits ${omitted}`);
   }
+});
+
+
+// ---------------------------------------------------------------------------
+// SLP-WS4-02a: slp_dispatch_send - the room-mediated dispatch wrapper tool
+// ---------------------------------------------------------------------------
+
+function dispatchRoom(seatOverrides: Record<string, unknown> = {}) {
+  return {
+    roomId: "room-1",
+    workspaceId: "workspace-1",
+    seats: {
+      "seat-lead-1": { seatId: "seat-lead-1", agentId: "agent-lead-1", status: "live" },
+      "seat-supervisor-1": { seatId: "seat-supervisor-1", agentId: "agent-supervisor-1", status: "live" },
+      "seat-peer-1": { seatId: "seat-peer-1", agentId: "agent-peer-live-1", status: "live" },
+      ...seatOverrides,
+    },
+  } as never;
+}
+
+function fakeDispatchPaseo() {
+  const sends: { agentId: string; text: string; options?: unknown }[] = [];
+  const paseo = {
+    agents: {
+      ref: (id: string) => ({
+        send: async (text: string, options?: unknown) => {
+          sends.push({ agentId: id, text, options });
+        },
+      }),
+    },
+  };
+  return { sends, paseo };
+}
+
+async function makeDispatchTools(t: Parameters<typeof makeTempWorkspace>[0], cwd: string, room: unknown) {
+  const deskRuntime = new DeskRuntime({ clock: makeIsoClock(), idFactory: makeIdFactory() });
+  t.after(async () => deskRuntime.closeAll());
+  const roomRuntime = { findRoomForWorkspace: async () => room };
+  const tools = createSlpDeskTools({
+    deskRuntime,
+    roomRuntime: roomRuntime as never,
+    workspaceCwdForAgent: async (agent) => agent.cwd,
+  });
+  return { deskRuntime, tools };
+}
+
+async function executeDispatch(tools: AgentToolDefinition[], input: unknown, agent: PluginHookAgent, paseo: unknown) {
+  const context = { agent, paseo, signal: new AbortController().signal } as unknown as AgentToolContext;
+  return await tool(tools, "slp_dispatch_send").execute(input, context);
+}
+
+async function expectationFileExists(deskRuntime: DeskRuntime, cwd: string): Promise<boolean> {
+  try {
+    await (await import("node:fs/promises")).readFile(join(deskRuntime.deskDirFor(cwd), "dispatch-expectations.json"));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test("WS4-02a slp_dispatch_send strict schema: exactly recipient seat, text and bounded metadata - never caller messageId, behavior or steer", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { tools } = await makeDispatchTools(t, cwd, dispatchRoom());
+  const dispatchTool = tool(tools, "slp_dispatch_send");
+  const valid = { recipientSeat: "seat-peer-1", text: "implement x" };
+  assert.equal(dispatchTool.input.safeParse(valid).success, true);
+  assert.equal(dispatchTool.input.safeParse({ ...valid, metadata: { trace: "t-1" } }).success, true);
+  for (const forbidden of [
+    { ...valid, messageId: "caller-controlled" },
+    { ...valid, activeTurnBehavior: "steer" },
+    { ...valid, steer: true },
+    { ...valid, actor: { id: "seat-lead-1", role: "lead" } },
+    { ...valid, text: "" },
+    { ...valid, metadata: { a: "1", b: "2", c: "3", d: "4", e: "5", f: "6", g: "7", h: "8", i: "9" } },
+  ]) {
+    assert.equal(dispatchTool.input.safeParse(forbidden).success, false, JSON.stringify(forbidden).slice(0, 120));
+  }
+});
+
+test("WS4-02a dispatch authority: lead and supervisor only - every other actor typed-refuses with zero side effects", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { deskRuntime, tools } = await makeDispatchTools(t, cwd, dispatchRoom());
+  const { sends, paseo } = fakeDispatchPaseo();
+  const input = { recipientSeat: "seat-peer-1", text: "implement x" };
+  for (const caller of [agentFor(cwd, "peer"), agentFor(cwd, "watcher"), agentFor(cwd, "reviewer"), agentFor(cwd, null)]) {
+    const result = await executeDispatch(tools, input, caller, paseo);
+    assert.equal(result.isError, true, caller.provider);
+    assert.equal(errorOf(result).code, "SLP_DISPATCH_AUTHORITY_LEAD_OR_SUPERVISOR_REQUIRED", caller.provider);
+  }
+  assert.equal(sends.length, 0, "no send for refused actors");
+  assert.equal(await expectationFileExists(deskRuntime, cwd), false, "no expectation record for refused actors - zero side effects");
+});
+
+test("WS4-02a dispatch admission: wrapper-generated messageId, live seat resolution, exact queue semantics, admission-only result language", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { deskRuntime, tools } = await makeDispatchTools(t, cwd, dispatchRoom());
+  const { sends, paseo } = fakeDispatchPaseo();
+  const result = await executeDispatch(tools, { recipientSeat: "seat-peer-1", text: "implement x", metadata: { trace: "t-1" } }, agentFor(cwd, "lead"), paseo);
+  assert.equal(result.isError, false, JSON.stringify(structured(result)));
+  const content = structured(result);
+  assert.equal(content.ok, true);
+  assert.equal(content.admissionOnly, true, "the result is explicitly admission-only");
+  assert.equal(typeof content.messageId, "string");
+  assert.equal(typeof content.expectationId, "string");
+  assert.equal(content.recipientSeat, "seat-peer-1");
+  assert.equal(content.recipientAgentId, "agent-peer-live-1", "recipient resolved through durable room state to the live platform agent");
+  assert.match(result.text ?? "", /admission only, never delivery or pickup/);
+  assert.equal(sends.length, 1, "exactly one send");
+  assert.equal(sends[0]!.agentId, "agent-peer-live-1");
+  assert.deepEqual(
+    sends[0]!.options,
+    { sourceAgentId: "agent-lead-1", messageId: content.messageId, activeTurnBehavior: "queue" },
+    "send carries the wrapper-generated messageId, the live sender agent as source and explicit queue semantics",
+  );
+  const expectationText = await (await import("node:fs/promises")).readFile(join(deskRuntime.deskDirFor(cwd), "dispatch-expectations.json"), "utf8");
+  const file = JSON.parse(expectationText) as { expectations: Array<Record<string, unknown>> };
+  assert.equal(file.expectations.length, 1);
+  assert.equal(file.expectations[0]!.state, "admitted");
+  assert.equal(file.expectations[0]!.messageId, content.messageId);
+  assert.deepEqual(file.expectations[0]!.metadata, { trace: "t-1" });
+});
+
+test("WS4-02a supervisor may dispatch as well", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { tools } = await makeDispatchTools(t, cwd, dispatchRoom());
+  const { sends, paseo } = fakeDispatchPaseo();
+  const result = await executeDispatch(tools, { recipientSeat: "seat-peer-1", text: "verify the sweep" }, agentFor(cwd, "supervisor"), paseo);
+  assert.equal(result.isError, false, JSON.stringify(structured(result)));
+  assert.equal(sends.length, 1);
+  assert.equal((sends[0]!.options as { sourceAgentId?: unknown }).sourceAgentId, "agent-supervisor-1");
+});
+
+test("WS4-02a dispatch typed-refuses non-live or unknown recipient seats before any send", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const deadRoom = dispatchRoom({ "seat-peer-1": { seatId: "seat-peer-1", agentId: "agent-peer-live-1", status: "dead" } });
+  const { deskRuntime, tools } = await makeDispatchTools(t, cwd, deadRoom);
+  const { sends, paseo } = fakeDispatchPaseo();
+  const dead = await executeDispatch(tools, { recipientSeat: "seat-peer-1", text: "x" }, agentFor(cwd, "lead"), paseo);
+  assert.equal(dead.isError, true);
+  assert.equal(errorOf(dead).code, "SLP_DISPATCH_RECIPIENT_SEAT_UNAVAILABLE");
+  const unknown = await executeDispatch(tools, { recipientSeat: "seat-ghost-9", text: "x" }, agentFor(cwd, "lead"), paseo);
+  assert.equal(unknown.isError, true);
+  assert.equal(errorOf(unknown).code, "SLP_DISPATCH_RECIPIENT_SEAT_UNAVAILABLE");
+  assert.equal(sends.length, 0, "zero sends when resolution fails");
+  assert.equal(await expectationFileExists(deskRuntime, cwd), false, "zero expectation records when resolution fails");
+});
+
+test("WS4-02a dispatch refuses when no room exists for the workspace", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { tools } = await makeDispatchTools(t, cwd, null);
+  const { sends, paseo } = fakeDispatchPaseo();
+  const result = await executeDispatch(tools, { recipientSeat: "seat-peer-1", text: "x" }, agentFor(cwd, "lead"), paseo);
+  assert.equal(result.isError, true);
+  assert.equal(errorOf(result).code, "SLP_ROOM_NOT_FOUND");
+  assert.equal(sends.length, 0);
 });

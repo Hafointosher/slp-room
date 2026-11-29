@@ -49,7 +49,7 @@ function roomState(seatOverrides: Record<string, unknown> = {}) {
 }
 
 class FakePaseo {
-  readonly sends: { agentId: string; text: string }[] = [];
+  readonly sends: { agentId: string; text: string; options?: unknown }[] = [];
   readonly timelineText: string;
   // WS4-01 permission-probe harness: default is healthy production -
   // every agent refetches with a genuine empty pendingPermissions array.
@@ -58,24 +58,38 @@ class FakePaseo {
   permissionCounts: Record<string, number> = {};
   permissionFailures = new Set<string>();
   permissionNulls = new Set<string>();
+  // WS4-02a scan harness: per-agent timeline entry fixtures for the
+  // pickup scan, and per-agent status/activeTurn shapes for recipient
+  // classification. Defaults preserve the WS4-01 behavior exactly.
+  timelineEntries: Record<string, readonly Record<string, unknown>[]> = {};
+  statusByAgent: Record<string, { status: string; activeTurn?: unknown }> = {};
   constructor(timelineText = "") {
     this.timelineText = timelineText;
   }
   readonly agents = {
     ref: (id: string) => ({
-      send: async (text: string) => {
-        this.sends.push({ agentId: id, text });
+      send: async (text: string, options?: unknown) => {
+        this.sends.push({ agentId: id, text, options });
       },
       timeline: {
-        refetch: async () => ({
-          entries: this.timelineText === "" ? [] : [{ item: { type: "assistant_message", text: this.timelineText } }],
-        }),
+        refetch: async () => {
+          if (id in this.timelineEntries) return { entries: this.timelineEntries[id]! };
+          return {
+            entries: this.timelineText === "" ? [] : [{ item: { type: "assistant_message", text: this.timelineText } }],
+          };
+        },
       },
       refresh: async () => {
         if (this.permissionFailures.has(id)) throw new Error("refresh failed: connection reset");
         if (this.permissionNulls.has(id)) return null;
         const count = this.permissionCounts[id] ?? 0;
-        return { agent: { pendingPermissions: Array.from({ length: count }, () => ({})) } };
+        const statusShape = this.statusByAgent[id];
+        return {
+          agent: {
+            pendingPermissions: Array.from({ length: count }, () => ({})),
+            ...(statusShape !== undefined ? { status: statusShape.status, activeTurn: statusShape.activeTurn ?? null } : {}),
+          },
+        };
       },
     }),
   };
@@ -535,4 +549,240 @@ test("WS4-01 digest in the delivered sweep carries non-terminal assignments and 
   assert.equal(entry?.status, "open");
   assert.equal(entry?.ownerAgentId, "peer-1");
   assert.deepEqual(Object.keys(entry ?? {}).sort(), ["id", "ownerAgentId", "status", "updatedAt"], "assignment entries carry only small scalar fields");
+});
+
+
+// ---------------------------------------------------------------------------
+// SLP-WS4-02a: dispatch expectation scanning, escalation and completion
+// continuation inside the existing pump
+// ---------------------------------------------------------------------------
+
+const DISPATCH_CLOCK_START = 1_000_000;
+
+async function seedExpectation(cwd: string, deskRuntime: DeskRuntime, overrides: Record<string, unknown> = {}) {
+  const { DispatchExpectationStore } = await import("../../server/plugin/dispatch.ts");
+  const filePath = join(deskRuntime.deskDirFor(cwd), "dispatch-expectations.json");
+  const store = new DispatchExpectationStore({ filePath, clock: () => DISPATCH_CLOCK_START });
+  const base = {
+    id: "exp-seed-1",
+    messageId: "msg-seed-1",
+    workspaceId: "ws-1",
+    senderSeat: "lead",
+    senderAgentId: "agent-lead-1",
+    recipientSeat: "peer-seat-1",
+    recipientAgentId: "agent-peer-1",
+    admittedAt: new Date(DISPATCH_CLOCK_START).toISOString(),
+    state: "admitted",
+    stateAt: new Date(DISPATCH_CLOCK_START).toISOString(),
+    pickupRef: null,
+    escalatedAt: null,
+    completionNotifiedAt: null,
+    evidence: ["admitted"],
+  };
+  await store.admit({ ...base, ...overrides } as never);
+  return { filePath };
+}
+
+async function readSeededExpectations(filePath: string) {
+  const content = await readFile(filePath, "utf8");
+  return (JSON.parse(content) as { expectations: Array<Record<string, unknown>> }).expectations;
+}
+
+function pickupFixtureEntries(messageId: string, turnId = "turn-7") {
+  return [
+    { item: { type: "user_message", text: "the dispatched payload" }, turnId },
+    { item: { type: "tool_call", callId: "paseo-agent-message:" + messageId, name: "agent_message" }, turnId },
+  ];
+}
+
+function dispatchBlockerDetails(payload: Record<string, unknown>): string[] {
+  const doorbells = (payload.doorbells ?? []) as Array<{ details?: string[] }>;
+  return doorbells.flatMap((batch) => batch.details ?? []).filter((detail) => detail.includes("dispatch"));
+}
+
+function watcherPayloads(paseo: FakePaseo): Array<Record<string, unknown>> {
+  return paseo.sends.filter((send) => send.agentId === "agent-watcher-1").map((send) => extractJson(send.text));
+}
+
+test("WS4-02a pickup scan: exact timeline evidence transitions the expectation to picked-up with the evidence ref", async (t) => {
+  const { cwd, bridge, paseo, deskRuntime } = await setup(t);
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  const { filePath } = await seedExpectation(cwd, deskRuntime, {});
+  paseo.timelineEntries = { "agent-peer-1": pickupFixtureEntries("msg-seed-1") };
+  await bridge.pump(paseo as never);
+  const expectations = await readSeededExpectations(filePath);
+  assert.equal(expectations.length, 1);
+  assert.equal(expectations[0]!.state, "picked-up");
+  assert.equal(expectations[0]!.pickupRef, "paseo-agent-message:msg-seed-1;turn:turn-7", "evidence ref is exact - never timeline text");
+});
+
+test("WS4-02a absence is never loss: a young admitted expectation with no evidence stays admitted and silent", async (t) => {
+  const { cwd, bridge, paseo, deskRuntime, advance } = await setup(t);
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  const { filePath } = await seedExpectation(cwd, deskRuntime, {});
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  const expectations = await readSeededExpectations(filePath);
+  assert.equal(expectations[0]!.state, "admitted", "absence of evidence changes nothing while young");
+  const details = watcherPayloads(paseo).flatMap((payload) => dispatchBlockerDetails(payload));
+  assert.equal(details.length, 0, "no escalation while the admission is young");
+  assert.equal(paseo.sends.some((send) => send.agentId === "agent-lead-1"), false, "no completion traffic either");
+});
+
+test("WS4-02a idle-aging escalation: aged admission escalates exactly once through the attention pipeline with honest unknown-language", async (t) => {
+  const { cwd, bridge, paseo, deskRuntime, advance } = await setup(t);
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  const aged = new Date(DISPATCH_CLOCK_START - 12 * 60 * 1000).toISOString();
+  const { filePath } = await seedExpectation(cwd, deskRuntime, { admittedAt: aged, stateAt: aged });
+  paseo.statusByAgent = { "agent-peer-1": { status: "idle", activeTurn: null } };
+  await bridge.pump(paseo as never);
+  let expectations = await readSeededExpectations(filePath);
+  assert.equal(expectations[0]!.state, "escalated");
+  advance(5_000);
+  await bridge.pump(paseo as never);
+  assert.equal(typeof expectations[0]!.escalatedAt, "string");
+  const firstPassDetails = watcherPayloads(paseo).flatMap((payload) => dispatchBlockerDetails(payload));
+  assert.equal(firstPassDetails.length, 1, "exactly one escalation doorbell");
+  assert.match(firstPassDetails[0]!, /idle/);
+  assert.match(firstPassDetails[0]!, /never proof of loss/);
+  assert.doesNotMatch(firstPassDetails[0]!, /\blost\b|\bdropped\b/i);
+  for (let i = 0; i < 3; i += 1) {
+    advance(5_000);
+    await bridge.pump(paseo as never);
+  }
+  expectations = await readSeededExpectations(filePath);
+  assert.equal(expectations[0]!.state, "escalated");
+  const allDetails = watcherPayloads(paseo).flatMap((payload) => dispatchBlockerDetails(payload));
+  assert.equal(allDetails.length, 1, "still exactly one escalation across repeated pumps - no dup storm");
+});
+
+test("WS4-02a busy classification: a running recipient escalates with queue-wait-may-be-legitimate language", async (t) => {
+  const { cwd, bridge, paseo, deskRuntime, advance } = await setup(t);
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  const aged = new Date(DISPATCH_CLOCK_START - 12 * 60 * 1000).toISOString();
+  await seedExpectation(cwd, deskRuntime, { admittedAt: aged, stateAt: aged });
+  paseo.statusByAgent = { "agent-peer-1": { status: "running", activeTurn: { turnId: "turn-live", startedAt: null } } };
+  await bridge.pump(paseo as never);
+  advance(5_000);
+  await bridge.pump(paseo as never);
+  const details = watcherPayloads(paseo).flatMap((payload) => dispatchBlockerDetails(payload));
+  assert.equal(details.length, 1);
+  assert.match(details[0]!, /busy/);
+  assert.match(details[0]!, /queue wait may be legitimate/);
+  assert.doesNotMatch(details[0]!, /\blost\b|\bdropped\b/i);
+});
+
+test("WS4-02a expiry: beyond the terminal window the expectation expires unknown, never declared lost", async (t) => {
+  const { cwd, bridge, paseo, deskRuntime, advance } = await setup(t);
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  const aged = new Date(DISPATCH_CLOCK_START - 61 * 60 * 1000).toISOString();
+  const { filePath } = await seedExpectation(cwd, deskRuntime, { admittedAt: aged, stateAt: aged });
+  paseo.statusByAgent = { "agent-peer-1": { status: "idle", activeTurn: null } };
+  await bridge.pump(paseo as never);
+  advance(5_000);
+  await bridge.pump(paseo as never);
+  const expectations = await readSeededExpectations(filePath);
+  assert.equal(expectations[0]!.state, "expired-unknown");
+  const details = watcherPayloads(paseo).flatMap((payload) => dispatchBlockerDetails(payload));
+  assert.equal(details.length, 1, "the terminal transition surfaces exactly once");
+  assert.match(details[0]!, /expired-unknown/);
+  assert.match(details[0]!, /never proof of loss/);
+});
+
+test("WS4-02a completion: exact turn completion notifies the sender exactly once with control-plane attribution", async (t) => {
+  const { cwd, bridge, paseo, deskRuntime, advance } = await setup(t);
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  const { filePath } = await seedExpectation(cwd, deskRuntime, {});
+  paseo.timelineEntries = { "agent-peer-1": pickupFixtureEntries("msg-seed-1", "turn-7") };
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  assert.equal((await readSeededExpectations(filePath))[0]!.state, "picked-up");
+  // The recipient's processing turn completes - the hook-plane signal carries the exact turn ref.
+  bridge.enqueueDoorbell(
+    { event: "agent.turn.completed", workspaceId: "ws-1", agentId: "agent-peer-1", refs: ["agent:agent-peer-1", "turn:turn-7"] },
+    agentFor(cwd, "peer", "agent-peer-1"),
+  );
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  const notifications = paseo.sends.filter((send) => send.agentId === "agent-lead-1" && send.text.includes("room completion notice"));
+  assert.equal(notifications.length, 1, "exactly one completion notification to the sender");
+  assert.match(notifications[0]!.text, /exp-seed-1/);
+  assert.match(notifications[0]!.text, /not a recipient-authored reply/);
+  assert.equal((notifications[0]!.options as { sourceAgentId?: unknown }).sourceAgentId, "agent-peer-1", "truthful attribution - the completion fact originates with the recipient seat");
+  assert.equal((notifications[0]!.options as { activeTurnBehavior?: unknown }).activeTurnBehavior, "queue");
+  const expectations = await readSeededExpectations(filePath);
+  assert.equal(expectations[0]!.state, "completed");
+  assert.equal(typeof expectations[0]!.completionNotifiedAt, "string");
+  // Repeated pumps never duplicate.
+  for (let i = 0; i < 3; i += 1) {
+    advance(3_000);
+    await bridge.pump(paseo as never);
+  }
+  assert.equal(paseo.sends.filter((send) => send.agentId === "agent-lead-1" && send.text.includes("room completion notice")).length, 1, "exactly once - no dup storm");
+});
+
+test("WS4-02a no notification for never-picked-up expectations even when some turn completes", async (t) => {
+  const { cwd, bridge, paseo, deskRuntime, advance } = await setup(t);
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  await seedExpectation(cwd, deskRuntime, {});
+  bridge.enqueueDoorbell(
+    { event: "agent.turn.completed", workspaceId: "ws-1", agentId: "agent-peer-1", refs: ["agent:agent-peer-1", "turn:turn-7"] },
+    agentFor(cwd, "peer", "agent-peer-1"),
+  );
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  assert.equal(paseo.sends.some((send) => send.agentId === "agent-lead-1"), false, "never-picked-up expectations escalate later - they never complete-notify");
+});
+
+test("WS4-02a wrong-turn completion never satisfies exact correlation", async (t) => {
+  const { cwd, bridge, paseo, deskRuntime, advance } = await setup(t);
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  const { filePath } = await seedExpectation(cwd, deskRuntime, {});
+  paseo.timelineEntries = { "agent-peer-1": pickupFixtureEntries("msg-seed-1", "turn-7") };
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  assert.equal((await readSeededExpectations(filePath))[0]!.state, "picked-up");
+  bridge.enqueueDoorbell(
+    { event: "agent.turn.completed", workspaceId: "ws-1", agentId: "agent-peer-1", refs: ["agent:agent-peer-1", "turn:turn-99"] },
+    agentFor(cwd, "peer", "agent-peer-1"),
+  );
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  assert.equal(paseo.sends.some((send) => send.agentId === "agent-lead-1" && send.text.includes("room completion notice")), false, "an unrelated turn of the same recipient never completes the dispatch");
+  assert.equal((await readSeededExpectations(filePath))[0]!.state, "picked-up");
+});
+
+test("WS4-02a restart survival: durable dedup anchors survive bridge reinstantiation - no duplicate notification", async (t) => {
+  const { cwd, bridge, paseo, deskRuntime, advance } = await setup(t);
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  const { filePath } = await seedExpectation(cwd, deskRuntime, {});
+  paseo.timelineEntries = { "agent-peer-1": pickupFixtureEntries("msg-seed-1", "turn-7") };
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  bridge.enqueueDoorbell(
+    { event: "agent.turn.completed", workspaceId: "ws-1", agentId: "agent-peer-1", refs: ["agent:agent-peer-1", "turn:turn-7"] },
+    agentFor(cwd, "peer", "agent-peer-1"),
+  );
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  assert.equal(paseo.sends.filter((send) => send.agentId === "agent-lead-1" && send.text.includes("room completion notice")).length, 1, "first bridge notified exactly once");
+  assert.equal((await readSeededExpectations(filePath))[0]!.state, "completed");
+  await bridge.close();
+
+  // Reinstantiation: a fresh bridge over the same workspace re-observes the
+  // same completion. The durable completionNotifiedAt must suppress any dupe.
+  const roomRuntime = { findRoomForWorkspace: async () => roomState() };
+  const { clock } = makeMsClock();
+  const freshBridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false });
+  t.after(async () => freshBridge.close());
+  freshBridge.enqueueDoorbell(
+    { event: "agent.turn.completed", workspaceId: "ws-1", agentId: "agent-peer-1", refs: ["agent:agent-peer-1", "turn:turn-7"] },
+    agentFor(cwd, "peer", "agent-peer-1"),
+  );
+  await freshBridge.pump(paseo as never);
+  assert.equal(
+    paseo.sends.filter((send) => send.agentId === "agent-lead-1" && send.text.includes("room completion notice")).length,
+    1,
+    "the durable dedup anchor survives reinstantiation - still exactly one notification",
+  );
 });

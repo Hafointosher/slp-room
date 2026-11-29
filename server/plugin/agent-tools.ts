@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { isAbsolute, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 
 import { defineAgentTool, type AgentToolContext, type AgentToolDefinition, type AgentToolResult } from "@getpaseo/plugin/server";
 import { z } from "zod";
@@ -33,6 +33,14 @@ import type { DeskRuntime } from "./desk-runtime.ts";
 import type { PluginRoomRuntime, PaseoRoomApi } from "./room-runtime.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { createSnapshotComputeTool } from "./snapshot-compute.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import {
+  admitDispatch,
+  expectationStoreFor,
+  MAX_DISPATCH_METADATA_KEYS,
+  MAX_DISPATCH_TEXT_CHARS,
+  type DispatchPaseoLike,
+} from "./dispatch.ts";
 
 export interface SlpDeskToolsOptions {
   readonly deskRuntime: DeskRuntime;
@@ -50,6 +58,18 @@ const PeerAssignInputSchema = z.strictObject({
   roomId: z.string().min(1).max(128).optional(),
   title: z.string().min(1).max(256),
   assignmentId: z.string().min(1).max(128).optional(),
+});
+// WS4-02a: the dispatch input surface is exactly recipient seat + text +
+// bounded optional metadata. There is deliberately no caller messageId,
+// no activeTurnBehavior and no steer control: the wrapper generates the
+// messageId itself and queue semantics are fixed explicitly inside it.
+const DispatchSendInputSchema = z.strictObject({
+  recipientSeat: z.string().min(1).max(128),
+  text: z.string().min(1).max(MAX_DISPATCH_TEXT_CHARS),
+  metadata: z
+    .record(z.string().min(1).max(64), z.string().max(256))
+    .refine((value) => Object.keys(value).length <= MAX_DISPATCH_METADATA_KEYS, { message: `metadata is bounded to ${MAX_DISPATCH_METADATA_KEYS} keys` })
+    .optional(),
 });
 
 function errorShape(error: unknown): Record<string, unknown> {
@@ -151,6 +171,18 @@ function requireTrustedRole(trusted: TrustedSlpActor, role: "lead" | "peer" | "r
 function requirePeerOrReviewAuthority(trusted: TrustedSlpActor): void {
   if (trusted.trust !== "slp-metadata" || (trusted.actor.role !== "peer" && trusted.actor.role !== "reviewer")) {
     throw new ToolAuthorizationError("SLP_DESK_AUTHORITY_REVIEWER_REQUIRED", "only a trusted reviewer-capable actor may perform this mutation");
+  }
+}
+
+// WS4-02a: dispatch authority is lead or supervisor only. Peers,
+// watchers and reviewers are typed-refused before any side effect -
+// no send, no expectation record, no desk mutation.
+function requireDispatchAuthority(trusted: TrustedSlpActor): void {
+  if (trusted.trust !== "slp-metadata" || (trusted.actor.role !== "lead" && trusted.actor.role !== "supervisor")) {
+    throw new ToolAuthorizationError(
+      "SLP_DISPATCH_AUTHORITY_LEAD_OR_SUPERVISOR_REQUIRED",
+      "only a trusted lead or supervisor actor may dispatch through the room wrapper",
+    );
   }
 }
 
@@ -321,6 +353,55 @@ export function createSlpDeskTools(options: SlpDeskToolsOptions): AgentToolDefin
             }
           }
           return ok({ peer, assignment, roomId, actor: prepared.trusted.actor, actorTrust: prepared.trusted.trust }, `Peer ${peer.agentId} launched.`);
+        } catch (error) {
+          return fail(error);
+        }
+      },
+    }),
+    defineAgentTool({
+      name: "slp_dispatch_send",
+      title: "Dispatch a room-mediated message",
+      description:
+        "Send one room-mediated dispatch to a recipient seat through the wrapper: the messageId is generated inside the wrapper, queue semantics are explicit, sender and recipient seats resolve to live platform agents through durable room state, and pickup is tracked as a durable expectation. Admission is never pickup - verify before acting.",
+      input: DispatchSendInputSchema,
+      async execute(input, context) {
+        try {
+          const prepared = await prepare(context);
+          requireDispatchAuthority(prepared.trusted);
+          if (options.roomRuntime === undefined) {
+            throw new ToolAuthorizationError("SLP_ROOM_RUNTIME_UNAVAILABLE", "room runtime is not registered");
+          }
+          const workspaceId = context.agent.workspaceId;
+          if (typeof workspaceId !== "string" || workspaceId.trim().length === 0) {
+            throw new ToolAuthorizationError("SLP_PLUGIN_WORKSPACE_UNRESOLVED", "the agent is not bound to a workspace");
+          }
+          const room = await options.roomRuntime.findRoomForWorkspace(prepared.cwd, workspaceId, context.paseo as unknown as PaseoRoomApi);
+          if (room === null) {
+            throw new ToolAuthorizationError("SLP_ROOM_NOT_FOUND", "no SLP room exists for this workspace");
+          }
+          const store = expectationStoreFor(join(options.deskRuntime.deskDirFor(prepared.cwd), "dispatch-expectations.json"));
+          const result = await admitDispatch({
+            room,
+            senderSeatRef: prepared.trusted.actor.id,
+            recipientSeatRef: input.recipientSeat,
+            text: input.text,
+            workspaceId,
+            paseo: context.paseo as unknown as DispatchPaseoLike,
+            store,
+            ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+          });
+          return ok(
+            {
+              expectationId: result.expectationId,
+              messageId: result.messageId,
+              recipientSeat: result.recipientSeat,
+              recipientAgentId: result.recipientAgentId,
+              admissionOnly: true,
+              actor: prepared.trusted.actor,
+              actorTrust: prepared.trusted.trust,
+            },
+            `Dispatch admitted to ${result.recipientSeat} - queue admission only, never delivery or pickup. messageId ${result.messageId}; expectation ${result.expectationId}; the attention pump scans for exact pickup evidence. Verify pickup before treating the payload as received.`,
+          );
         } catch (error) {
           return fail(error);
         }

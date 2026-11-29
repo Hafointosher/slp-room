@@ -41,6 +41,20 @@ import type { RoomState } from "../room/types.ts";
 import type { DeskRuntime } from "./desk-runtime.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { writeFileAtomic } from "../util/atomic-write.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import {
+  buildCompletionText,
+  buildExpiryDetail,
+  classifyRecipient,
+  completionMatches,
+  decideScanAction,
+  expectationStoreFor,
+  scanTimelineForPickup,
+  DISPATCH_ESCALATE_AFTER_MS,
+  DISPATCH_SCAN_LIMIT,
+  type CompletionObservation,
+  type PickupScanResult,
+} from "./dispatch.ts";
 
 export interface BridgeAgentLike {
   readonly id: string;
@@ -50,14 +64,14 @@ export interface BridgeAgentLike {
 }
 
 export interface BridgeTimelineEntry {
-  readonly item?: { readonly type?: unknown; readonly text?: unknown; readonly turnId?: unknown };
+  readonly item?: { readonly type?: unknown; readonly text?: unknown; readonly turnId?: unknown; readonly callId?: unknown };
   readonly turnId?: unknown;
 }
 
 export interface BridgePaseoLike {
   readonly agents: {
     ref(id: string): {
-      send(text: string): Promise<unknown>;
+      send(text: string, options?: { readonly sourceAgentId?: string; readonly activeTurnBehavior?: "queue" }): Promise<unknown>;
       timeline: {
         refetch(options: { direction: "tail"; limit: number; wholeTurns: boolean }): Promise<{ entries: readonly BridgeTimelineEntry[] }>;
       };
@@ -114,9 +128,17 @@ interface BridgeRoomEntry {
   // stamped when the fallback fires. Both start null (bootstrap).
   lastActivityAt: number | null;
   lastHeartbeatAt: number | null;
+  // WS4-02a: turn-completion observations captured in the hook hot path,
+  // consumed by the pump against durable dispatch expectations. In-memory
+  // by design - the hot path is synchronous and never writes. Bounded
+  // FIFO; the loss window (hook fires, bridge dies before the next pump)
+  // is documented residual risk, and restart survival is anchored in the
+  // durable expectation states, not in these observations.
+  pendingCompletions: CompletionObservation[];
 }
 
 const CONTROL_PLANE_ROLES = new Set(["watcher", "supervisor"]);
+const MAX_PENDING_COMPLETIONS = 64;
 const NO_ROOM_GAP = "No SLP room exists for this workspace; attention has nowhere to route";
 const WATCHER_SEAT_ABSENT = "watcher seat is absent or not live; doorbells forward directly to the supervisor marked unverified";
 
@@ -211,6 +233,28 @@ export class PluginAttentionBridge {
    */
   enqueueDoorbell(input: DoorbellInput, agent: BridgeAgentLike): void {
     if (this.closed) return;
+    // WS4-02a: capture turn completions before the control-plane
+    // suppression - dispatch recipients can be any seat including the
+    // supervisor, and completion observation is expectation tracking,
+    // not doorbell routing. The capture is the exact hook-plane signal:
+    // the turn id rides in the doorbell refs when the platform exposes
+    // it, which lets the pump correlate completions to the exact turn
+    // that picked a dispatch up.
+    if (input.event === "agent.turn.completed") {
+      const agentId = typeof input.agentId === "string" && input.agentId.trim().length > 0 ? input.agentId.slice(0, 128) : agent.id.slice(0, 128);
+      let turnId: string | null = null;
+      if (Array.isArray(input.refs)) {
+        for (const ref of input.refs) {
+          if (typeof ref === "string" && ref.startsWith("turn:")) {
+            turnId = ref.slice("turn:".length, "turn:".length + 128);
+            break;
+          }
+        }
+      }
+      const capture = this.entryFor(agent.cwd, agent.workspaceId);
+      capture.pendingCompletions.push({ agentId, turnId, at: this.clock() });
+      while (capture.pendingCompletions.length > MAX_PENDING_COMPLETIONS) capture.pendingCompletions.shift();
+    }
     const role = agent.metadata["slp/role"];
     if (typeof role === "string" && CONTROL_PLANE_ROLES.has(role)) {
       this.suppressedControlPlane += 1;
@@ -514,6 +558,114 @@ export class PluginAttentionBridge {
     });
   }
 
+  /**
+   * WS4-02a dispatch expectation scan inside the existing pump - no new
+   * timers. Two passes over the durable expectation file per room:
+   *
+   * Pass 1 resolves admitted/escalated expectations: the recipient
+   * timeline tail is scanned for exact positive pickup evidence (the
+   * tool_call whose callId is paseo-agent-message:<messageId>); absence
+   * is ambiguous and never loss proof. Aged non-pickup escalates exactly
+   * once through the attention pipeline as a desk.blocker doorbell with
+   * honest unknown-language distinguishing recipient-busy from
+   * recipient-idle-aging; the expiry transition is terminal-unknown.
+   *
+   * Pass 2 continues completions: a picked-up expectation whose exact
+   * recipient turn completion was captured in the hook plane notifies
+   * the sender exactly once, deduped and restart-anchored by the durable
+   * completionNotifiedAt. The notification send is direct and never
+   * creates a recursive tracked expectation. Never throws into the pump:
+   * scan failures are absence-of-evidence for the round, and the
+   * file-unavailable case surfaces as one deduped blocker doorbell.
+   */
+  private async scanDispatchExpectations(entry: BridgeRoomEntry, paseo: BridgePaseoLike): Promise<void> {
+    if (entry.workspaceId === null) return;
+    const store = expectationStoreFor(path.join(this.deskRuntime.deskDirFor(entry.cwd), "dispatch-expectations.json"));
+    const read = await store.read();
+    if (read.kind === "absent") return;
+    if (read.kind === "unavailable") {
+      entry.service.enqueueDoorbell({
+        event: "desk.blocker",
+        workspaceId: entry.workspaceId,
+        detail: `dispatch expectation store unavailable - in-flight expectations unreadable, never invented-empty: ${read.error}`.slice(0, 240),
+      });
+      return;
+    }
+    const now = this.clock();
+
+    for (const expectation of read.expectations) {
+      if (expectation.state !== "admitted" && expectation.state !== "escalated") continue;
+      let pickup: PickupScanResult = { found: false };
+      try {
+        const page = await paseo.agents.ref(expectation.recipientAgentId).timeline.refetch({ direction: "tail", limit: DISPATCH_SCAN_LIMIT, wholeTurns: true });
+        pickup = scanTimelineForPickup(page.entries, expectation.messageId);
+      } catch {
+        // A scan failure is absence of evidence this round, never proof of loss.
+      }
+      let classification: "busy" | "idle" | "other" = "other";
+      let statusLabel = "unavailable";
+      const ageMs = now - Date.parse(expectation.admittedAt);
+      if (!pickup.found && ageMs >= DISPATCH_ESCALATE_AFTER_MS) {
+        try {
+          const ref = paseo.agents.ref(expectation.recipientAgentId) as { refresh?: () => Promise<unknown> };
+          if (typeof ref.refresh === "function") {
+            const refreshed = await ref.refresh();
+            const agent = refreshed === null ? null : unwrapRefreshedAgent(refreshed);
+            const classified = classifyRecipient(agent);
+            classification = classified.classification;
+            statusLabel = classified.statusLabel;
+          }
+        } catch {
+          // Classification failure leaves the honest unavailable/other labels.
+        }
+      }
+      const decision = decideScanAction({ expectation, pickup, classification, statusLabel, nowMs: now });
+      if (decision.kind === "pickup") {
+        await store.transition(expectation.id, "picked-up", `exact pickup evidence observed: ${decision.ref}`.slice(0, 240), { pickupRef: decision.ref }).catch(() => null);
+      } else if (decision.kind === "escalate") {
+        const transitioned = await store
+          .transition(expectation.id, "escalated", decision.detail, { escalatedAt: new Date(now).toISOString() })
+          .catch(() => null);
+        if (transitioned !== null) {
+          entry.service.enqueueDoorbell({ event: "desk.blocker", workspaceId: entry.workspaceId, detail: decision.detail });
+        }
+      } else if (decision.kind === "expire") {
+        const transitioned = await store
+          .transition(expectation.id, "expired-unknown", buildExpiryDetail(expectation))
+          .catch(() => null);
+        if (transitioned !== null) {
+          entry.service.enqueueDoorbell({ event: "desk.blocker", workspaceId: entry.workspaceId, detail: buildExpiryDetail(expectation) });
+        }
+      }
+    }
+
+    const reread = await store.read();
+    if (reread.kind !== "ok") return;
+    for (const expectation of reread.expectations) {
+      if (expectation.state !== "picked-up" || expectation.completionNotifiedAt !== null) continue;
+      const match = entry.pendingCompletions.find((observation) => completionMatches(expectation, observation));
+      if (match === undefined) continue;
+      try {
+        // The source is the recipient agent whose turn completed: it is
+        // live by construction and the attribution is truthful - the
+        // completion fact originates with that seat. The text states
+        // plainly that this is a control-plane observation notice.
+        await paseo.agents.ref(expectation.senderAgentId).send(buildCompletionText(expectation), {
+          sourceAgentId: expectation.recipientAgentId,
+          activeTurnBehavior: "queue",
+        });
+        await store
+          .transition(expectation.id, "completed", `completion notification sent to ${expectation.senderSeat}; exactly-once anchored here`, {
+            completionNotifiedAt: new Date(now).toISOString(),
+          })
+          .catch(() => null);
+      } catch {
+        // Notification send failure retries on a later pump; the
+        // unbounded-retry exposure is documented residual risk.
+      }
+    }
+  }
+
   private async pumpInner(paseo: BridgePaseoLike): Promise<void> {
     for (const entry of this.rooms.values()) {
       const room = await this.refreshEntry(entry, paseo);
@@ -522,6 +674,7 @@ export class PluginAttentionBridge {
         continue;
       }
       this.evaluateHeartbeatForEntry(entry);
+      await this.scanDispatchExpectations(entry, paseo).catch(() => undefined);
       const inputs = await this.gatherSweepInputs(entry, room, paseo);
       entry.service.tick(undefined, inputs);
       await entry.service.flush();
@@ -593,7 +746,7 @@ export class PluginAttentionBridge {
       resolveAgentId: (role) => (role === "watcher" ? seatCache.watcher : seatCache.supervisor),
     });
     const canonicalCwd = canonicalizePath(cwd);
-    const entry: BridgeRoomEntry = { cwd: canonicalCwd, service, seatCache, workspaceId, roomSeen: false, unroutableDoorbells: 0, continuityWriteError: null, lastActivityAt: null, lastHeartbeatAt: null };
+    const entry: BridgeRoomEntry = { cwd: canonicalCwd, service, seatCache, workspaceId, roomSeen: false, unroutableDoorbells: 0, continuityWriteError: null, lastActivityAt: null, lastHeartbeatAt: null, pendingCompletions: [] };
     this.rooms.set(key, entry);
     return entry;
   }
