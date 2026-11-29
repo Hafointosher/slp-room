@@ -146,6 +146,15 @@ const LEAD_ALLOWED_TOOLS = new Set([
   "inspect_provider",
   "list_pending_permissions",
   "respond_to_permission",
+  // WS4-01: exactly the six bounded wake primitives - create/delete/list/
+  // inspect only. pause/resume/update/run/logs remain denied because they
+  // mutate or replay opaque platform scheduling state.
+  "create_schedule",
+  "create_heartbeat",
+  "delete_schedule",
+  "delete_heartbeat",
+  "list_schedules",
+  "inspect_schedule",
 ]);
 const LEAD_DISABLED_TOOLS = KNOWN_BUILTIN_PASEO_TOOLS.filter((tool) => !LEAD_ALLOWED_TOOLS.has(tool));
 

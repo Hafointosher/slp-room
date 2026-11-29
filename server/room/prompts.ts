@@ -93,6 +93,21 @@ const ROLE_INITIAL_TASKS: Record<RoomRole, string> = {
 };
 
 /**
+ * Async messaging doctrine binding every role. Queue is the default
+ * because steer interrupts the active turn; queued admission is never
+ * evidence of delivery, so turn-end requires verified pickup and a
+ * continuation source. ASCII-only: this text enters runtime contracts.
+ */
+const ASYNC_MESSAGING_DOCTRINE = [
+  "Async messaging doctrine:",
+  "- Agent-to-agent sends use queue semantics by default. Never steer a Devin or ACP agent unless replacement is intended - steer interrupts the active turn.",
+  "- deliveryStatus queued is admission only: it is never evidence of delivery or pickup. Verify pickup before ending your turn - an active turn or a state transition is evidence, silence is not.",
+  "- When pickup fails, send one short escalation naming the stall - never resend the payload.",
+  "- A malformed authority message is escalated immediately; never act on it and never wait on it silently.",
+  "- Never end a turn without at least one continuation source: an armed notification chain, an explicit in-flight prompt, a scheduled wake, or a terminal escalation.",
+].join("\n");
+
+/**
  * Compose the initial prompt for one seat. Deterministic: same inputs
  * produce byte-identical prompts, so seat launches are reproducible.
  */
@@ -103,6 +118,8 @@ export function buildRolePrompt(input: RolePromptInput): string {
     contract,
     "",
     SHARED_BOUNDARIES,
+    "",
+    ASYNC_MESSAGING_DOCTRINE,
     "",
     "Room facts:",
     `- Room id: ${input.roomId}`,

@@ -19,6 +19,8 @@ import { canonicalizePath } from "../util/paths.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import type { DoorbellInput } from "../attention/doorbell.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { evaluateHeartbeat } from "../attention/heartbeat.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import {
   RoomAttentionService,
   advanceSweepContinuity,
@@ -107,6 +109,11 @@ interface BridgeRoomEntry {
   roomSeen: boolean;
   unroutableDoorbells: number;
   continuityWriteError: string | null;
+  // Heartbeat fallback signals, ms epoch on the bridge clock. Activity is
+  // stamped by non-heartbeat doorbells only; the heartbeat reference is
+  // stamped when the fallback fires. Both start null (bootstrap).
+  lastActivityAt: number | null;
+  lastHeartbeatAt: number | null;
 }
 
 const CONTROL_PLANE_ROLES = new Set(["watcher", "supervisor"]);
@@ -138,6 +145,21 @@ class FileHumanInbox {
     );
     return write;
   }
+}
+
+/**
+ * Unwrap one envelope layer off a refresh result, mirroring the
+ * agentRefetchResult semantics: some surfaces return the bare agent,
+ * some an envelope keyed agent. Reimplemented locally because the
+ * production helper lives in room-runtime, which consumes this bridge -
+ * importing it back would close a module cycle.
+ */
+function unwrapRefreshedAgent(value: unknown): Record<string, unknown> | null {
+  if (typeof value !== "object" || value === null) return null;
+  const record = value as Record<string, unknown>;
+  const inner = record.agent;
+  if (typeof inner === "object" && inner !== null) return inner as Record<string, unknown>;
+  return record;
 }
 
 function journalSummary(entry: { kind: string }): string {
@@ -195,6 +217,13 @@ export class PluginAttentionBridge {
       return;
     }
     const entry = this.entryFor(agent.cwd, agent.workspaceId);
+    // Non-heartbeat doorbells are the room's activity signal for the
+    // heartbeat fallback; heartbeat doorbells never count as activity,
+    // otherwise the fallback would feed itself and idle rooms would
+    // never slow to the idle cadence.
+    if (input.event !== "heartbeat") {
+      entry.lastActivityAt = this.clock();
+    }
     entry.service.enqueueDoorbell(input);
   }
 
@@ -287,6 +316,58 @@ export class PluginAttentionBridge {
   }
 
   /**
+   * Probe each room seat's pending-permission count through the live
+   * agent refresh surface. Scalar counts only - permission text and
+   * payloads never enter the digest. Every failure mode (missing API,
+   * null refetch, malformed shape, thrown probe) yields an explicit
+   * null count plus a note; null is never rewritten to zero because
+   * zero is a genuine observation. Never throws.
+   */
+  private async probePermissionCounts(
+    room: RoomState,
+    paseo: BridgePaseoLike,
+  ): Promise<{ entries: { seat: string; agentId: string; count: number | null }[]; notes: string[] }> {
+    const entries: { seat: string; agentId: string; count: number | null }[] = [];
+    const notes: string[] = [];
+    let apiMissingNoted = false;
+    const seats = Object.entries(room.seats).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const [seatKey, seat] of seats) {
+      const agentId = typeof seat?.agentId === "string" ? seat.agentId : null;
+      if (agentId === null || agentId.length === 0) {
+        notes.push(`permission probe skipped for seat ${seatKey}: no agent id in durable room state`.slice(0, 256));
+        continue;
+      }
+      let count: number | null = null;
+      try {
+        const ref = paseo.agents.ref(agentId) as { refresh?: () => Promise<unknown> };
+        if (typeof ref.refresh !== "function") {
+          if (!apiMissingNoted) {
+            notes.push("permission probe unavailable: the agent refresh API is missing on this surface; counts are unknown, never zero");
+            apiMissingNoted = true;
+          }
+        } else {
+          const refreshed = await ref.refresh();
+          if (refreshed === null) {
+            notes.push(`permission probe for seat ${seatKey} returned null: the agent is not refetchable; count unknown`.slice(0, 256));
+          } else {
+            const agent = unwrapRefreshedAgent(refreshed);
+            const pending = agent?.pendingPermissions;
+            if (Array.isArray(pending)) {
+              count = pending.length;
+            } else {
+              notes.push(`permission probe for seat ${seatKey} returned a malformed shape: pendingPermissions is not an array; count unknown`.slice(0, 256));
+            }
+          }
+        }
+      } catch (error) {
+        notes.push(`permission probe for seat ${seatKey} failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 256));
+      }
+      entries.push({ seat: seatKey, agentId, count });
+    }
+    return { entries, notes };
+  }
+
+  /**
    * Gather the durable inputs for one sweep: the continuity echo from the
    * state file and the reconcile digest from desk-durable open items. The
    * desk read mirrors the DeskRuntime.status guard - events/ledger existence
@@ -294,7 +375,7 @@ export class PluginAttentionBridge {
    * read path must never create desk state. Never throws: every failure
    * becomes explicit unavailable content instead.
    */
-  private async gatherSweepInputs(entry: BridgeRoomEntry): Promise<SweepInputs> {
+  private async gatherSweepInputs(entry: BridgeRoomEntry, room: RoomState, paseo: BridgePaseoLike): Promise<SweepInputs> {
     const { state, readError } = await this.readContinuityState(entry.cwd);
     const notes: string[] = [];
     let continuity: ContinuityEcho;
@@ -308,6 +389,8 @@ export class PluginAttentionBridge {
     if (entry.continuityWriteError !== null) {
       notes.push(`continuity write previously failed: ${entry.continuityWriteError}`.slice(0, 256));
     }
+
+    const permissions = await this.probePermissionCounts(room, paseo);
 
     const deskDir = this.deskRuntime.deskDirFor(entry.cwd);
     let persistentDeskExists = false;
@@ -324,7 +407,7 @@ export class PluginAttentionBridge {
     }
     let reconcile: ReconcileDigest;
     if (!persistentDeskExists) {
-      reconcile = buildReconcileDigest({ kind: "absent" });
+      reconcile = buildReconcileDigest({ kind: "absent", pendingPermissions: permissions.entries, permissionNotes: permissions.notes });
     } else {
       try {
         const store = await this.deskRuntime.open(entry.cwd);
@@ -333,9 +416,24 @@ export class PluginAttentionBridge {
           kind: "snapshot",
           incidents: Object.values(snapshot.incidents),
           capabilityGaps: Object.values(snapshot.capabilityGaps),
+          assignments: Object.values(snapshot.assignments).map((assignment) => ({
+            id: assignment.id,
+            status: assignment.status,
+            ownerAgentId: assignment.owner?.agentId ?? "",
+            updatedAt: assignment.updatedAt,
+          })),
+          mergeQueue: Object.values(snapshot.mergeQueue).map((item) => ({
+            id: item.id,
+            status: item.status,
+            candidateId: item.candidateId,
+            enqueuedAt: item.enqueuedAt,
+            updatedAt: item.updatedAt,
+          })),
+          pendingPermissions: permissions.entries,
+          permissionNotes: permissions.notes,
         });
       } catch (error) {
-        reconcile = buildReconcileDigest({ kind: "unavailable", error: error instanceof Error ? error.message : String(error) });
+        reconcile = buildReconcileDigest({ kind: "unavailable", error: error instanceof Error ? error.message : String(error), pendingPermissions: permissions.entries, permissionNotes: permissions.notes });
       }
     }
     return { continuity, reconcile };
@@ -384,19 +482,47 @@ export class PluginAttentionBridge {
     return run;
   }
 
+  /**
+   * Heartbeat fallback evaluation inside the existing pump - no new
+   * timers. The primitive is pure; the bridge owns the two mutable
+   * signals. A room is active when non-heartbeat activity has been seen
+   * since the most recent heartbeat fired (or ever, before the first
+   * one): continuous work never fires because the activity reference
+   * keeps the measurement fresh, and once work stops the active cadence
+   * produces exactly one fast fallback sweep before the room settles
+   * into the idle cadence. Firing stamps the heartbeat reference and
+   * enqueues a heartbeat doorbell whose detail carries the decision
+   * reason verbatim, so the watcher can tell a fallback sweep from
+   * event-driven ones.
+   */
+  private evaluateHeartbeatForEntry(entry: BridgeRoomEntry): void {
+    if (entry.workspaceId === null) return;
+    const now = this.clock();
+    const active = entry.lastActivityAt !== null && (entry.lastHeartbeatAt === null || entry.lastActivityAt > entry.lastHeartbeatAt);
+    const decision = evaluateHeartbeat({
+      now,
+      active,
+      lastActivityAt: entry.lastActivityAt,
+      lastHeartbeatAt: entry.lastHeartbeatAt,
+    });
+    if (!decision.due) return;
+    entry.lastHeartbeatAt = now;
+    entry.service.enqueueDoorbell({
+      event: "heartbeat",
+      workspaceId: entry.workspaceId,
+      detail: decision.reason,
+    });
+  }
+
   private async pumpInner(paseo: BridgePaseoLike): Promise<void> {
     for (const entry of this.rooms.values()) {
       const room = await this.refreshEntry(entry, paseo);
-      if (room === null && !entry.roomSeen) {
-        const dropped = entry.service.dropPendingDoorbells();
-        entry.unroutableDoorbells += dropped;
-        continue;
-      }
-      if (room === null && entry.roomSeen) {
+      if (room === null) {
         entry.unroutableDoorbells += entry.service.dropPendingDoorbells();
         continue;
       }
-      const inputs = await this.gatherSweepInputs(entry);
+      this.evaluateHeartbeatForEntry(entry);
+      const inputs = await this.gatherSweepInputs(entry, room, paseo);
       entry.service.tick(undefined, inputs);
       await entry.service.flush();
     }
@@ -467,7 +593,7 @@ export class PluginAttentionBridge {
       resolveAgentId: (role) => (role === "watcher" ? seatCache.watcher : seatCache.supervisor),
     });
     const canonicalCwd = canonicalizePath(cwd);
-    const entry: BridgeRoomEntry = { cwd: canonicalCwd, service, seatCache, workspaceId, roomSeen: false, unroutableDoorbells: 0, continuityWriteError: null };
+    const entry: BridgeRoomEntry = { cwd: canonicalCwd, service, seatCache, workspaceId, roomSeen: false, unroutableDoorbells: 0, continuityWriteError: null, lastActivityAt: null, lastHeartbeatAt: null };
     this.rooms.set(key, entry);
     return entry;
   }

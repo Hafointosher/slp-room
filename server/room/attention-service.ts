@@ -214,10 +214,36 @@ export interface ReconcileDigestGap {
   readonly capability: string;
 }
 
+export interface ReconcileDigestAssignment {
+  readonly id: string;
+  readonly status: string;
+  readonly ownerAgentId: string;
+  readonly updatedAt: string;
+}
+
+export interface ReconcileDigestMergeItem {
+  readonly id: string;
+  readonly status: string;
+  readonly candidateId: string;
+  readonly enqueuedAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ReconcileDigestPermissionCount {
+  readonly seat: string;
+  readonly agentId: string;
+  // Null is the honest unavailable marker: a failed or missing probe is
+  // never rewritten to zero, because zero is a genuine observation.
+  readonly count: number | null;
+}
+
 export interface ReconcileDigest {
   readonly status: "ok" | "absent" | "unavailable";
   readonly incidents: readonly ReconcileDigestIncident[];
   readonly capabilityGaps: readonly ReconcileDigestGap[];
+  readonly assignments: readonly ReconcileDigestAssignment[];
+  readonly mergeQueue: readonly ReconcileDigestMergeItem[];
+  readonly pendingPermissions: readonly ReconcileDigestPermissionCount[];
   readonly notes: readonly string[];
 }
 
@@ -239,13 +265,42 @@ export interface ReconcileGapSource {
   readonly capability: string;
 }
 
+export interface ReconcileAssignmentSource {
+  readonly id: string;
+  readonly status: string;
+  readonly ownerAgentId: string;
+  readonly updatedAt: string;
+}
+
+export interface ReconcileMergeItemSource {
+  readonly id: string;
+  readonly status: string;
+  readonly candidateId: string;
+  readonly enqueuedAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ReconcilePermissionSource {
+  readonly seat: string;
+  readonly agentId: string;
+  readonly count: number | null;
+}
+
+interface ReconcilePermissionInput {
+  readonly pendingPermissions?: readonly ReconcilePermissionSource[];
+  readonly permissionNotes?: readonly string[];
+}
+
 export type ReconcileDigestInput =
-  | { readonly kind: "snapshot"; readonly incidents: readonly ReconcileIncidentSource[]; readonly capabilityGaps: readonly ReconcileGapSource[] }
-  | { readonly kind: "absent" }
-  | { readonly kind: "unavailable"; readonly error: string };
+  | ({ readonly kind: "snapshot"; readonly incidents: readonly ReconcileIncidentSource[]; readonly capabilityGaps: readonly ReconcileGapSource[]; readonly assignments?: readonly ReconcileAssignmentSource[]; readonly mergeQueue?: readonly ReconcileMergeItemSource[] } & ReconcilePermissionInput)
+  | ({ readonly kind: "absent" } & ReconcilePermissionInput)
+  | ({ readonly kind: "unavailable"; readonly error: string } & ReconcilePermissionInput);
 
 const RECONCILE_INCIDENTS_MAX = 32;
 const RECONCILE_GAPS_MAX = 32;
+const RECONCILE_ASSIGNMENTS_MAX = 32;
+const RECONCILE_MERGE_QUEUE_MAX = 32;
+const RECONCILE_PERMISSIONS_MAX = 64;
 const RECONCILE_NOTE_MAX_CHARS = 256;
 const CONTINUITY_NOTE_MAX_CHARS = 256;
 
@@ -264,12 +319,43 @@ function compareById(a: { readonly id: string }, b: { readonly id: string }): nu
  * it surfaces as an explicit truncation note so the watcher can carry
  * it into unknowns.
  */
+function compareBySeat(a: { readonly seat: string }, b: { readonly seat: string }): number {
+  return a.seat < b.seat ? -1 : a.seat > b.seat ? 1 : 0;
+}
+
+// Terminal desk states carry no remaining work signal: they are excluded
+// from the reconcile digest rather than noise-flooding the watcher.
+const TERMINAL_ASSIGNMENT_STATUSES = new Set(["integrated", "cancelled"]);
+const TERMINAL_MERGE_STATUSES = new Set(["completed", "cancelled"]);
+
+function permissionSlice(input: ReconcileDigestInput, notes: string[]): readonly ReconcileDigestPermissionCount[] {
+  const source = input.pendingPermissions ?? [];
+  const sorted = source
+    .map((entry) => ({ seat: entry.seat, agentId: entry.agentId, count: entry.count }))
+    .sort(compareBySeat);
+  if (sorted.length > RECONCILE_PERMISSIONS_MAX) {
+    notes.push(`reconcile digest truncated: ${sorted.length - RECONCILE_PERMISSIONS_MAX} more permission counts omitted`);
+  }
+  const nullCount = sorted.filter((entry) => entry.count === null).length;
+  if (nullCount > 0) {
+    notes.push(`permission counts unavailable for ${nullCount} seat(s); null is explicit unavailability, never an invented zero`);
+  }
+  for (const note of input.permissionNotes ?? []) {
+    notes.push(clampNote(note));
+  }
+  return sorted.slice(0, RECONCILE_PERMISSIONS_MAX);
+}
+
 export function buildReconcileDigest(input: ReconcileDigestInput): ReconcileDigest {
   if (input.kind === "absent") {
-    return { status: "absent", incidents: [], capabilityGaps: [], notes: ["no persistent desk exists for this workspace"] };
+    const notes = ["no persistent desk exists for this workspace"];
+    const pendingPermissions = permissionSlice(input, notes);
+    return { status: "absent", incidents: [], capabilityGaps: [], assignments: [], mergeQueue: [], pendingPermissions, notes };
   }
   if (input.kind === "unavailable") {
-    return { status: "unavailable", incidents: [], capabilityGaps: [], notes: [clampNote(input.error)] };
+    const notes = [clampNote(input.error)];
+    const pendingPermissions = permissionSlice(input, notes);
+    return { status: "unavailable", incidents: [], capabilityGaps: [], assignments: [], mergeQueue: [], pendingPermissions, notes };
   }
   const notes: string[] = [];
   const openIncidents = input.incidents
@@ -286,10 +372,28 @@ export function buildReconcileDigest(input: ReconcileDigestInput): ReconcileDige
   if (openGaps.length > RECONCILE_GAPS_MAX) {
     notes.push(`reconcile digest truncated: ${openGaps.length - RECONCILE_GAPS_MAX} more open capability gaps omitted`);
   }
+  const liveAssignments = (input.assignments ?? [])
+    .filter((assignment) => !TERMINAL_ASSIGNMENT_STATUSES.has(assignment.status))
+    .map((assignment) => ({ id: assignment.id, status: assignment.status, ownerAgentId: assignment.ownerAgentId, updatedAt: assignment.updatedAt }))
+    .sort(compareById);
+  if (liveAssignments.length > RECONCILE_ASSIGNMENTS_MAX) {
+    notes.push(`reconcile digest truncated: ${liveAssignments.length - RECONCILE_ASSIGNMENTS_MAX} more non-terminal assignments omitted`);
+  }
+  const incompleteMergeItems = (input.mergeQueue ?? [])
+    .filter((item) => !TERMINAL_MERGE_STATUSES.has(item.status))
+    .map((item) => ({ id: item.id, status: item.status, candidateId: item.candidateId, enqueuedAt: item.enqueuedAt, updatedAt: item.updatedAt }))
+    .sort(compareById);
+  if (incompleteMergeItems.length > RECONCILE_MERGE_QUEUE_MAX) {
+    notes.push(`reconcile digest truncated: ${incompleteMergeItems.length - RECONCILE_MERGE_QUEUE_MAX} more incomplete merge-queue entries omitted`);
+  }
+  const pendingPermissions = permissionSlice(input, notes);
   return {
     status: "ok",
     incidents: openIncidents.slice(0, RECONCILE_INCIDENTS_MAX),
     capabilityGaps: openGaps.slice(0, RECONCILE_GAPS_MAX),
+    assignments: liveAssignments.slice(0, RECONCILE_ASSIGNMENTS_MAX),
+    mergeQueue: incompleteMergeItems.slice(0, RECONCILE_MERGE_QUEUE_MAX),
+    pendingPermissions,
     notes,
   };
 }
@@ -365,7 +469,7 @@ function unavailableContinuity(note: string): ContinuityEcho {
 }
 
 function unavailableReconcile(note: string): ReconcileDigest {
-  return { status: "unavailable", incidents: [], capabilityGaps: [], notes: [clampNote(note)] };
+  return { status: "unavailable", incidents: [], capabilityGaps: [], assignments: [], mergeQueue: [], pendingPermissions: [], notes: [clampNote(note)] };
 }
 
 export function formatSweepRequest(batches: readonly CoalescedDoorbellBatch[], inputs?: SweepInputs): string {
@@ -382,6 +486,7 @@ export function formatSweepRequest(batches: readonly CoalescedDoorbellBatch[], i
       "- Separate observed facts, agent claims and inference.",
       "- Resume from the continuity echo in the payload; it is your only durable memory across compaction. If continuity.status is not ok, say so in unknowns and never invent prior state.",
       "- Reconcile the open items in the payload reconcile digest against current evidence: an open item with no progress is an attention candidate; a resolved item still open is a hygiene signal.",
+      "- The digest also carries non-terminal assignments, incomplete merge-queue entries and per-seat pending-permission counts: a stalled assignment, a stuck merge-queue entry or an unanswered permission count is an attention candidate. A null count is explicit unavailability, never zero - carry it into unknowns instead of treating it as clear.",
       "- Set asOf on every attention item to the ISO timestamp of the newest primary evidence backing it, or null only when no timestamped evidence exists.",
       "- A fresh unresolved permission request is never urgent absent stall evidence; a keyword or doorbell alone is never a verdict.",
       "- Quote exact evidence, at most ten lines per quote, with canonical refs.",

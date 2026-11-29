@@ -494,3 +494,22 @@ test("UX-16 lead replacement reparents peer records and records the honest cavea
   assert.ok(incident.detail.includes("host-parented"), "the immutable live-parent caveat rides the incident honestly");
   assert.ok(launcher.requests.length > 0);
 });
+
+// ---------------------------------------------------------------------------
+// SLP-WS4-01: async messaging doctrine is exact ASCII contract in every role
+// ---------------------------------------------------------------------------
+
+test("WS4-01: every role prompt carries the exact ASCII async messaging doctrine", async () => {
+  const { buildRolePrompt } = await import("../../server/room/prompts.ts");
+  for (const role of ["supervisor", "lead", "watcher", "peer"] as const) {
+    const prompt = buildRolePrompt({ role, roomId: "room-1", workspaceId: "ws-1", cwd: "C:/x", providerFamily: "devin" });
+    assertAsciiOnly(prompt, role + " prompt");
+    assert.match(prompt, /queue semantics by default/i, role + ": queue default doctrine");
+    assert.match(prompt, /never steer .* unless replacement is intended/i, role + ": steer prohibition");
+    assert.match(prompt, /queued is admission only/i, role + ": queued is admission only");
+    assert.match(prompt, /verify pickup before ending your turn/i, role + ": verify pickup");
+    assert.match(prompt, /one short escalation/i, role + ": short escalation not resend");
+    assert.match(prompt, /malformed authority/i, role + ": malformed authority escalates");
+    assert.match(prompt, /never end a turn without at least one continuation source/i, role + ": continuation source rule");
+  }
+});

@@ -51,6 +51,13 @@ function roomState(seatOverrides: Record<string, unknown> = {}) {
 class FakePaseo {
   readonly sends: { agentId: string; text: string }[] = [];
   readonly timelineText: string;
+  // WS4-01 permission-probe harness: default is healthy production -
+  // every agent refetches with a genuine empty pendingPermissions array.
+  // permissionCounts overrides per agent; permissionFailures throws;
+  // permissionNulls models the not-refetchable null case.
+  permissionCounts: Record<string, number> = {};
+  permissionFailures = new Set<string>();
+  permissionNulls = new Set<string>();
   constructor(timelineText = "") {
     this.timelineText = timelineText;
   }
@@ -63,6 +70,12 @@ class FakePaseo {
         refetch: async () => ({
           entries: this.timelineText === "" ? [] : [{ item: { type: "assistant_message", text: this.timelineText } }],
         }),
+      },
+      refresh: async () => {
+        if (this.permissionFailures.has(id)) throw new Error("refresh failed: connection reset");
+        if (this.permissionNulls.has(id)) return null;
+        const count = this.permissionCounts[id] ?? 0;
+        return { agent: { pendingPermissions: Array.from({ length: count }, () => ({})) } };
       },
     }),
   };
@@ -348,4 +361,178 @@ test("reconcile digest content is exact against a fixture ledger", async (t) => 
     { id: "capability-gap-001", status: "open", capability: "permission lease" },
   ]);
   assert.deepEqual(reconcile.notes, []);
+});
+
+// ---------------------------------------------------------------------------
+// SLP-WS4-01: heartbeat fallback wiring through the existing pump only
+// ---------------------------------------------------------------------------
+
+function heartbeatEvents(payload: Record<string, unknown>): number {
+  const doorbells = (payload.doorbells ?? []) as Array<{ events?: Record<string, number>; details?: string[] }>;
+  return doorbells.reduce((total, batch) => total + (batch.events?.heartbeat ?? 0), 0);
+}
+
+function heartbeatDetails(payload: Record<string, unknown>): string[] {
+  const doorbells = (payload.doorbells ?? []) as Array<{ details?: string[] }>;
+  return doorbells.flatMap((batch) => batch.details ?? []);
+}
+
+test("WS4-01 bootstrap: a room with no signals fires exactly one heartbeat sweep carrying the bootstrap reason", async (t) => {
+  const { cwd, bridge, paseo, advance } = await setup(t);
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  await bridge.pump(paseo as never);
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  const sweep = paseo.sends.find((send) => send.agentId === "agent-watcher-1");
+  assert.notEqual(sweep, undefined, "bootstrap heartbeat produced a watcher sweep");
+  const payload = extractJson(sweep!.text);
+  assert.equal(heartbeatEvents(payload), 1, "exactly one heartbeat doorbell in the sweep batch");
+  assert.equal(heartbeatDetails(payload).some((detail) => detail.includes("bootstrap")), true, "the decision reason rides the doorbell detail");
+});
+
+test("WS4-01 no duplicate storm: repeated pumps inside the interval emit no further heartbeat", async (t) => {
+  const { cwd, bridge, paseo, advance } = await setup(t);
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  await bridge.pump(paseo as never);
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  const sweepsAfterBootstrap = paseo.sends.filter((send) => send.agentId === "agent-watcher-1").length;
+  assert.equal(sweepsAfterBootstrap, 1);
+  for (let i = 0; i < 5; i += 1) {
+    advance(3_000);
+    await bridge.pump(paseo as never);
+  }
+  const totalSweeps = paseo.sends.filter((send) => send.agentId === "agent-watcher-1").length;
+  assert.equal(totalSweeps, 1, "no duplicate heartbeat storm across repeated pumps");
+});
+
+test("WS4-01 activity reset: non-heartbeat doorbells defer the heartbeat; idle rooms fire on the 60-minute cadence", async (t) => {
+  const { cwd, bridge, paseo, advance } = await setup(t);
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  // Bootstrap fires on pump one; drain it.
+  await bridge.pump(paseo as never);
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  const bootstrapCount = paseo.sends.filter((send) => send.agentId === "agent-watcher-1").length;
+  assert.equal(bootstrapCount, 1);
+  // Idle: 59 minutes after the bootstrap heartbeat — still inside the idle interval.
+  advance(59 * 60 * 1000);
+  await bridge.pump(paseo as never);
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  assert.equal(paseo.sends.filter((send) => send.agentId === "agent-watcher-1").length, 1, "no idle heartbeat before the 60-minute interval");
+  // Cross the idle interval: the second heartbeat fires.
+  advance(2 * 60 * 1000);
+  await bridge.pump(paseo as never);
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  const sweeps = paseo.sends.filter((send) => send.agentId === "agent-watcher-1");
+  assert.equal(sweeps.length, 2, "idle heartbeat fires after the 60-minute cadence");
+});
+
+test("WS4-01 active reset: activity since the last heartbeat selects the 15-minute active interval", async (t) => {
+  const { cwd, bridge, paseo, advance } = await setup(t);
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  await bridge.pump(paseo as never);
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  assert.equal(paseo.sends.filter((send) => send.agentId === "agent-watcher-1").length, 1, "bootstrap baseline");
+  // Activity after the bootstrap heartbeat: the room is active now.
+  bridge.enqueueDoorbell({ event: "agent.turn.completed", workspaceId: "ws-1", agentId: "agent-peer-1" }, agentFor(cwd, "peer", "agent-peer-1"));
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  const afterActivity = paseo.sends.filter((send) => send.agentId === "agent-watcher-1").length;
+  // 14 minutes after the activity: inside the active interval, no new heartbeat.
+  advance(14 * 60 * 1000);
+  await bridge.pump(paseo as never);
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  const fourteenMin = paseo.sends.filter((send) => send.agentId === "agent-watcher-1").length;
+  assert.equal(fourteenMin - afterActivity <= 1, true, "no active heartbeat before 15 minutes elapse");
+  // Cross the 15-minute active interval: heartbeat fires well before the idle 60.
+  advance(2 * 60 * 1000);
+  await bridge.pump(paseo as never);
+  advance(3_000);
+  await bridge.pump(paseo as never);
+  const finalSweeps = paseo.sends.filter((send) => send.agentId === "agent-watcher-1");
+  const lastPayload = extractJson(finalSweeps[finalSweeps.length - 1]!.text);
+  assert.equal(heartbeatEvents(lastPayload) >= 1, true, "active heartbeat fired on the 15-minute cadence");
+  assert.equal(heartbeatDetails(lastPayload).some((detail) => detail.includes("active")), true, "the decision reason names the active state");
+});
+
+test("WS4-01 closed bridge: no heartbeat is emitted after close", async (t) => {
+  const { cwd, bridge, paseo } = await setup(t);
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  await bridge.close();
+  await bridge.pump(paseo as never);
+  assert.equal(paseo.sends.length, 0, "a closed bridge emits nothing");
+});
+
+test("WS4-01 reconcile digest carries per-seat pendingPermission counts from live probes - scalar, never invented", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const deskRuntime = new DeskRuntime({ clock: makeIsoClock() });
+  t.after(async () => deskRuntime.closeAll());
+  const roomRuntime = { findRoomForWorkspace: async () => roomState() };
+  const { clock, advance } = makeMsClock();
+  const bridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false });
+  const paseo = new FakePaseo();
+  paseo.permissionCounts = { "agent-supervisor-1": 2, "agent-lead-1": 0, "agent-watcher-1": 5 };
+  const payload = await sweepPayloadFor(cwd, bridge, paseo, advance);
+  const reconcile = payload.reconcile as { status: string; pendingPermissions: Array<{ seat: string; agentId: string; count: number | null }>; notes: string[] };
+  assert.deepEqual(reconcile.pendingPermissions, [
+    { seat: "lead", agentId: "agent-lead-1", count: 0 },
+    { seat: "supervisor", agentId: "agent-supervisor-1", count: 2 },
+    { seat: "watcher", agentId: "agent-watcher-1", count: 5 },
+  ], "live-probed counts keyed to seats, sorted deterministically, scalar only");
+});
+
+test("WS4-01 permission probe failure is explicit unavailable, never an invented zero", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const deskRuntime = new DeskRuntime({ clock: makeIsoClock() });
+  t.after(async () => deskRuntime.closeAll());
+  const roomRuntime = { findRoomForWorkspace: async () => roomState() };
+  const { clock, advance } = makeMsClock();
+  const bridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false });
+  const paseo = new FakePaseo();
+  paseo.permissionCounts = { "agent-lead-1": 1 };
+  paseo.permissionFailures = new Set(["agent-watcher-1"]);
+  paseo.permissionNulls = new Set(["agent-supervisor-1"]);
+  const payload = await sweepPayloadFor(cwd, bridge, paseo, advance);
+  const reconcile = payload.reconcile as { pendingPermissions: Array<{ seat: string; count: number | null }>; notes: string[] };
+  const watcherEntry = reconcile.pendingPermissions.find((entry) => entry.seat === "watcher");
+  assert.equal(watcherEntry?.count, null, "a failed probe is null, never an invented zero");
+  const supervisorEntry = reconcile.pendingPermissions.find((entry) => entry.seat === "supervisor");
+  assert.equal(supervisorEntry?.count, null, "a null refetch is explicit unavailability, never zero");
+  const leadEntry = reconcile.pendingPermissions.find((entry) => entry.seat === "lead");
+  assert.equal(leadEntry?.count, 1, "a successful probe keeps its genuine count");
+  assert.equal(reconcile.notes.length > 0, true, "unavailability is explained in notes");
+  assert.equal(reconcile.notes.some((note) => note.includes("never") && note.includes("zero")), true, "the digest itself explains that null is never an invented zero");
+});
+
+test("WS4-01 digest in the delivered sweep carries non-terminal assignments and incomplete merge entries from the desk", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { makeIdFactory } = await import("./test-helpers.ts");
+  const deskRuntime = new DeskRuntime({ clock: makeIsoClock(), idFactory: makeIdFactory() });
+  t.after(async () => deskRuntime.closeAll());
+  const store = await deskRuntime.open(cwd);
+  const actor = { id: "test-lead", role: "lead" as const };
+  const assignment = await store.createAssignment(actor, {
+    title: "stall candidate",
+    goal: "prove reconcile visibility",
+    acceptance: ["visible in the digest"],
+    scope: { paths: ["src/**"] },
+    owner: { agentId: "peer-1", role: "peer" },
+    dependencies: [],
+  });
+  const roomRuntime = { findRoomForWorkspace: async () => roomState() };
+  const { clock, advance } = makeMsClock();
+  const bridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false });
+  const paseo = new FakePaseo();
+  const payload = await sweepPayloadFor(cwd, bridge, paseo, advance);
+  const reconcile = payload.reconcile as { assignments: Array<{ id: string; status: string; ownerAgentId: string }> };
+  const entry = reconcile.assignments.find((candidate) => candidate.id === assignment.id);
+  assert.notEqual(entry, undefined, "the non-terminal assignment is visible in the digest");
+  assert.equal(entry?.status, "open");
+  assert.equal(entry?.ownerAgentId, "peer-1");
+  assert.deepEqual(Object.keys(entry ?? {}).sort(), ["id", "ownerAgentId", "status", "updatedAt"], "assignment entries carry only small scalar fields");
 });

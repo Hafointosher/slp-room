@@ -626,3 +626,107 @@ test("ingestWatcherText exposes the validated output for continuity advance - or
   assert.equal(bad.ok, false);
   assert.equal(bad.output, null, "malformed output exposes nothing");
 });
+
+// ---------------------------------------------------------------------------
+// SLP-WS4-01: reconcile digest assignments, merge queue, permission counts
+// ---------------------------------------------------------------------------
+
+test("WS4-01: digest carries bounded non-terminal assignments and incomplete merge entries with exact small fields", () => {
+  const digest = buildReconcileDigest({
+    kind: "snapshot",
+    incidents: [],
+    capabilityGaps: [],
+    assignments: [
+      { id: "assignment-2", status: "in_progress", ownerAgentId: "peer-1", updatedAt: "2026-01-02T00:00:00.000Z" },
+      { id: "assignment-1", status: "accepted", ownerAgentId: "peer-2", updatedAt: "2026-01-01T00:00:00.000Z" },
+      { id: "assignment-3", status: "integrated", ownerAgentId: "peer-1", updatedAt: "2026-01-03T00:00:00.000Z" },
+      { id: "assignment-4", status: "cancelled", ownerAgentId: "peer-1", updatedAt: "2026-01-04T00:00:00.000Z" },
+    ],
+    mergeQueue: [
+      { id: "queue-2", status: "queued", candidateId: "candidate-2", enqueuedAt: "2026-01-02T00:00:00.000Z", updatedAt: "2026-01-02T00:00:00.000Z" },
+      { id: "queue-1", status: "failed", candidateId: "candidate-1", enqueuedAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-05T00:00:00.000Z" },
+      { id: "queue-3", status: "completed", candidateId: "candidate-3", enqueuedAt: "2026-01-03T00:00:00.000Z", updatedAt: "2026-01-03T00:00:00.000Z" },
+      { id: "queue-4", status: "cancelled", candidateId: "candidate-4", enqueuedAt: "2026-01-04T00:00:00.000Z", updatedAt: "2026-01-04T00:00:00.000Z" },
+    ],
+    pendingPermissions: [],
+  } as never);
+  assert.equal(digest.status, "ok");
+  // Non-terminal only: integrated/cancelled assignments and completed/cancelled queue items are excluded.
+  assert.deepEqual(digest.assignments, [
+    { id: "assignment-1", status: "accepted", ownerAgentId: "peer-2", updatedAt: "2026-01-01T00:00:00.000Z" },
+    { id: "assignment-2", status: "in_progress", ownerAgentId: "peer-1", updatedAt: "2026-01-02T00:00:00.000Z" },
+  ], "non-terminal assignments sorted by id with exact small fields");
+  assert.deepEqual(digest.mergeQueue, [
+    { id: "queue-1", status: "failed", candidateId: "candidate-1", enqueuedAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-05T00:00:00.000Z" },
+    { id: "queue-2", status: "queued", candidateId: "candidate-2", enqueuedAt: "2026-01-02T00:00:00.000Z", updatedAt: "2026-01-02T00:00:00.000Z" },
+  ], "incomplete merge-queue entries sorted by id with exact small fields");
+});
+
+test("WS4-01: digest permission counts are scalar-only, deterministically ordered, never invented zeroes", () => {
+  const digest = buildReconcileDigest({
+    kind: "snapshot",
+    incidents: [],
+    capabilityGaps: [],
+    assignments: [],
+    mergeQueue: [],
+    pendingPermissions: [
+      { seat: "watcher", agentId: "agent-watcher-1", count: 0 },
+      { seat: "lead", agentId: "agent-lead-1", count: 3 },
+      { seat: "peer-1", agentId: "agent-peer-1", count: null },
+    ],
+    permissionNotes: ["peer-1 refresh failed: connection reset"],
+  } as never);
+  assert.equal(digest.status, "ok");
+  assert.deepEqual(digest.pendingPermissions, [
+    { seat: "lead", agentId: "agent-lead-1", count: 3 },
+    { seat: "peer-1", agentId: "agent-peer-1", count: null },
+    { seat: "watcher", agentId: "agent-watcher-1", count: 0 },
+  ], "counts sorted by seat, scalar only, null is never rewritten to zero");
+  assert.equal(digest.notes.some((note) => note.includes("peer-1 refresh failed")), true, "probe failure notes survive");
+  for (const entry of digest.pendingPermissions) {
+    assert.deepEqual(Object.keys(entry).sort(), ["agentId", "count", "seat"], "permission entries carry no text or payload fields");
+  }
+});
+
+test("WS4-01: digest absent and unavailable shapes carry the extended keys empty", () => {
+  const absent = buildReconcileDigest({ kind: "absent" } as never);
+  assert.deepEqual(absent.assignments, []);
+  assert.deepEqual(absent.mergeQueue, []);
+  assert.deepEqual(absent.pendingPermissions, []);
+  const unavailable = buildReconcileDigest({ kind: "unavailable", error: "ledger quarantined" } as never);
+  assert.deepEqual(unavailable.assignments, []);
+  assert.deepEqual(unavailable.mergeQueue, []);
+  assert.deepEqual(unavailable.pendingPermissions, []);
+});
+
+test("WS4-01: digest bounding is truncation-honest for assignments, merge queue and permission counts", () => {
+  const assignments = Array.from({ length: 40 }, (_, i) => ({
+    id: "assignment-" + String(i).padStart(3, "0"),
+    status: "in_progress",
+    ownerAgentId: "peer-1",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  }));
+  const digest = buildReconcileDigest({
+    kind: "snapshot",
+    incidents: [],
+    capabilityGaps: [],
+    assignments,
+    mergeQueue: [],
+    pendingPermissions: [],
+  } as never);
+  assert.equal(digest.assignments.length, 32, "bounded at 32");
+  assert.equal(digest.notes.some((note) => note.includes("truncated") && note.includes("assignment")), true, "overflow surfaces as a truncation note, never silent");
+});
+
+test("WS4-01: sweep instructions name assignments, merge-queue entries and permission counts as attention candidates", async () => {
+  const { service, advance, sender, watcherId } = setupService();
+  service.enqueueDoorbell({ event: "agent.turn.failed", workspaceId: "ws-1", agentId: "peer-1" });
+  advance(3_000);
+  service.tick();
+  await service.flush();
+  const text = sender.sendsTo(watcherId as string)[0]?.text ?? "";
+  assert.match(text, /assignment/i, "instructions cover non-terminal assignments");
+  assert.match(text, /merge[- ]queue/i, "instructions cover incomplete merge-queue entries");
+  assert.match(text, /permission/i, "instructions cover pending-permission counts");
+  assertInstructionsAscii(text, "sweep instructions stay ASCII");
+});

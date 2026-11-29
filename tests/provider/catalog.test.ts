@@ -183,3 +183,28 @@ test("catalog env overlays contain no credential material and expose unresolved 
     ].sort(),
   );
 });
+
+// ---------------------------------------------------------------------------
+// SLP-WS4-01: exactly six bounded wake primitives for Lead/Supervisor only
+// ---------------------------------------------------------------------------
+
+test("WS4-01: lead and supervisor admit exactly the six bounded wake primitives - no more", () => {
+  const catalog = buildSlpProviderCatalog({ homeRoot, platform: "win32" });
+  const granted = ["create_schedule", "create_heartbeat", "delete_schedule", "delete_heartbeat", "list_schedules", "inspect_schedule"];
+  const excluded = ["pause_schedule", "resume_schedule", "update_schedule", "schedule_logs", "run_schedule_once"];
+  for (const role of ["supervisor", "lead"] as const) {
+    const disabled = catalog["slp-codex-" + role]!.paseoTools?.disabledTools ?? [];
+    for (const tool of granted) {
+      assert.equal(disabled.includes(tool), false, role + " must admit " + tool);
+    }
+    for (const tool of excluded) {
+      assert.equal(disabled.includes(tool), true, role + " must NOT admit " + tool);
+    }
+  }
+  for (const role of ["peer", "reviewer", "watcher"] as const) {
+    const disabled = catalog["slp-codex-" + role]!.paseoTools?.disabledTools ?? [];
+    for (const tool of [...granted, ...excluded]) {
+      assert.equal(disabled.includes(tool), true, role + " must keep zero scheduling authority over " + tool);
+    }
+  }
+});
