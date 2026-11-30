@@ -399,3 +399,163 @@ test("WS4-02b: an unprobed digest degrades to explicit null counts with an expla
   assert.equal(digest.notes.some((note) => /not probed/.test(note) && /never/.test(note)), true, "the unprobed note explains the nulls");
 });
 
+
+// ---------------------------------------------------------------------------
+// FIX-escalation-closure adversarial pins: lifecycle closure per kind,
+// non-closure while the condition persists, declaration non-closure honesty,
+// notification invariants, and the production self-healing shape.
+// ---------------------------------------------------------------------------
+
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import {
+  emptyEscalationLedger,
+  upsertEscalationDetections,
+  selectEscalationsForNotification,
+  ESCALATION_REPEAT_MS,
+} from "../../server/room/attention-service.ts";
+
+function handoffRecord(overrides: Record<string, unknown> = {}) {
+  return {
+    key: "handoff:h-1",
+    kind: "reopen-handoff" as const,
+    detail: "reopen-handoff: handoff h-1 on assignment assignment-a1 (desk event seq 100)",
+    firstDetectedAt: 1000,
+    lastDetectedAt: 1000,
+    notifiedAt: 1000,
+    notifyState: "delivered" as const,
+    notificationCount: 5,
+    open: true,
+    ...overrides,
+  };
+}
+
+test("closure: handoff record closes when its assignment reaches a terminal status", () => {
+  const ledger = { ...emptyEscalationLedger(), records: [handoffRecord({ assignmentId: "assignment-a1", eventSeq: 100 })] };
+  const result = upsertEscalationDetections(ledger, [], 2000, {
+    assignmentStatuses: [{ id: "assignment-a1", status: "integrated" }],
+    handoffResponses: [],
+  });
+  assert.equal(result.records[0]?.open, false, "terminal assignment closes the handoff anomaly");
+});
+
+test("closure: handoff record closes when a newer handoff response is scanned on the same assignment", () => {
+  const ledger = { ...emptyEscalationLedger(), records: [handoffRecord({ assignmentId: "assignment-a1", eventSeq: 100 })] };
+  const result = upsertEscalationDetections(ledger, [], 2000, {
+    assignmentStatuses: [{ id: "assignment-a1", status: "in_progress" }],
+    handoffResponses: [{ assignmentId: "assignment-a1", seq: 150 }],
+  });
+  assert.equal(result.records[0]?.open, false, "the response handoff supersedes the reopen anomaly");
+});
+
+test("non-closure: handoff record stays open while the assignment is live and no response exists", () => {
+  const ledger = { ...emptyEscalationLedger(), records: [handoffRecord({ assignmentId: "assignment-a1", eventSeq: 100 })] };
+  const result = upsertEscalationDetections(ledger, [], 2000, {
+    assignmentStatuses: [{ id: "assignment-a1", status: "in_progress" }],
+    handoffResponses: [],
+  });
+  assert.equal(result.records[0]?.open, true, "genuinely-unresolved anomaly stays open");
+});
+
+test("non-closure: a same-or-older response seq never closes the record", () => {
+  const ledger = { ...emptyEscalationLedger(), records: [handoffRecord({ assignmentId: "assignment-a1", eventSeq: 100 })] };
+  const result = upsertEscalationDetections(ledger, [], 2000, {
+    assignmentStatuses: [{ id: "assignment-a1", status: "in_progress" }],
+    handoffResponses: [{ assignmentId: "assignment-a1", seq: 100 }, { assignmentId: "assignment-a1", seq: 60 }],
+  });
+  assert.equal(result.records[0]?.open, true, "only a strictly newer response is resolution evidence");
+});
+
+test("non-closure: a response on a different assignment never closes the record", () => {
+  const ledger = { ...emptyEscalationLedger(), records: [handoffRecord({ assignmentId: "assignment-a1", eventSeq: 100 })] };
+  const result = upsertEscalationDetections(ledger, [], 2000, {
+    assignmentStatuses: [{ id: "assignment-a1", status: "in_progress" }],
+    handoffResponses: [{ assignmentId: "assignment-OTHER", seq: 999 }],
+  });
+  assert.equal(result.records[0]?.open, true, "response linkage is per-assignment, never cross-contaminating");
+});
+
+test("self-healing: pre-closure archaeological records resolve linkage from detail text and close on terminal state", () => {
+  // The production shape exactly: no structured linkage fields, linkage only
+  // in the deterministic detail text, high notification count.
+  const ledger = { ...emptyEscalationLedger(), records: [handoffRecord()] };
+  assert.equal("assignmentId" in (ledger.records[0] ?? {}), false, "the archaeological shape has no structured linkage");
+  const result = upsertEscalationDetections(ledger, [], 2000, {
+    assignmentStatuses: [{ id: "assignment-a1", status: "integrated" }],
+    handoffResponses: [],
+  });
+  assert.equal(result.records[0]?.open, false, "the 20 production records close through the natural lifecycle");
+});
+
+test("self-healing: archaeological records also close through detail-parsed response evidence", () => {
+  const ledger = { ...emptyEscalationLedger(), records: [handoffRecord()] };
+  const result = upsertEscalationDetections(ledger, [], 2000, {
+    assignmentStatuses: [{ id: "assignment-a1", status: "in_progress" }],
+    handoffResponses: [{ assignmentId: "assignment-a1", seq: 101 }],
+  });
+  assert.equal(result.records[0]?.open, false, "detail-parsed seq 100 plus response seq 101 closes");
+});
+
+test("declarations never close: no measurable complement exists, they are genuinely-pending by design", () => {
+  const declaration = {
+    key: "human-needed:hn-1",
+    kind: "human-needed-declared" as const,
+    detail: "human-needed-declared: declared by lead (desk event seq 255): needs a decision",
+    firstDetectedAt: 1000,
+    lastDetectedAt: 1000,
+    notifiedAt: 1000,
+    notifyState: "delivered" as const,
+    notificationCount: 4,
+    open: true,
+  };
+  const ledger = { ...emptyEscalationLedger(), records: [declaration] };
+  const result = upsertEscalationDetections(ledger, [], 2000, {
+    assignmentStatuses: [{ id: "assignment-a1", status: "integrated" }],
+    handoffResponses: [{ assignmentId: "assignment-a1", seq: 9999 }],
+  });
+  assert.equal(result.records[0]?.open, true, "declaration stays open even with maximal resolution evidence");
+});
+
+test("zero-spam invariant: closed records never renotify; genuinely-open records retain reminder behavior", () => {
+  const closed = handoffRecord({ key: "handoff:closed", open: false, notifiedAt: 1000 });
+  const openRecord = handoffRecord({ key: "handoff:still-open", open: true, notifiedAt: 1000 });
+  const ledger = { ...emptyEscalationLedger(), records: [closed, openRecord] };
+  const due = selectEscalationsForNotification(ledger, 1000 + ESCALATION_REPEAT_MS + 1);
+  assert.deepEqual(due.map((r) => r.key), ["handoff:still-open"], "only the open record is due; the closed one never renotifies");
+});
+
+test("creation: new handoff detections birth records with structured linkage", () => {
+  const detection = {
+    key: "handoff:h-new",
+    kind: "blocked-handoff" as const,
+    detail: "blocked-handoff: handoff h-new on assignment assignment-a2 (desk event seq 42)",
+    assignmentId: "assignment-a2",
+    eventSeq: 42,
+  };
+  const result = upsertEscalationDetections(emptyEscalationLedger(), [detection], 5000, {
+    assignmentStatuses: [{ id: "assignment-a2", status: "in_progress" }],
+    handoffResponses: [],
+  });
+  assert.equal(result.records[0]?.assignmentId, "assignment-a2");
+  assert.equal(result.records[0]?.eventSeq, 42);
+  assert.equal(result.records[0]?.open, true, "a fresh detection on live work is genuinely open");
+});
+
+test("no closure without resolution evidence: pre-fix behavior preserved when the pump cannot assemble state", () => {
+  const ledger = { ...emptyEscalationLedger(), records: [handoffRecord({ assignmentId: "assignment-a1", eventSeq: 100 })] };
+  const result = upsertEscalationDetections(ledger, [], 2000);
+  assert.equal(result.records[0]?.open, true, "absent evidence is never closure - conservative default holds");
+});
+
+test("suppression restore: once genuinely-open records close, no open notified record remains to suppress stall detection", () => {
+  // This pins the humanDecisionPending semantic the bridge computes:
+  // records.some(open && notificationCount > 0). After lifecycle closure of
+  // the notified anomaly, the predicate input is false and room-idle-stall
+  // detection is restored - the exact production defect inverted.
+  const ledger = { ...emptyEscalationLedger(), records: [handoffRecord({ assignmentId: "assignment-a1", eventSeq: 100 })] };
+  const closedResult = upsertEscalationDetections(ledger, [], 2000, {
+    assignmentStatuses: [{ id: "assignment-a1", status: "integrated" }],
+    handoffResponses: [],
+  });
+  const stillPending = closedResult.records.some((r) => r.open && r.notificationCount > 0);
+  assert.equal(stillPending, false, "closure restores the stall detector - the permanent suppression is gone");
+});

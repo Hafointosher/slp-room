@@ -784,6 +784,10 @@ export class PluginAttentionBridge {
       // advances only over events actually processed; anything beyond the
       // cap waits for the next pump - nothing is skipped silently.
       const newHandoffEvents: { seq: number; handoffType: string; handoffId: string; assignmentId: string }[] = [];
+      // FIX-escalation-closure: every handoff event regardless of type is
+      // closure-response evidence; the scan collects it alongside detection
+      // events inside the same cursor discipline.
+      const handoffResponses: { assignmentId: string; seq: number }[] = [];
       // WS5-01b: declaration events are captured in the same cursor scan -
       // the declared judgment rides verbatim into mechanical escalation.
       const newDeclarationEvents: { seq: number; declarationType: string; declarationId: string; declaredBy: string; summary: string }[] = [];
@@ -818,17 +822,20 @@ export class PluginAttentionBridge {
           }
           if (event.type !== "handoff_submitted") continue;
           const handoff = event.payload?.handoff;
-          if (
-            typeof handoff?.id === "string" &&
-            typeof handoff.type === "string" &&
-            (handoff.type === "reopen" || handoff.type === "blocked" || handoff.type === "dependency")
-          ) {
-            newHandoffEvents.push({
-              seq: event.seq,
-              handoffType: handoff.type,
-              handoffId: handoff.id,
-              assignmentId: typeof handoff.assignmentId === "string" ? handoff.assignmentId : "unknown",
-            });
+          if (typeof handoff?.id === "string" && typeof handoff.type === "string") {
+            const assignmentId = typeof handoff.assignmentId === "string" ? handoff.assignmentId : "unknown";
+            // FIX-escalation-closure: every handoff type rides the response
+            // stream - a ready handoff is the observable answer to a reopen
+            // or blockage, and closure is impossible if it is filtered out.
+            handoffResponses.push({ assignmentId, seq: event.seq });
+            if (handoff.type === "reopen" || handoff.type === "blocked" || handoff.type === "dependency") {
+              newHandoffEvents.push({
+                seq: event.seq,
+                handoffType: handoff.type,
+                handoffId: handoff.id,
+                assignmentId,
+              });
+            }
           }
         }
       } catch {
@@ -866,7 +873,20 @@ export class PluginAttentionBridge {
         newDeclarationEvents,
         humanDecisionPending,
       });
-      ledger = upsertEscalationDetections(ledger, detections, now);
+      // FIX-escalation-closure: lifecycle resolution evidence. Assignment
+      // statuses come from the same desk snapshot the reconcile digest reads
+      // (terminal included - closure needs exactly what the digest filters
+      // out); an unavailable desk means no closure evidence this pump, never
+      // invented state.
+      let assignmentStatuses: { id: string; status: string }[] = [];
+      try {
+        const store = await this.deskRuntime.open(entry.cwd);
+        const snapshot = await store.getSnapshot();
+        assignmentStatuses = Object.values(snapshot.assignments).map((assignment) => ({ id: assignment.id, status: assignment.status }));
+      } catch {
+        assignmentStatuses = [];
+      }
+      ledger = upsertEscalationDetections(ledger, detections, now, { assignmentStatuses, handoffResponses });
       // Cursor and records advance in the same atomic write - the durable
       // record exists before the cursor moves, never after.
       ledger = { ...ledger, lastEventSeq: scannedMaxSeq };

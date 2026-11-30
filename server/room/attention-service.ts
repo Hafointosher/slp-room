@@ -375,6 +375,11 @@ export interface EscalationRecord {
   readonly notifyState: "unnotified" | "pending" | "delivered";
   readonly notificationCount: number;
   readonly open: boolean;
+  // FIX-escalation-closure: structured linkage for lifecycle closure. Present
+  // on records created after the closure machinery; absent on pre-closure
+  // records, which resolve linkage from the deterministic detail text instead.
+  readonly assignmentId?: string;
+  readonly eventSeq?: number;
 }
 
 export interface EscalationLedger {
@@ -411,6 +416,8 @@ export function validateEscalationLedger(value: unknown): EscalationLedger | nul
     if (r.notifyState !== "unnotified" && r.notifyState !== "pending" && r.notifyState !== "delivered") return null;
     if (!isFiniteNumber(r.notificationCount) || r.notificationCount < 0) return null;
     if (typeof r.open !== "boolean") return null;
+    if (r.assignmentId !== undefined && typeof r.assignmentId !== "string") return null;
+    if (r.eventSeq !== undefined && !isFiniteNumber(r.eventSeq)) return null;
     records.push({
       key: r.key,
       kind: r.kind as EscalationKind,
@@ -421,6 +428,8 @@ export function validateEscalationLedger(value: unknown): EscalationLedger | nul
       notifyState: r.notifyState,
       notificationCount: r.notificationCount,
       open: r.open,
+      ...(r.assignmentId !== undefined ? { assignmentId: r.assignmentId as string } : {}),
+      ...(r.eventSeq !== undefined ? { eventSeq: r.eventSeq as number } : {}),
     });
   }
   return { version: 1, lastEventSeq: record.lastEventSeq, records };
@@ -430,6 +439,36 @@ export interface EscalationDetection {
   readonly key: string;
   readonly kind: EscalationKind;
   readonly detail: string;
+  // FIX-escalation-closure: handoff detections carry their linkage so records
+  // are born with structured closure evidence instead of detail-text parsing.
+  readonly assignmentId?: string;
+  readonly eventSeq?: number;
+}
+
+/**
+ * FIX-escalation-closure: current-state evidence the pump assembles for
+ * lifecycle closure. assignmentStatuses is the desk ledger's full id/status
+ * set (terminal included); handoffResponses is every handoff event scanned
+ * this pump regardless of type - a ready handoff is the response evidence a
+ * reopen or blockage was answered with.
+ */
+export interface EscalationResolutionEvidence {
+  readonly assignmentStatuses: readonly { readonly id: string; readonly status: string }[];
+  readonly handoffResponses: readonly { readonly assignmentId: string; readonly seq: number }[];
+}
+
+const CLOSABLE_HANDOFF_KINDS = new Set<EscalationKind>(["reopen-handoff", "blocked-handoff", "dependency-handoff"]);
+
+/**
+ * Pre-closure records carry their linkage only in the deterministic detail
+ * text (`<kind>: handoff <id> on assignment <assignmentId> (desk event seq
+ * <n>)`). The format is machine-generated and pinned by the detection
+ * construction; parse failure means no linkage, never a guess.
+ */
+function linkageFromDetail(detail: string): { assignmentId: string | null; eventSeq: number | null } {
+  const match = / on assignment (\S+) \(desk event seq (\d+)\)/.exec(detail);
+  if (match === null) return { assignmentId: null, eventSeq: null };
+  return { assignmentId: match[1] ?? null, eventSeq: Number(match[2]) };
 }
 
 export interface EscalationDetectionInput {
@@ -471,6 +510,8 @@ export function detectEscalations(input: EscalationDetectionInput): readonly Esc
       key: `handoff:${event.handoffId}`,
       kind,
       detail: clampDetail(`${kind}: handoff ${event.handoffId} on assignment ${event.assignmentId} (desk event seq ${event.seq})`),
+      assignmentId: event.assignmentId,
+      eventSeq: event.seq,
     });
   }
   // WS5-01b: declared judgments are point-in-time anomalies routed
@@ -541,11 +582,12 @@ export function detectEscalations(input: EscalationDetectionInput): readonly Esc
 /**
  * Upsert detections into the ledger: repeat detection updates the existing
  * record in place (coalesce - never a re-notification by itself), condition
- * records close when their condition no longer detects, event records
- * (handoffs) are point-in-time and never close by condition. Returns a new
- * ledger object; never mutates the input.
+ * records close when their condition no longer detects, handoff event records
+ * close when their lifecycle resolution evidence holds, declaration records
+ * never close (no measurable complement exists). Returns a new ledger object;
+ * never mutates the input.
  */
-export function upsertEscalationDetections(ledger: EscalationLedger, detections: readonly EscalationDetection[], now: number): EscalationLedger {
+export function upsertEscalationDetections(ledger: EscalationLedger, detections: readonly EscalationDetection[], now: number, resolution?: EscalationResolutionEvidence): EscalationLedger {
   const detectedKeys = new Set(detections.map((d) => d.key));
   const records: EscalationRecord[] = [];
   for (const record of ledger.records) {
@@ -554,8 +596,28 @@ export function upsertEscalationDetections(ledger: EscalationLedger, detections:
       records.push({ ...record, lastDetectedAt: now, open: true });
       continue;
     }
-    // Event anomalies are point-in-time facts; they never close by absence.
+    // FIX-escalation-closure: handoff anomalies close by lifecycle, not by
+    // absence. The resolution condition is the complement of the creation
+    // condition: the handoff demanded a response, and the record resolves
+    // when the response is observable - either the assignment reached a
+    // terminal status (the work completed its lifecycle, verdict recorded)
+    // or a newer handoff event on the same assignment was scanned (the
+    // reopen/blockage was answered with new work or a new state). Declared
+    // judgments (human-needed/dependency) never close: no resolution
+    // mechanism exists for declarations in the desk, so their complement is
+    // unmeasurable - they are genuinely-pending until answered by design.
     if (record.kind === "reopen-handoff" || record.kind === "blocked-handoff" || record.kind === "dependency-handoff" || record.kind === "human-needed-declared" || record.kind === "dependency-declared") {
+      if (record.open && resolution !== undefined && CLOSABLE_HANDOFF_KINDS.has(record.kind)) {
+        const parsed = record.assignmentId !== undefined ? { assignmentId: record.assignmentId, eventSeq: record.eventSeq ?? null } : linkageFromDetail(record.detail);
+        if (parsed.assignmentId !== null) {
+          const terminal = resolution.assignmentStatuses.some((a) => a.id === parsed.assignmentId && TERMINAL_ASSIGNMENT_STATUSES.has(a.status));
+          const responded = parsed.eventSeq !== null && resolution.handoffResponses.some((r) => r.assignmentId === parsed.assignmentId && r.seq > (parsed.eventSeq as number));
+          if (terminal || responded) {
+            records.push({ ...record, open: false });
+            continue;
+          }
+        }
+      }
       records.push(record);
       continue;
     }
@@ -577,6 +639,8 @@ export function upsertEscalationDetections(ledger: EscalationLedger, detections:
       notifyState: "unnotified",
       notificationCount: 0,
       open: true,
+      ...(detection.assignmentId !== undefined ? { assignmentId: detection.assignmentId } : {}),
+      ...(detection.eventSeq !== undefined ? { eventSeq: detection.eventSeq } : {}),
     });
   }
   // Bounded: evict closed records oldest-first when over capacity; open
