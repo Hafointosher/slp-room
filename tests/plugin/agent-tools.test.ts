@@ -363,6 +363,8 @@ test("candidate, independent review, verdict, integration, incident and capabili
   assert.equal(enqueueResult.isError, false);
   assert.equal((structured(enqueueResult).queueItem as Record<string, unknown>).status, "queued");
 
+  // WS6-03: declaration writes are working-seat authority — the mutation-mapping
+  // check uses the lead; oversight-role refusal is pinned in the WS6-03 closure tests.
   const incidentResult = await executeTool(
     tools,
     "slp_incident_record",
@@ -372,7 +374,7 @@ test("candidate, independent review, verdict, integration, incident and capabili
       sourceRefs: [evidence("activity", "activity")],
       quote: "one quoted line",
     },
-    supervisor,
+    lead,
   );
   assert.equal(incidentResult.isError, false);
 
@@ -387,7 +389,7 @@ test("candidate, independent review, verdict, integration, incident and capabili
       ownerAction: "Probe the Grok binary and document the result",
       evidenceRefs: [],
     },
-    supervisor,
+    lead,
   );
   assert.equal(gapResult.isError, false);
 
@@ -1124,4 +1126,62 @@ test("WS4-02a dispatch refuses when no room exists for the workspace", async (t)
   assert.equal(result.isError, true);
   assert.equal(errorOf(result).code, "SLP_ROOM_NOT_FOUND");
   assert.equal(sends.length, 0);
+});
+
+const WS603_DECLARATION_WRITES: ReadonlyArray<{ name: string; input: () => Record<string, unknown> }> = [
+  {
+    name: "slp_incident_record",
+    input: () => ({ fingerprint: "fp-ws603-negative", severity: "warning", sourceRefs: [evidence("ref-incident")], quote: "verbatim evidence quote" }),
+  },
+  {
+    name: "slp_capability_gap_record",
+    input: () => ({
+      family: "codex",
+      capability: "missing capability",
+      missingPrimitive: "missing primitive",
+      neededBy: "the room",
+      ownerAction: "owner action",
+      evidenceRefs: [evidence("ref-gap")],
+    }),
+  },
+  {
+    name: "slp_human_needed_declare",
+    input: () => ({ summary: "human needed summary", evidenceRefs: [evidence("ref-human")] }),
+  },
+  {
+    name: "slp_dependency_declare",
+    input: () => ({ summary: "dependency summary", evidenceRefs: [evidence("ref-dep")], dependencyAssignmentId: null }),
+  },
+];
+
+test("WS6-03 authority closure: oversight and reviewer roles are typed-refused from declaration writes without mutation", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const { tools, deskRuntime } = await makeTools(t, cwd);
+
+  for (const role of ["watcher", "supervisor", "reviewer"]) {
+    for (const write of WS603_DECLARATION_WRITES) {
+      const result = await executeTool(tools, write.name, write.input(), agentFor(cwd, role));
+      const content = structured(result);
+      assert.equal(result.isError, true, `${role} must be refused from ${write.name}`);
+      assert.equal(
+        (content.error as Record<string, unknown>).code,
+        "SLP_DESK_AUTHORITY_WORKING_SEAT_REQUIRED",
+        `${role} ${write.name} refusal is typed`,
+      );
+    }
+  }
+
+  const status = await deskRuntime.status(cwd);
+  assert.equal(status.deskExists, false, "refused declaration writes must not initialize or mutate the desk");
+});
+
+test("WS6-03 authority closure: lead and peer working seats can record declarations", async (t) => {
+  for (const role of ["lead", "peer"]) {
+    const cwd = await makeTempWorkspace(t);
+    const { tools } = await makeTools(t, cwd);
+    for (const write of WS603_DECLARATION_WRITES) {
+      const result = await executeTool(tools, write.name, write.input(), agentFor(cwd, role));
+      assert.equal(result.isError, false, `${role} may invoke ${write.name}: ${JSON.stringify(structured(result))}`);
+    }
+  }
 });

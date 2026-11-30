@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { z } from "zod";
-import { defineAgentTool, type PluginHookAgent, type PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import { defineAgentTool, type AgentToolDefinition, type PluginHookAgent, type PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import {
@@ -407,4 +407,124 @@ test("mediation retries the registration race once and fails safe to the human o
   );
   assert.equal(failed, "respond-error", "never throws out of the hook — the request falls through to the human");
   assert.equal(persistent.calls.length, 0);
+});
+
+const ALL_SLP_TOOL_NAMES: readonly string[] = [
+  "slp_desk_status",
+  "slp_assignment_list",
+  "slp_assignment_get",
+  "slp_assignment_create",
+  "slp_assignment_update",
+  "slp_peer_assign",
+  "slp_dispatch_send",
+  "slp_handoff_submit",
+  "slp_candidate_register",
+  "slp_snapshot_compute",
+  "slp_review_submit",
+  "slp_verdict_record",
+  "slp_integration_enqueue",
+  "slp_integration_attempt_record",
+  "slp_incident_record",
+  "slp_incident_transition",
+  "slp_capability_gap_record",
+  "slp_human_needed_declare",
+  "slp_dependency_declare",
+  "slp_probe_echo",
+];
+
+function stubSlpTools(): AgentToolDefinition[] {
+  return ALL_SLP_TOOL_NAMES.map((name) =>
+    defineAgentTool({
+      name,
+      description: `stub ${name}`,
+      input: z.strictObject({}),
+      execute: () => ({ structuredContent: { ok: true }, isError: false }),
+    }),
+  );
+}
+
+function injectedToolNames(provider: string): string[] {
+  const result = transformAgentOpenRequest(openRequest({ provider, tools: [] }), stubSlpTools());
+  return result.tools.map((candidate) => candidate.name).sort();
+}
+
+test("WS6-03 authority closure: injected slp_* tools are role-filtered to exactly each role's authorities", () => {
+  const readSet = ["slp_assignment_get", "slp_assignment_list", "slp_desk_status", "slp_probe_echo"];
+
+  assert.deepEqual(injectedToolNames("slp-codex-lead"), [
+    ...readSet,
+    "slp_assignment_create",
+    "slp_assignment_update",
+    "slp_candidate_register",
+    "slp_capability_gap_record",
+    "slp_dependency_declare",
+    "slp_dispatch_send",
+    "slp_human_needed_declare",
+    "slp_incident_record",
+    "slp_incident_transition",
+    "slp_integration_attempt_record",
+    "slp_integration_enqueue",
+    "slp_peer_assign",
+    "slp_snapshot_compute",
+    "slp_verdict_record",
+  ].sort());
+
+  assert.deepEqual(injectedToolNames("slp-codex-peer"), [
+    ...readSet,
+    "slp_candidate_register",
+    "slp_capability_gap_record",
+    "slp_dependency_declare",
+    "slp_handoff_submit",
+    "slp_human_needed_declare",
+    "slp_incident_record",
+    "slp_review_submit",
+    "slp_snapshot_compute",
+  ].sort());
+
+  assert.deepEqual(injectedToolNames("slp-claude-reviewer"), [...readSet, "slp_review_submit", "slp_snapshot_compute"].sort());
+
+  // watcher receives exactly the read set — observe authority carries no write instrument at all
+  assert.deepEqual(injectedToolNames("slp-codex-watcher"), [...readSet].sort());
+
+  // supervisor receives the read set plus dispatch_send — the ratified WS4-02a question
+  // instrument — and nothing else: every desk-record mutation write is closed
+  const supervisorInjected = injectedToolNames("slp-codex-supervisor");
+  assert.deepEqual(supervisorInjected, [...readSet, "slp_dispatch_send"].sort());
+  for (const closedWrite of [
+    "slp_assignment_create",
+    "slp_assignment_update",
+    "slp_peer_assign",
+    "slp_verdict_record",
+    "slp_integration_enqueue",
+    "slp_integration_attempt_record",
+    "slp_incident_record",
+    "slp_incident_transition",
+    "slp_capability_gap_record",
+    "slp_human_needed_declare",
+    "slp_dependency_declare",
+    "slp_handoff_submit",
+    "slp_candidate_register",
+    "slp_review_submit",
+    "slp_snapshot_compute",
+  ]) {
+    assert.equal(supervisorInjected.includes(closedWrite), false, `supervisor must not receive ${closedWrite}`);
+  }
+});
+
+test("WS6-03 authority closure: peer injection excludes every lead-only tool", () => {
+  const injected = injectedToolNames("slp-devin-peer");
+  for (const leadOnly of [
+    "slp_assignment_create",
+    "slp_assignment_update",
+    "slp_peer_assign",
+    "slp_dispatch_send",
+    "slp_verdict_record",
+    "slp_integration_enqueue",
+    "slp_integration_attempt_record",
+    "slp_incident_transition",
+  ]) {
+    assert.equal(injected.includes(leadOnly), false, `peer must not receive ${leadOnly}`);
+  }
+  // family-independent: the filter keys on role, not provider family
+  assert.deepEqual(injectedToolNames("slp-claude-peer"), injectedToolNames("slp-devin-peer"));
 });

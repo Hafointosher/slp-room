@@ -176,6 +176,21 @@ function requirePeerOrReviewAuthority(trusted: TrustedSlpActor): void {
   }
 }
 
+// WS6-03 authority closure: incident, capability-gap, human-needed and dependency
+// records are working-seat mutations. The WS5-01b schema already documents these as
+// Lead/Peer-declared judgments; the guard was never wired. Ledger evidence across the
+// room's history shows every recorded incident/capability-gap/human-needed/dependency
+// write is lead or peer — oversight roles observe and report to the Human, they never
+// mutate the desk. Typed refusal happens before any side effect.
+function requireWorkingSeatAuthority(trusted: TrustedSlpActor): void {
+  if (trusted.trust !== "slp-metadata" || (trusted.actor.role !== "lead" && trusted.actor.role !== "peer")) {
+    throw new ToolAuthorizationError(
+      "SLP_DESK_AUTHORITY_WORKING_SEAT_REQUIRED",
+      "only a trusted lead or peer actor may perform this mutation",
+    );
+  }
+}
+
 // WS4-02a: dispatch authority is lead or supervisor only. Peers,
 // watchers and reviewers are typed-refused before any side effect -
 // no send, no expectation record, no desk mutation.
@@ -540,7 +555,10 @@ export function createSlpDeskTools(options: SlpDeskToolsOptions): AgentToolDefin
       async execute(input, context) {
         return await mutation(
           context,
-          async ({ cwd, trusted }) => await (await store(cwd)).recordIncident(trusted.actor, input),
+          async ({ cwd, trusted }) => {
+            requireWorkingSeatAuthority(trusted);
+            return await (await store(cwd)).recordIncident(trusted.actor, input);
+          },
           (incident) => `Incident ${incident.id} recorded.`,
           "incident",
         );
@@ -572,7 +590,10 @@ export function createSlpDeskTools(options: SlpDeskToolsOptions): AgentToolDefin
       async execute(input, context) {
         return await mutation(
           context,
-          async ({ cwd, trusted }) => await (await store(cwd)).recordCapabilityGap(trusted.actor, input),
+          async ({ cwd, trusted }) => {
+            requireWorkingSeatAuthority(trusted);
+            return await (await store(cwd)).recordCapabilityGap(trusted.actor, input);
+          },
           (capabilityGap) => `Capability gap ${capabilityGap.id} recorded.`,
           "capabilityGap",
         );
@@ -587,7 +608,10 @@ export function createSlpDeskTools(options: SlpDeskToolsOptions): AgentToolDefin
       async execute(input, context) {
         return await mutation(
           context,
-          async ({ cwd, trusted }) => await (await store(cwd)).declareHumanNeeded(trusted.actor, input),
+          async ({ cwd, trusted }) => {
+            requireWorkingSeatAuthority(trusted);
+            return await (await store(cwd)).declareHumanNeeded(trusted.actor, input);
+          },
           (declaration) => `Human-needed declaration ${declaration.id} recorded; the pump routes it mechanically to the Human.`,
           "declaration",
         );
@@ -602,7 +626,10 @@ export function createSlpDeskTools(options: SlpDeskToolsOptions): AgentToolDefin
       async execute(input, context) {
         return await mutation(
           context,
-          async ({ cwd, trusted }) => await (await store(cwd)).declareDependency(trusted.actor, input),
+          async ({ cwd, trusted }) => {
+            requireWorkingSeatAuthority(trusted);
+            return await (await store(cwd)).declareDependency(trusted.actor, input);
+          },
           (declaration) => `Dependency declaration ${declaration.id} recorded.`,
           "declaration",
         );

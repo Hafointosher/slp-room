@@ -31,6 +31,73 @@ export function transformAgentCreateRequest<Request extends AgentCreateRequest>(
   return { ...request, metadata } as Request;
 }
 
+// WS6-03 authority closure: the injected slp_* tool array is role-filtered so each
+// seat role receives exactly the tools its authorities require, no more. Matrix
+// decisions, each backed by ledger evidence from the room's operational history:
+// - Desk reads plus probe_echo are universal: desk visibility is every seat's
+//   work-state interface, and probe_echo is the zero-effect liveness diagnostic for
+//   the injection mechanism itself.
+// - lead holds decomposition/dispatch/verdict/integration writes plus the working-seat
+//   declaration channels (incident, capability-gap, human-needed, dependency) and
+//   candidate_register, whose invocation contract explicitly permits lead.
+// - peer holds the implement/handback instruments (handoff, candidate, review) plus
+//   the working-seat declaration channels — peers discover incidents, capability
+//   gaps, dependencies and human-needed blockages in implementation work.
+// - reviewer holds review_submit plus snapshot_compute: independent review verifies
+//   digests byte-exact, which requires the digest instrument.
+// - supervisor holds reads plus dispatch_send only: question is a ratified authority
+//   (WS4-02a lead-or-supervisor dispatch) and dispatch is its instrument. Every
+//   desk-record mutation write is closed to supervisor — ledger evidence shows zero
+//   oversight writes in the room's history, and escalation rides direct reporting to
+//   the Human (the WS5-01b schema documents human-needed as Lead/Peer-declared).
+// - watcher holds reads only: observe authority carries no write instrument at all.
+//   Writes either oversight role attempts anyway are typed-refused at invocation —
+//   injection filtering is the first layer, invocation authority the second.
+const SLP_READ_TOOL_NAMES: readonly string[] = [
+  "slp_desk_status",
+  "slp_assignment_list",
+  "slp_assignment_get",
+  "slp_probe_echo",
+];
+
+export const SLP_ROLE_TOOL_NAMES: Record<string, readonly string[]> = {
+  lead: [
+    ...SLP_READ_TOOL_NAMES,
+    "slp_snapshot_compute",
+    "slp_assignment_create",
+    "slp_assignment_update",
+    "slp_peer_assign",
+    "slp_dispatch_send",
+    "slp_candidate_register",
+    "slp_verdict_record",
+    "slp_integration_enqueue",
+    "slp_integration_attempt_record",
+    "slp_incident_record",
+    "slp_incident_transition",
+    "slp_capability_gap_record",
+    "slp_human_needed_declare",
+    "slp_dependency_declare",
+  ],
+  peer: [
+    ...SLP_READ_TOOL_NAMES,
+    "slp_snapshot_compute",
+    "slp_handoff_submit",
+    "slp_candidate_register",
+    "slp_review_submit",
+    "slp_incident_record",
+    "slp_capability_gap_record",
+    "slp_human_needed_declare",
+    "slp_dependency_declare",
+  ],
+  reviewer: [...SLP_READ_TOOL_NAMES, "slp_snapshot_compute", "slp_review_submit"],
+  supervisor: [...SLP_READ_TOOL_NAMES, "slp_dispatch_send"],
+  watcher: [...SLP_READ_TOOL_NAMES],
+};
+
+export function slpToolNamesForRole(role: string): readonly string[] {
+  return SLP_ROLE_TOOL_NAMES[role] ?? SLP_READ_TOOL_NAMES;
+}
+
 export function transformAgentOpenRequest(
   request: PluginSessionOpenRequest,
   slpTools: readonly AgentToolDefinition[],
@@ -42,7 +109,8 @@ export function transformAgentOpenRequest(
   const existingPromptSet = new Set(existingPrompt);
   const fragments = instructionFragmentsForRole(identity.role).filter((fragment) => !existingPromptSet.has(fragment));
   const existingToolNames = new Set(request.tools.map((tool) => tool.name));
-  const toolsToAdd = slpTools.filter((tool) => !existingToolNames.has(tool.name));
+  const allowedToolNames = new Set(slpToolNamesForRole(identity.role));
+  const toolsToAdd = slpTools.filter((tool) => !existingToolNames.has(tool.name) && allowedToolNames.has(tool.name));
   if (fragments.length === 0 && toolsToAdd.length === 0) return request;
   return {
     ...request,
