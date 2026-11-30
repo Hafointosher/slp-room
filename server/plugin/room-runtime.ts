@@ -17,6 +17,7 @@ interface WorkspaceAgentCreateOptions {
   readonly config: {
     readonly provider: string;
     readonly thinkingOptionId?: string;
+    readonly modeId?: string;
   };
   readonly title?: string;
   readonly prompt?: string;
@@ -79,6 +80,11 @@ export class PaseoAgentLauncher {
       config: {
         provider: `${request.provider}/${request.model}`,
         thinkingOptionId: request.thinkingOption,
+        // WS6-02: creation-time permission posture. The orchestrator resolves
+        // the named posture set per role; modeId is the spike-proven wire
+        // (tests/activation/permission-spike-evidence.md R6) — it must reach
+        // the daemon in the creation config, never as a post-creation mutation.
+        modeId: request.posture.modeId,
       },
       title: request.title,
       prompt: request.prompt,

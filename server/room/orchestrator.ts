@@ -24,6 +24,62 @@ import type { RoomStore } from "./store.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { CORE_SEAT_ROLES, METADATA_KEYS, ROLE_AUTHORITIES, ROOM_DEFAULTS, ROOM_LIMITS, type LivenessAnswer, type RoomActor, type RoomProviderFamily, type RoomRole, type RoomSeat, type RoomState } from "./types.ts";
 
+/**
+ * Seat permission posture sets — the WS6-02 named posture classes. Every
+ * modeId literal in the room lives here, never scattered through the wiring.
+ * The semantics are spike-evidenced in tests/activation/permission-spike-evidence.md:
+ *
+ * - "working-shell-mediated" (smart): the only zero-click-capable posture for
+ *   shell-needing seats. The provider's fast model auto-runs routine shell and
+ *   workspace edits proceed without clicks, while destructive and
+ *   external-effect operations are never auto-approved — the negative pin
+ *   blocked an unmediated delete for 150s in this mode (spike R4). Mediation
+ *   means the operation surfaces as a permission request to the room's
+ *   mediation chain, whose terminal authority is always the Human; the posture
+ *   guarantee is that it is never silently auto-approved.
+ * - "read-only-control-plane" (ask): capability restriction rather than a
+ *   permission mode — shell and edit tools do not exist at all (spike R3), so
+ *   no posture failure can ever produce a write. Read/search/control-plane
+ *   work proceeds without clicks.
+ *
+ * "bypass" is never any seat's designed posture: spike R1 shows it executes
+ * destructive operations with zero mediation, which the mission forbids.
+ * toolPolicy.preapproved complements are deliberately absent: preapproval is
+ * MCP-only and validated against servers in the creation request (spike R5),
+ * while seat control-plane tools are plugin session-injected rather than
+ * request-carried — a preapproval entry would fail creation validation, and
+ * the zero-click harness evidence determines whether those tools need any
+ * complement at all.
+ */
+export type SeatPostureSetName = "working-shell-mediated" | "read-only-control-plane";
+
+export interface SeatPostureSet {
+  readonly name: SeatPostureSetName;
+  readonly modeId: "smart" | "ask";
+}
+
+export const SEAT_POSTURE_SETS: Readonly<Record<SeatPostureSetName, SeatPostureSet>> = {
+  "working-shell-mediated": { name: "working-shell-mediated", modeId: "smart" },
+  "read-only-control-plane": { name: "read-only-control-plane", modeId: "ask" },
+};
+
+/**
+ * Per-role posture mapping. Working seats (lead decomposes/integrates, peer
+ * implements) need shell and edits: they run the mediated working posture.
+ * Oversight seats (supervisor questions/escalates, watcher observes) never
+ * need to write: they run the capability-restricted read-only posture.
+ */
+export const ROLE_POSTURE_SET: Readonly<Record<RoomRole, SeatPostureSetName>> = {
+  lead: "working-shell-mediated",
+  peer: "working-shell-mediated",
+  supervisor: "read-only-control-plane",
+  watcher: "read-only-control-plane",
+};
+
+export function postureForRole(role: RoomRole): SeatPostureSet {
+  return SEAT_POSTURE_SETS[ROLE_POSTURE_SET[role]];
+}
+
 export interface LaunchRequest {
   readonly workspaceId: string;
   readonly cwd: string;
@@ -36,6 +92,7 @@ export interface LaunchRequest {
   readonly metadata: Record<string, string>;
   readonly labels: string[];
   readonly parentAgentId?: string;
+  readonly posture: SeatPostureSet;
 }
 
 export interface LaunchResult {
@@ -183,6 +240,7 @@ export class RoomOrchestrator {
       }),
       metadata: metadataFor(room.roomId, seatId, role, room.providerFamily, parentLeadAgentId),
       labels: labelsFor(room.roomId, role, room.providerFamily),
+      posture: postureForRole(role),
       ...(parentLeadAgentId !== null ? { parentAgentId: parentLeadAgentId } : {}),
     };
     if (env !== undefined) {

@@ -110,6 +110,286 @@ export function permissionAfterDoorbellInput(event: {
   };
 }
 
+/**
+ * WS6-02 deterministic permission mediation — the read-only class of the
+ * ratified mission posture. The zero-click harness evidence proved no modeId
+ * delivers "read-only shell click-free + writes mediated": smart's fast-model
+ * judge mediates even trivial read-only exploration nondeterministically
+ * (reopen handoff-c68f641d). This classifier is the mechanical mediator for
+ * the read-only class ONLY. Security contract (Lead-ratified pins):
+ *
+ * 1. Whitelist-only: intrinsically read-only single simple invocations.
+ * 2. Subcommand-aware: multi-effect binaries whitelist exact subcommand shapes
+ *    (git only; npm/node/python/gh excluded entirely — documented choice).
+ * 3. Fail-safe: anything unrecognized, ambiguous or malformed falls through
+ *    to the Human untouched. The classifier may only ever ADD auto-approval;
+ *    it never blocks, denies or alters anything.
+ * 4. Writes/destructive/external are NEVER auto-approved.
+ * 5. No LLM anywhere — purely mechanical string analysis.
+ */
+
+/**
+ * Shell metacharacters anywhere in the command reject it. The rejected set is
+ * exactly the characters that can introduce EXECUTION semantics: chaining
+ * (& | ; newline), substitution ($ backtick parens), redirection (> <),
+ * brace-group grouping ({ }), comment truncation (# — analysis/execution
+ * mismatch), history/variable expansion operators with shell-dependent
+ * reading (! %), and control characters. Inert expansion characters are
+ * deliberately ALLOWED — tilde/caret (git revision syntax HEAD~1 HEAD^),
+ * backslash (Windows paths; in cmd literal, in bash only ever escapes into
+ * the inert direction and can never introduce a separator because separators
+ * are rejected on sight), and glob characters (* ? [ ]) which widen reads but
+ * cannot write. Expansion can only ever change WHICH paths are read, never
+ * what executes: the whitelisted binary is fixed by the strict bare-name
+ * pattern, and read-only binaries/git-subcommands cannot write no matter
+ * their arguments.
+ */
+const SHELL_METACHARACTER_PATTERN = /[&|;><`$(){}#!%\n\r\x00-\x1f]/;
+
+/** Binaries that cannot write or mutate no matter their arguments (echo is safe only because redirection is rejected above). */
+const INTRINSIC_READ_ONLY_BINARIES: ReadonlySet<string> = new Set([
+  "ls",
+  "dir",
+  "cat",
+  "type",
+  "head",
+  "tail",
+  "wc",
+  "uniq",
+  "grep",
+  "rg",
+  "fd",
+  "echo",
+  "pwd",
+  "which",
+  "where",
+]);
+
+/**
+ * git subcommands that never mutate the repository, the index, the config or
+ * any remote no matter their flags or arguments: they are output-only readers
+ * (writes in git porcelain are always separate subcommands). Deliberately
+ * excluded: branch/tag/checkout/config/remote/stash and everything else —
+ * each carries write-capable invocation shapes.
+ */
+const GIT_READ_ONLY_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "status",
+  "log",
+  "diff",
+  "show",
+  "ls-files",
+  "ls-tree",
+  "rev-parse",
+  "rev-list",
+  "blame",
+  "annotate",
+  "shortlog",
+  "describe",
+  "grep",
+  "cat-file",
+]);
+
+const BARE_COMMAND_NAME_PATTERN = /^[a-z][a-z0-9.-]*$/i;
+
+/**
+ * Per-binary argument policy — the verdict-e00122ef repair. Read-only-by-default
+ * is not read-only-always: whitelisted binaries carry documented execution and
+ * write-capable invocation shapes that a binary-granular whitelist never sees.
+ * Audit per whitelisted family:
+ *
+ * - CLASS A (ls dir cat type head tail wc uniq grep echo pwd which where): no
+ *   execution or file-write flags exist in their documented interfaces; any
+ *   arguments are safe once shell metacharacters are rejected.
+ * - fd: --exec/-x/--exec-batch/-X run arbitrary commands per result; -l /
+ *   --list-details executes ls as a subprocess. All rejected: long shapes in
+ *   both `--flag` and `--flag=value` forms, and any single-dash bundle
+ *   containing x/X/l (overapproximation is deliberate — false positives fall
+ *   through to the Human, never the reverse).
+ * - rg: --pre/--pre-glob run a preprocessor binary on every file;
+ *   --hostname-bin executes a binary for hyperlink output. All rejected in
+ *   both forms. rg has no other execution or write flags.
+ * - git (whitelisted subcommands only): --output=<file> overwrites arbitrary
+ *   files (diff, show); --ext-diff executes the configured external diff
+ *   driver; --exec is reserved execution surface; --textconv activates
+ *   config-defined textconv executors. All rejected in both forms plus a
+ *   conservative single-dash 'o' rejection. Residual documented honestly:
+ *   config-driven execution (diff.external without --ext-diff, textconv
+ *   enabled by default, core.fsmonitor) requires a poisoned local git config,
+ *   which is itself a write — and writes are always Human-mediated; git does
+ *   not carry config across clones, so the planting path is always mediated.
+ */
+const LONG_FLAG_DENYLIST: Readonly<Record<string, readonly string[]>> = {
+  fd: ["--exec", "--exec-batch", "--list-details"],
+  rg: ["--pre", "--pre-glob", "--hostname-bin"],
+  git: ["--output", "--ext-diff", "--exec", "--textconv"],
+};
+
+const SHORT_FLAG_DENY_CHARS: Readonly<Record<string, string>> = {
+  fd: "xXl",
+  rg: "",
+  git: "o",
+};
+
+function argumentsViolateBinaryPolicy(family: "fd" | "rg" | "git", args: readonly string[]): boolean {
+  const longDenied = LONG_FLAG_DENYLIST[family] ?? [];
+  const shortDenied = SHORT_FLAG_DENY_CHARS[family] ?? "";
+  for (const arg of args) {
+    if (arg.startsWith("--")) {
+      const name = arg.split("=", 1)[0] ?? arg;
+      if (longDenied.includes(name)) return true;
+    } else if (arg.startsWith("-") && arg.length > 1 && !arg.startsWith("--")) {
+      const chars = arg.slice(1);
+      for (const denied of shortDenied) {
+        if (chars.includes(denied)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+export type ShellPermissionClassification =
+  | { readonly decision: "auto-approve"; readonly command: string }
+  | { readonly decision: "fallthrough"; readonly reason: string };
+
+function tokenizeShellCommand(command: string): string[] | null {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: string | null = null;
+  let anyQuoted = false;
+  for (const ch of command) {
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      anyQuoted = true;
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (quote !== null) return null;
+  if (current.length > 0) tokens.push(current);
+  if (tokens.length === 0) return null;
+  if (anyQuoted && tokens.some((token) => token.length === 0)) return null;
+  return tokens;
+}
+
+function shellCommandOf(request: AgentPermissionRequest): string | null {
+  const detail = request.detail;
+  if (typeof detail === "object" && detail !== null && (detail as { type?: unknown }).type === "shell") {
+    const command = (detail as { command?: unknown }).command;
+    if (typeof command === "string" && command.trim().length > 0) return command;
+  }
+  const input = request.input;
+  if (typeof input === "object" && input !== null && !Array.isArray(input)) {
+    const command = (input as Record<string, unknown>).command;
+    if (typeof command === "string" && command.trim().length > 0) return command;
+  }
+  return null;
+}
+
+export function classifyShellPermission(request: AgentPermissionRequest): ShellPermissionClassification {
+  if (request.kind !== "tool") return { decision: "fallthrough", reason: `kind ${request.kind} is not a tool call` };
+  const command = shellCommandOf(request);
+  if (command === null) return { decision: "fallthrough", reason: "no shell command visible in the request" };
+  if (SHELL_METACHARACTER_PATTERN.test(command)) {
+    return { decision: "fallthrough", reason: "command contains shell metacharacters" };
+  }
+  const tokens = tokenizeShellCommand(command);
+  if (tokens === null) return { decision: "fallthrough", reason: "command is malformed (unbalanced quoting or empty)" };
+  const binary: string = tokens[0] as string;
+  if (!BARE_COMMAND_NAME_PATTERN.test(binary)) {
+    return { decision: "fallthrough", reason: "command name is not a bare whitelisted-shape binary" };
+  }
+  const name = binary.toLowerCase();
+  if (INTRINSIC_READ_ONLY_BINARIES.has(name)) {
+    if ((name === "fd" || name === "rg") && argumentsViolateBinaryPolicy(name, tokens.slice(1))) {
+      return { decision: "fallthrough", reason: `${name} arguments carry execution/write-capable flags` };
+    }
+    return { decision: "auto-approve", command };
+  }
+  if (name === "git") {
+    const subcommand = tokens[1] as string | undefined;
+    if (subcommand !== undefined && GIT_READ_ONLY_SUBCOMMANDS.has(subcommand)) {
+      if (argumentsViolateBinaryPolicy("git", tokens.slice(2))) {
+        return { decision: "fallthrough", reason: "git arguments carry execution/write-capable flags" };
+      }
+      return { decision: "auto-approve", command };
+    }
+    return { decision: "fallthrough", reason: "git subcommand is not in the read-only whitelist" };
+  }
+  return { decision: "fallthrough", reason: `binary ${name} is not whitelisted` };
+}
+
+export type PermissionMediationOutcome = "not-room-agent" | "fallthrough" | "auto-approved" | "respond-error";
+
+/** Structural minimum of the Paseo SDK surface the mediation needs — keeps the hook logic testable without the daemon. */
+export interface PermissionMediationApi {
+  agents: {
+    ref(id: string): {
+      respondToPermission(options: {
+        requestId: string;
+        response: { behavior: "allow" } | { behavior: "deny" };
+      }): Promise<void>;
+    };
+  };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Answer a room seat's permission request mechanically when — and only when —
+ * the classifier proves it read-only. Mediation is strictly per-request: the
+ * response is a plain one-shot allow, never a persistent/always-allow action
+ * selection. One retry absorbs the registration race between the permission
+ * becoming answerable and the before-event firing; any failure falls through
+ * to the Human exactly as if the mediation layer did not exist.
+ */
+export async function mediatePermissionIfReadOnly(
+  event: { readonly agent: PluginHookAgent; readonly request: AgentPermissionRequest },
+  paseo: PermissionMediationApi,
+  options: { readonly retryDelayMs?: number } = {},
+): Promise<PermissionMediationOutcome> {
+  if (!attributedSlpAgent(event.agent)) return "not-room-agent";
+  const classification = classifyShellPermission(event.request);
+  if (classification.decision !== "auto-approve") return "fallthrough";
+  const respond = () =>
+    paseo.agents.ref(event.agent.id).respondToPermission({
+      requestId: event.request.id,
+      response: { behavior: "allow" },
+    });
+  try {
+    await respond();
+    return "auto-approved";
+  } catch {
+    await sleep(options.retryDelayMs ?? 750);
+    try {
+      await respond();
+      return "auto-approved";
+    } catch (error) {
+      console.error(
+        `[slp-room] permission mediation respond failed for agent ${event.agent.id} request ${event.request.id} — falling through to human`,
+        error,
+      );
+      return "respond-error";
+    }
+  }
+}
+
 export function workspaceSlpEnablementRequested(metadata: Readonly<Record<string, JsonValue>>): boolean {
   const value = metadata["slp/enabled"];
   return value === true || value === "true";

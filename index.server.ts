@@ -13,6 +13,7 @@ import { DeskRuntime } from "./server/plugin/desk-runtime.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import {
   initializeEnabledWorkspace,
+  mediatePermissionIfReadOnly,
   permissionAfterDoorbellInput,
   permissionBeforeDoorbellInput,
   transformAgentCreateRequest,
@@ -82,6 +83,13 @@ export default function contribute(server: Parameters<PluginServerContribution>[
       attention.bindPaseo(context.paseo as never);
       const input = permissionBeforeDoorbellInput(event);
       if (input !== null) attention.enqueueDoorbell(input, event.agent as never);
+      // WS6-02 deterministic permission mediation: mechanical auto-approval of
+      // the proven read-only class only; everything else falls through to the
+      // Human untouched. Errors inside are already contained; the catch is the
+      // final fail-safe so a mediation fault can never block the request.
+      await mediatePermissionIfReadOnly(event, context.paseo as never).catch((error: unknown) =>
+        console.error("[slp-room] permission mediation hook fault — request falls through to human", error),
+      );
     }),
     server.addHook("agent.permission.after", async (event, context) => {
       attention.bindPaseo(context.paseo as never);

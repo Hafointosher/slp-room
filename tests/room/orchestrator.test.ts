@@ -6,7 +6,7 @@ import test from "node:test";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { RoomError, RoomErrorCodes } from "../../server/room/errors.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { RoomOrchestrator } from "../../server/room/orchestrator.ts";
+import { postureForRole, RoomOrchestrator } from "../../server/room/orchestrator.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { RoomStore } from "../../server/room/store.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
@@ -66,6 +66,31 @@ test("launch requests carry workspace, cwd, role provider id and pass-through en
     assert.equal(request.provider, `slp-devin-${role}`);
     assert.equal(request.env?.CODEX_HOME, "C:/isolated/home");
   }
+});
+
+test("WS6-02: every core-seat launch request carries the canonical posture set for its role", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  await orchestrator.startRoom(startInput);
+  assert.equal(launcher.requests.length, 3);
+  const byRole = new Map(launcher.requests.map((request) => [request.metadata["slp/role"], request]));
+  assert.equal(byRole.get("lead")?.posture.modeId, "smart", "lead is a working seat — shell-capable mediated posture");
+  assert.equal(byRole.get("supervisor")?.posture.modeId, "ask", "supervisor is oversight — capability-restricted read-only posture");
+  assert.equal(byRole.get("watcher")?.posture.modeId, "ask", "watcher is oversight — capability-restricted read-only posture");
+  for (const request of launcher.requests) {
+    assert.equal(request.posture, postureForRole(request.metadata["slp/role"] as never), "requests resolve posture through the canonical named sets, never literals");
+    assert.notEqual(request.posture.modeId, "bypass", "blanket bypass is never a designed posture");
+  }
+});
+
+test("WS6-02: peer launch requests carry the working-shell posture", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  const result = await orchestrator.startRoom(startInput);
+  const leadOutcome = result.seats.find((seat) => seat.role === "lead");
+  assert.equal(leadOutcome?.action, "launched");
+  await orchestrator.launchPeer(result.roomId, { id: leadOutcome!.agentId!, role: "lead" }, { title: "implementer" });
+  const peerRequest = launcher.launchesForRole("peer")[0];
+  assert.equal(peerRequest?.posture.modeId, "smart", "peers implement — working-shell-mediated posture");
+  assert.equal(peerRequest?.posture, postureForRole("peer"));
 });
 
 test("seat metadata uses the plugin convention keys on every launch", async (t) => {

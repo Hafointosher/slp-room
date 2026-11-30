@@ -342,9 +342,16 @@ function parseJsonText(text) {
 }
 
 function cliEnvironment(tempRoot) {
+  // WS6-02: USERPROFILE is deliberately absent rather than redirected. The
+  // spawn environment replaces the whole process environment, so omission is
+  // stronger isolation than pass-through — and a redirected USERPROFILE breaks
+  // the devin CLI outright ("Error: Failed to determine cache directory";
+  // bisected verbatim in tests/activation/permission-spike-evidence.md). HOME
+  // redirection alone is evidenced harmless to devin and keeps CLI-side home
+  // resolution pointed at the temp root. Every harness CLI step passes an
+  // explicit --home, so isolation never depended on this override.
   return {
     HOME: tempRoot,
-    USERPROFILE: tempRoot,
   };
 }
 

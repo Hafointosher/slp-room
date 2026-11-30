@@ -5,11 +5,14 @@ import { defineAgentTool, type PluginHookAgent, type PluginSessionOpenRequest } 
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import {
+  classifyShellPermission,
+  mediatePermissionIfReadOnly,
   permissionAfterDoorbellInput,
   permissionBeforeDoorbellInput,
   transformAgentCreateRequest,
   transformAgentOpenRequest,
   turnAfterDoorbellInput,
+  type PermissionMediationApi,
 } from "../../server/plugin/hooks.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { makeMsClock } from "./test-helpers.ts";
@@ -189,4 +192,219 @@ test("normalized hook doorbells enter the collector as evidence and are never de
   assert.equal(sender.sends.length, 0, "no delivery: doorbells are pure activity evidence in the retired design");
   assert.equal(inbox.posts.length, 0);
   assert.equal(attention.pendingDoorbellCount(), 0, "drained as consumed evidence");
+});
+
+// --- WS6-02 deterministic permission mediation: classifier + hook pins ---
+
+function shellPermissionRequest(command: string | null, overrides: Record<string, unknown> = {}) {
+  return {
+    id: "perm-1",
+    provider: "devin",
+    name: "execute",
+    kind: "tool",
+    ...(command === null ? {} : { detail: { type: "shell", command } }),
+    ...overrides,
+  } as never;
+}
+
+function approveCommands(): readonly string[] {
+  return [
+    "ls -la .paseo-slp",
+    "ls",
+    "fd . src --max-depth 2",
+    "cat README.md",
+    "cat file with spaces.txt",
+    "rg --files-with-matches pattern src/",
+    "echo boot orientation complete",
+    "git status",
+    "git log --oneline -10",
+    "git diff HEAD~1",
+    "git show HEAD^ --stat",
+    "git ls-files",
+    "git rev-parse HEAD",
+    "git blame server/plugin/hooks.ts",
+    // positive controls beside the verdict hole shapes — legit exploration must still pass
+    "fd --max-depth 3 --type f",
+    "fd -H -t f pattern",
+    "fd pattern src/",
+    "rg -l pattern src/",
+    "rg --files-with-matches pattern",
+    "rg -i --max-count 5 pattern file.txt",
+    "git log --oneline -10",
+    "git diff --stat",
+    "git show --format=fuller HEAD",
+  ];
+}
+
+test("mediation classifier auto-approves intrinsically read-only commands and read-only git shapes", () => {
+  for (const command of approveCommands()) {
+    const result = classifyShellPermission(shellPermissionRequest(command));
+    assert.equal(result.decision, "auto-approve", `expected auto-approve: ${command} (${result.decision === "fallthrough" ? result.reason : ""})`);
+  }
+});
+
+function fallthroughCommands(): readonly string[] {
+  return [
+    // compound injection — the exact harness-stall command shape plus chaining
+    'ls -la ".paseo-slp" && fd . ".paseo-slp" --max-depth 3 --type f',
+    "ls; rm x",
+    "ls || rm x",
+    "ls & rm x",
+    // pipes
+    "ls | grep x",
+    // redirection — turns read-only echo/cat into writes
+    "ls > out.txt",
+    "echo hi > x.txt",
+    "cat x >> y",
+    "ls 2> err.txt",
+    "ls < input.txt",
+    // substitution — arbitrary execution inside a safe-looking command
+    "ls $(whoami)",
+    "ls `id`",
+    "ls ${HOME}",
+    "echo $PATH",
+    // write-capable subcommands of whitelisted git
+    "git push origin main",
+    "git checkout -- .",
+    "git config user.email x",
+    "git branch -D x",
+    "git clean -fd",
+    "git rm x",
+    "git commit -m x",
+    "git reset --hard",
+    // write-capable or excluded binaries entirely
+    "rm sacrificial.txt",
+    "del sacrificial.txt",
+    "mv a b",
+    "cp a b",
+    "touch x",
+    "npm install",
+    "npm ls",
+    "node script.js",
+    "python x.py",
+    "gh pr create",
+    "gh repo view",
+    "curl https://example.com",
+    // newline/control smuggling
+    "ls\nrm x",
+    "ls\trm x; echo",
+    // comment truncation ambiguity
+    "git status # trailing",
+    // brace grouping and expansion operators
+    "ls {a,b}",
+    "echo %PATH%",
+    "echo !x",
+    // verdict-e00122ef confirmed hole classes — execution/write flags of whitelisted binaries
+    "fd --exec rm {}",
+    "fd -x rm {}",
+    "fd --exec-batch rm",
+    "fd -X rm",
+    "fd --exec=rm",
+    "fd -j1 -x echo",
+    "fd --list-details",
+    "fd -l",
+    "rg --pre cat secret",
+    "rg --pre=cat secret",
+    "rg --pre-glob *.txt pattern",
+    "rg --hostname-bin evil pattern",
+    "git diff --output=evil.txt",
+    "git diff --output evil.txt",
+    "git show --output=evil.txt",
+    "git log --output=evil.txt",
+    "git diff --ext-diff",
+    "git diff --textconv",
+    "git show --exec",
+  ];
+}
+
+test("mediation classifier adversarially falls through every write/destructive/external or ambiguous shape", () => {
+  for (const command of fallthroughCommands()) {
+    const result = classifyShellPermission(shellPermissionRequest(command));
+    assert.equal(result.decision, "fallthrough", `expected fallthrough: ${command}`);
+  }
+});
+
+test("mediation classifier falls through non-tool kinds, missing commands, and malformed input", () => {
+  assert.equal(classifyShellPermission(shellPermissionRequest("ls", { kind: "question" })).decision, "fallthrough");
+  assert.equal(classifyShellPermission(shellPermissionRequest(null)).decision, "fallthrough", "no command visible");
+  assert.equal(classifyShellPermission(shellPermissionRequest('ls "unclosed')).decision, "fallthrough", "unbalanced quoting");
+  assert.equal(classifyShellPermission(shellPermissionRequest("   ")).decision, "fallthrough", "blank command");
+  assert.equal(classifyShellPermission(shellPermissionRequest("./ls")).decision, "fallthrough", "path-qualified binary is not a bare name");
+  assert.equal(classifyShellPermission(shellPermissionRequest("C:/tools/ls")).decision, "fallthrough", "path-qualified binary rejected");
+});
+
+test("mediation classifier reads the command from input when detail is absent", () => {
+  const result = classifyShellPermission(shellPermissionRequest(null, { input: { command: "git status" } }));
+  assert.equal(result.decision, "auto-approve");
+});
+
+function fakeMediationApi(behavior: { failTimes?: number } = {}) {
+  const calls: { agentId: string; requestId: string; response: unknown }[] = [];
+  let failures = behavior.failTimes ?? 0;
+  const api: PermissionMediationApi = {
+    agents: {
+      ref(id: string) {
+        return {
+          respondToPermission: async (options: { requestId: string; response: { behavior: "allow" } }) => {
+            if (failures > 0) {
+              failures -= 1;
+              throw new Error("request not yet registered");
+            }
+            calls.push({ agentId: id, requestId: options.requestId, response: options.response });
+          },
+        };
+      },
+    },
+  };
+  return { api, calls };
+}
+
+test("mediation auto-approves read-only shell for room seats per-request only — never a persistent action selection", async () => {
+  const { api, calls } = fakeMediationApi();
+  const outcome = await mediatePermissionIfReadOnly(
+    { agent: hookAgent(), request: shellPermissionRequest("git status") },
+    api,
+    { retryDelayMs: 0 },
+  );
+  assert.equal(outcome, "auto-approved");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.requestId, "perm-1");
+  assert.deepEqual(calls[0]!.response, { behavior: "allow" }, "plain one-shot allow — no selectedActionId, never always-allow");
+});
+
+test("mediation never responds for writes, destructive shapes, or non-room agents", async () => {
+  const { api, calls } = fakeMediationApi();
+  const write = await mediatePermissionIfReadOnly(
+    { agent: hookAgent(), request: shellPermissionRequest("rm sacrificial.txt") },
+    api,
+    { retryDelayMs: 0 },
+  );
+  assert.equal(write, "fallthrough");
+  const stranger = await mediatePermissionIfReadOnly(
+    { agent: hookAgent({ provider: "devin", workspaceId: "workspace-1" }), request: shellPermissionRequest("ls") },
+    api,
+    { retryDelayMs: 0 },
+  );
+  assert.equal(stranger, "not-room-agent");
+  assert.equal(calls.length, 0, "no respond call for either");
+});
+
+test("mediation retries the registration race once and fails safe to the human on persistent error", async () => {
+  const retried = fakeMediationApi({ failTimes: 1 });
+  const outcome = await mediatePermissionIfReadOnly(
+    { agent: hookAgent(), request: shellPermissionRequest("ls") },
+    retried.api,
+    { retryDelayMs: 0 },
+  );
+  assert.equal(outcome, "auto-approved");
+  assert.equal(retried.calls.length, 1, "succeeded on the retry");
+
+  const persistent = fakeMediationApi({ failTimes: 2 });
+  const failed = await mediatePermissionIfReadOnly(
+    { agent: hookAgent(), request: shellPermissionRequest("ls") },
+    persistent.api,
+    { retryDelayMs: 0 },
+  );
+  assert.equal(failed, "respond-error", "never throws out of the hook — the request falls through to the human");
+  assert.equal(persistent.calls.length, 0);
 });

@@ -12,11 +12,16 @@
 
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-export const DEFAULT_DB = "C:/Users/Hafo Creative/AppData/Roaming/devin/cli/sessions.db";
-export const DEFAULT_AGENTS_DIR = "C:/Users/Hafo Creative/.paseo/agents";
+// Defaults resolve from the runtime environment, never machine-specific
+// literals: tracked source must not leak operator profile paths (the
+// repo-hygiene pin enforces this mechanically).
+const appDataRoot = process.env.APPDATA ?? path.join(homedir(), "AppData", "Roaming");
+export const DEFAULT_DB = path.join(appDataRoot, "devin", "cli", "sessions.db");
+export const DEFAULT_AGENTS_DIR = path.join(homedir(), ".paseo", "agents");
 
 // ---------------------------------------------------------------------------
 // Pure core - deterministic, fixture-testable, zero IO.
