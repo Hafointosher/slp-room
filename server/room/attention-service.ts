@@ -360,7 +360,72 @@ export type EscalationKind =
   | "stuck-merge-item"
   | "expectation-escalated"
   | "human-needed-declared"
-  | "dependency-declared";
+  | "dependency-declared"
+  | "heartbeat-anomaly";
+
+/** A1-phase-2b: one heartbeat's projected visibility state, enumerated from the
+ * platform schedule store at pump time. maxRuns/expiresAt are null when the
+ * heartbeat is unbounded in that dimension - the exact anomaly the visibility
+ * machinery exists to detect. */
+export interface HeartbeatProjection {
+  readonly name: string;
+  readonly targetRole: string;
+  readonly cadence: string;
+  readonly maxRuns: number | null;
+  readonly runsConsumed: number;
+  readonly expiresAt: string | null;
+  readonly armedBy: string;
+}
+
+/** Durable projection ledger: the room's visibility surface over armed
+ * heartbeats. Rewritten wholesale each successful enumeration - it is a
+ * projection of platform truth, never an accumulator. */
+export interface HeartbeatProjectionLedger {
+  readonly version: 1;
+  readonly enumeratedAt: number;
+  readonly heartbeats: readonly HeartbeatProjection[];
+}
+
+export function emptyHeartbeatProjectionLedger(): HeartbeatProjectionLedger {
+  return { version: 1, enumeratedAt: 0, heartbeats: [] };
+}
+
+export const HEARTBEAT_PROJECTION_CAPACITY = 64;
+/** A1 doctrine: at most one continuation heartbeat per seat - density beyond
+ * one means either a delete obligation was dropped or accumulation is live. */
+export const HEARTBEAT_PER_SEAT_MAX = 1;
+
+/** Strict shape validation mirroring the escalation-ledger family: corrupt
+ * never reads as empty, capacity overflow refuses the whole ledger. */
+export function validateHeartbeatProjectionLedger(value: unknown): HeartbeatProjectionLedger | null {
+  if (typeof value !== "object" || value === null) return null;
+  const record = value as Record<string, unknown>;
+  if (record.version !== 1) return null;
+  if (!isFiniteNumber(record.enumeratedAt) || record.enumeratedAt < 0) return null;
+  if (!Array.isArray(record.heartbeats) || record.heartbeats.length > HEARTBEAT_PROJECTION_CAPACITY) return null;
+  const heartbeats: HeartbeatProjection[] = [];
+  for (const raw of record.heartbeats) {
+    if (typeof raw !== "object" || raw === null) return null;
+    const h = raw as Record<string, unknown>;
+    if (typeof h.name !== "string" || h.name.length === 0 || h.name.length > 240) return null;
+    if (typeof h.targetRole !== "string" || h.targetRole.length > 80) return null;
+    if (typeof h.cadence !== "string" || h.cadence.length > 80) return null;
+    if (h.maxRuns !== null && !isFiniteNumber(h.maxRuns)) return null;
+    if (!isFiniteNumber(h.runsConsumed) || h.runsConsumed < 0) return null;
+    if (h.expiresAt !== null && typeof h.expiresAt !== "string") return null;
+    if (typeof h.armedBy !== "string" || h.armedBy.length > 240) return null;
+    heartbeats.push({
+      name: h.name,
+      targetRole: h.targetRole,
+      cadence: h.cadence,
+      maxRuns: h.maxRuns as number | null,
+      runsConsumed: h.runsConsumed,
+      expiresAt: h.expiresAt as string | null,
+      armedBy: h.armedBy,
+    });
+  }
+  return { version: 1, enumeratedAt: record.enumeratedAt, heartbeats };
+}
 
 export interface EscalationRecord {
   readonly key: string;
@@ -403,7 +468,7 @@ export function validateEscalationLedger(value: unknown): EscalationLedger | nul
   if (record.version !== 1) return null;
   if (!isFiniteNumber(record.lastEventSeq) || record.lastEventSeq < 0) return null;
   if (!Array.isArray(record.records) || record.records.length > ESCALATION_LEDGER_CAPACITY) return null;
-  const kinds = new Set(["reopen-handoff", "blocked-handoff", "dependency-handoff", "permission-aged", "room-idle-stall", "stuck-assignment", "stuck-merge-item", "expectation-escalated", "human-needed-declared", "dependency-declared"]);
+  const kinds = new Set(["reopen-handoff", "blocked-handoff", "dependency-handoff", "permission-aged", "room-idle-stall", "stuck-assignment", "stuck-merge-item", "expectation-escalated", "human-needed-declared", "dependency-declared", "heartbeat-anomaly"]);
   const records: EscalationRecord[] = [];
   for (const raw of record.records) {
     if (typeof raw !== "object" || raw === null) return null;
@@ -479,6 +544,11 @@ export interface EscalationDetectionInput {
   readonly newHandoffEvents: readonly { readonly seq: number; readonly handoffType: string; readonly handoffId: string; readonly assignmentId: string }[];
   readonly newDeclarationEvents: readonly { readonly seq: number; readonly declarationType: string; readonly declarationId: string; readonly declaredBy: string; readonly summary: string }[];
   readonly humanDecisionPending: boolean;
+  // A1-phase-2b: heartbeat visibility projection enumerated this pump. Empty
+  // means either zero heartbeats armed or enumeration unavailable - detection
+  // never treats absence of enumeration as evidence of absence; the fail-safe
+  // is the bridge's enumeration-error handling, not the detector.
+  readonly heartbeats: readonly HeartbeatProjection[];
 }
 
 function clampDetail(text: string): string {
@@ -563,6 +633,37 @@ export function detectEscalations(input: EscalationDetectionInput): readonly Esc
       key: `expectation-escalated:${expectation.id}`,
       kind: "expectation-escalated",
       detail: clampDetail(`expectation-escalated: dispatch expectation ${expectation.id} is escalated - ${suffix}`),
+    });
+  }
+  // A1-phase-2b: heartbeat accumulation detection. Condition-kind by design -
+  // the anomaly is a state of the world (an unbounded or over-dense heartbeat
+  // EXISTS), so it closes by absence for free when the heartbeat is bounded,
+  // deleted, or expires. Two mechanical rules, zero inference: unboundedness
+  // (missing maxRuns or expiresAt - the doctrinally mandatory bounding) and
+  // per-seat over-density (beyond HEARTBEAT_PER_SEAT_MAX continuation
+  // heartbeats targeting one role).
+  for (const heartbeat of input.heartbeats) {
+    const missing: string[] = [];
+    if (heartbeat.maxRuns === null) missing.push("maxRuns");
+    if (heartbeat.expiresAt === null) missing.push("expiresAt");
+    if (missing.length > 0) {
+      detections.push({
+        key: `heartbeat-anomaly:unbounded:${heartbeat.name}`,
+        kind: "heartbeat-anomaly",
+        detail: clampDetail(`heartbeat-anomaly: heartbeat ${heartbeat.name} targeting ${heartbeat.targetRole} is unbounded - missing ${missing.join(" and ")} (doctrine mandates both)`),
+      });
+    }
+  }
+  const heartbeatsByRole = new Map<string, number>();
+  for (const heartbeat of input.heartbeats) {
+    heartbeatsByRole.set(heartbeat.targetRole, (heartbeatsByRole.get(heartbeat.targetRole) ?? 0) + 1);
+  }
+  for (const [role, count] of heartbeatsByRole) {
+    if (count <= HEARTBEAT_PER_SEAT_MAX) continue;
+    detections.push({
+      key: `heartbeat-anomaly:density:${role}`,
+      kind: "heartbeat-anomaly",
+      detail: clampDetail(`heartbeat-anomaly: ${count} heartbeats target ${role} - over the doctrinal maximum of ${HEARTBEAT_PER_SEAT_MAX}; accumulation or a dropped delete obligation`),
     });
   }
   // Room-idle stall: fires only while work is open, no activity has been

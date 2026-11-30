@@ -11,6 +11,7 @@
  * roles (watcher, supervisor) never generate doorbells.
  */
 import { access, appendFile, mkdir, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
@@ -30,9 +31,13 @@ import {
   selectEscalationsForNotification,
   upsertEscalationDetections,
   validateEscalationLedger,
+  validateHeartbeatProjectionLedger,
+  emptyHeartbeatProjectionLedger,
   ESCALATION_EVENT_SCAN_MAX,
   type DeliveryJournalEntry,
   type EscalationLedger,
+  type HeartbeatProjection,
+  type HeartbeatProjectionLedger,
   type ReconcileDigest,
   type SendErrorEntry,
 } from "../room/attention-service.ts";
@@ -82,6 +87,89 @@ export interface BridgePaseoLike {
   };
 }
 
+/**
+ * A1-phase-2b: enumerate the platform schedule store through a plugin-internal
+ * loopback host client and project heartbeat visibility for the room's seats.
+ * Returns null on ANY failure - the caller falls back to the last-known durable
+ * projection, mirroring the urgency-cache discipline: a failed read never
+ * rewrites last-known evidence.
+ *
+ * Loopback trust residual, documented honestly: the plugin process runs
+ * daemon-host-local, so the daemon's local-credential file is legitimately
+ * readable to it - the same trust position the external test harness uses.
+ * Whether plugin-internal loopback clients are a platform-supported pattern is
+ * an open capability question registered in the phase-2a design report; the
+ * wire capability itself is SDK-evidenced (DaemonClient scheduleList).
+ * The connection is purpose-narrow: read-only scheduleList enumeration, never
+ * mutation, opened and closed inside one pump cycle.
+ */
+async function enumerateHeartbeatProjection(seatAgentIds: ReadonlyMap<string, string>): Promise<HeartbeatProjection[] | null> {
+  let client: { connect(): Promise<void>; close(): Promise<void>; scheduleList(requestId?: string): Promise<unknown> } | null = null;
+  try {
+    const home = process.env.PASEO_HOME ?? path.join(homedir(), ".paseo");
+    const lock = JSON.parse(await readFile(path.join(home, "paseo.pid"), "utf8")) as { listen?: unknown };
+    if (typeof lock.listen !== "string") return null;
+    const listen = lock.listen.replace(/^tcp:\/\//, "").replace(/^127\.0\.0\.1|^0\.0\.0\.0/, "localhost");
+    const credential = (await readFile(path.join(home, "local-credential"), "utf8")).trim();
+    const nodeClient = await import("@getpaseo/client/node");
+    if (typeof nodeClient.createHostClient !== "function") return null;
+    client = nodeClient.createHostClient(listen, {
+      clientId: "slp-room-heartbeat-visibility",
+      clientType: "cli",
+      appVersion: "slp-room",
+      localCredential: async () => credential,
+      connectTimeoutMs: 5000,
+      reconnect: { enabled: false },
+      logger: { debug() {}, info() {}, warn() {}, error() {} },
+    }) as unknown as typeof client;
+    await client!.connect();
+    const response = (await client!.scheduleList()) as { schedules?: unknown };
+    const schedules = Array.isArray((response as { schedules?: unknown })?.schedules)
+      ? ((response as { schedules: unknown[] }).schedules)
+      : Array.isArray(response)
+        ? (response as unknown[])
+        : [];
+    const projections: HeartbeatProjection[] = [];
+    for (const raw of schedules) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const schedule = raw as Record<string, unknown>;
+      // Target resolution: the platform carries agent targets in several
+      // shapes across surfaces (string "agent:<id>", nested target object).
+      // Defensive extraction - an unresolvable target means the schedule is
+      // not room-visible, never a guess.
+      const targetRaw = typeof schedule.target === "string" ? schedule.target : typeof (schedule.target as Record<string, unknown> | undefined)?.agentId === "string" ? String((schedule.target as Record<string, unknown>).agentId) : "";
+      const targetId = targetRaw.replace(/^agent:/, "");
+      let targetRole: string | null = null;
+      for (const [role, agentId] of seatAgentIds) {
+        if (agentId.length > 0 && (targetId === agentId || targetId.length >= 8 && agentId.startsWith(targetId))) {
+          targetRole = role;
+          break;
+        }
+      }
+      if (targetRole === null) continue;
+      const name = typeof schedule.name === "string" ? schedule.name : typeof schedule.id === "string" ? schedule.id : "unnamed";
+      const cadence = typeof schedule.cadence === "string" ? schedule.cadence : typeof schedule.cron === "string" ? `cron:${schedule.cron}` : "unknown";
+      const runs = Array.isArray(schedule.runs) ? schedule.runs.length : typeof schedule.runsConsumed === "number" ? schedule.runsConsumed : 0;
+      projections.push({
+        name,
+        targetRole,
+        cadence,
+        maxRuns: typeof schedule.maxRuns === "number" ? schedule.maxRuns : null,
+        runsConsumed: runs,
+        expiresAt: typeof schedule.expiresAt === "string" ? schedule.expiresAt : null,
+        armedBy: typeof schedule.createdBy === "string" ? schedule.createdBy : "unknown",
+      });
+    }
+    return projections;
+  } catch {
+    return null;
+  } finally {
+    if (client !== null) {
+      await client.close().catch(() => undefined);
+    }
+  }
+}
+
 export interface BridgeRoomRuntimeLike {
   findRoomForWorkspace(cwd: string, workspaceId: string, paseo: unknown): Promise<RoomState | null>;
 }
@@ -94,6 +182,10 @@ export interface PluginAttentionBridgeOptions {
   readonly pumpIntervalMs?: number;
   readonly setTimeoutFn?: (callback: () => void, ms: number) => unknown;
   readonly clearTimeoutFn?: (handle: unknown) => void;
+  // A1-phase-2b: heartbeat projection enumerator. Injectable so tests never
+  // open loopback connections to a real daemon; null means enumeration
+  // failure (the fail-safe consumes last-known durable projection).
+  readonly heartbeatEnumerator?: (seatAgentIds: ReadonlyMap<string, string>) => Promise<HeartbeatProjection[] | null>;
 }
 
 export type AttentionWatcherState =
@@ -207,6 +299,9 @@ export class PluginAttentionBridge {
   private readonly pumpIntervalMs: number;
   private readonly setTimeoutFn: (callback: () => void, ms: number) => unknown;
   private readonly clearTimeoutFn: (handle: unknown) => void;
+  // A1-phase-2b: injectable so tests never open loopback connections to a
+  // real daemon - production uses the default platform enumerator.
+  private readonly heartbeatEnumerator: (seatAgentIds: ReadonlyMap<string, string>) => Promise<HeartbeatProjection[] | null>;
   private readonly rooms = new Map<string, BridgeRoomEntry>();
   private paseo: BridgePaseoLike | null = null;
   private suppressedControlPlane = 0;
@@ -221,6 +316,7 @@ export class PluginAttentionBridge {
     this.pumpIntervalMs = options.pumpIntervalMs ?? 2_000;
     this.setTimeoutFn = options.setTimeoutFn ?? ((callback, ms) => setTimeout(callback, ms));
     this.clearTimeoutFn = options.clearTimeoutFn ?? ((handle) => clearTimeout(handle as Parameters<typeof clearTimeout>[0]));
+    this.heartbeatEnumerator = options.heartbeatEnumerator ?? enumerateHeartbeatProjection;
     if (options.autoStart !== false) this.schedule();
   }
 
@@ -753,7 +849,7 @@ export class PluginAttentionBridge {
    * is never overwritten with an invented-empty state - mutations refuse.
    * Never throws.
    */
-  private async processEscalations(entry: BridgeRoomEntry, reconcile: ReconcileDigest): Promise<void> {
+  private async processEscalations(entry: BridgeRoomEntry, reconcile: ReconcileDigest, room: RoomState): Promise<void> {
     try {
       const ledgerPath = path.join(this.deskRuntime.deskDirFor(entry.cwd), "escalations.json");
       let ledger: EscalationLedger | null = null;
@@ -862,6 +958,52 @@ export class PluginAttentionBridge {
       }
 
       const now = this.clock();
+      // A1-phase-2b: heartbeat visibility. Enumerate the platform schedule
+      // store over the loopback client; on success the durable projection is
+      // rewritten wholesale (it is a projection of platform truth, never an
+      // accumulator); on failure the last-known durable projection stands -
+      // a failed read never rewrites evidence, and detection consumes the
+      // last-known state rather than a fabricated empty.
+      const seatAgentIds = new Map<string, string>();
+      for (const role of ["lead", "supervisor", "peer", "reviewer", "watcher"]) {
+        const agentId = liveSeatAgentId(room, role);
+        if (typeof agentId === "string" && agentId.length > 0) seatAgentIds.set(role, agentId);
+      }
+      const projectionPath = path.join(this.deskRuntime.deskDirFor(entry.cwd), "heartbeats.json");
+      let heartbeatsForDetection: readonly HeartbeatProjection[] = [];
+      const enumerated = await this.heartbeatEnumerator(seatAgentIds);
+      if (enumerated !== null) {
+        heartbeatsForDetection = enumerated;
+        const projectionLedger: HeartbeatProjectionLedger = { version: 1, enumeratedAt: now, heartbeats: enumerated };
+        const projectionJson = JSON.stringify(projectionLedger, null, 2);
+        let unchangedProjection = false;
+        try {
+          const existing = await readFile(projectionPath, "utf8");
+          const existingLedger = validateHeartbeatProjectionLedger(JSON.parse(existing));
+          if (existingLedger !== null) {
+            // Compare ignoring the enumeration timestamp: content equality is
+            // what makes a pump a no-op; the timestamp rides every write.
+            unchangedProjection = JSON.stringify({ ...existingLedger, enumeratedAt: 0 }) === JSON.stringify({ ...projectionLedger, enumeratedAt: 0 });
+          }
+        } catch {
+          unchangedProjection = false;
+        }
+        // An absent projection file and an empty projection are semantically
+        // identical (zero known heartbeats): never create desk state just to
+        // record emptiness - the absent-desk read-path pin's exact intent.
+        const fileExists = await access(projectionPath).then(() => true, () => false);
+        if (!unchangedProjection && (enumerated.length > 0 || fileExists)) {
+          await writeFileAtomic(projectionPath, projectionJson);
+        }
+      } else {
+        try {
+          const existing = await readFile(projectionPath, "utf8");
+          const existingLedger = validateHeartbeatProjectionLedger(JSON.parse(existing));
+          if (existingLedger !== null) heartbeatsForDetection = existingLedger.heartbeats;
+        } catch {
+          // No durable projection either: zero evidence, zero detection input.
+        }
+      }
       // A Human decision is pending while any notified anomaly remains open.
       const humanDecisionPending = ledger.records.some((r) => r.open && r.notificationCount > 0);
       const detections = detectEscalations({
@@ -872,6 +1014,7 @@ export class PluginAttentionBridge {
         newHandoffEvents,
         newDeclarationEvents,
         humanDecisionPending,
+        heartbeats: heartbeatsForDetection,
       });
       // FIX-escalation-closure: lifecycle resolution evidence. Assignment
       // statuses come from the same desk snapshot the reconcile digest reads
@@ -963,7 +1106,7 @@ export class PluginAttentionBridge {
       this.evaluateHeartbeatForEntry(entry);
       await this.scanDispatchExpectations(entry, paseo).catch(() => undefined);
       const reconcile = await this.gatherReconcileDigest(entry, room, paseo);
-      await this.processEscalations(entry, reconcile);
+      await this.processEscalations(entry, reconcile, room);
       entry.service.tick();
       const flushResult = await entry.service.flush();
       await this.resolveEscalationDeliveries(entry, flushResult);

@@ -410,6 +410,9 @@ test("WS4-02b: an unprobed digest degrades to explicit null counts with an expla
 import {
   emptyEscalationLedger,
   upsertEscalationDetections,
+  detectEscalations,
+  validateHeartbeatProjectionLedger,
+  HEARTBEAT_PROJECTION_CAPACITY,
   selectEscalationsForNotification,
   ESCALATION_REPEAT_MS,
 } from "../../server/room/attention-service.ts";
@@ -558,4 +561,172 @@ test("suppression restore: once genuinely-open records close, no open notified r
   });
   const stillPending = closedResult.records.some((r) => r.open && r.notificationCount > 0);
   assert.equal(stillPending, false, "closure restores the stall detector - the permanent suppression is gone");
+});
+
+// ---------------------------------------------------------------------------
+// A1-phase-2b: heartbeat visibility - accumulation detection, closure-by-
+// absence, and projection validation. Condition-kind by design: the anomaly
+// is a state of the world, so bounding or deleting the heartbeat closes the
+// record the next pump with zero additional machinery.
+// ---------------------------------------------------------------------------
+
+function minimalReconcile() {
+  return {
+    status: "ok" as const,
+    incidents: [],
+    capabilityGaps: [],
+    assignments: [],
+    mergeQueue: [],
+    pendingPermissions: [],
+    dispatchExpectations: { admitted: null, escalated: null, pickedUp: null },
+    notes: [],
+  };
+}
+
+function heartbeatInput(heartbeats: readonly Record<string, unknown>[], overrides: Record<string, unknown> = {}) {
+  return {
+    now: 10_000,
+    reconcile: minimalReconcile(),
+    lastActivityAt: 9_000,
+    escalatedExpectations: [],
+    newHandoffEvents: [],
+    newDeclarationEvents: [],
+    humanDecisionPending: false,
+    heartbeats,
+    ...overrides,
+  } as unknown as Parameters<typeof detectEscalations>[0];
+}
+
+function boundedHeartbeat(overrides: Record<string, unknown> = {}) {
+  return {
+    name: "hb-peer-1",
+    targetRole: "peer",
+    cadence: "cron:*/15 * * * *",
+    maxRuns: 4,
+    runsConsumed: 1,
+    expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    armedBy: "slp-devin-peer",
+    ...overrides,
+  };
+}
+
+test("heartbeat detection: missing maxRuns is an unbounded anomaly with exact key", () => {
+  const detections = detectEscalations(heartbeatInput([boundedHeartbeat({ maxRuns: null })]));
+  const anomaly = detections.find((d) => d.kind === "heartbeat-anomaly");
+  assert.ok(anomaly, "missing maxRuns must surface");
+  assert.equal(anomaly?.key, "heartbeat-anomaly:unbounded:hb-peer-1");
+  assert.match(anomaly?.detail ?? "", /missing maxRuns/);
+});
+
+test("heartbeat detection: missing expiresAt is an unbounded anomaly", () => {
+  const detections = detectEscalations(heartbeatInput([boundedHeartbeat({ expiresAt: null })]));
+  const anomaly = detections.find((d) => d.kind === "heartbeat-anomaly");
+  assert.ok(anomaly, "missing expiresAt must surface");
+  assert.match(anomaly?.detail ?? "", /missing expiresAt/);
+});
+
+test("heartbeat detection: both bounds missing produces exactly one anomaly naming both", () => {
+  const detections = detectEscalations(heartbeatInput([boundedHeartbeat({ maxRuns: null, expiresAt: null })]));
+  const anomalies = detections.filter((d) => d.kind === "heartbeat-anomaly");
+  assert.equal(anomalies.length, 1, "one heartbeat, one anomaly - never duplicated");
+  assert.match(anomalies[0]?.detail ?? "", /missing maxRuns and expiresAt/);
+});
+
+test("heartbeat detection: a fully bounded heartbeat is invisible to detection", () => {
+  const detections = detectEscalations(heartbeatInput([boundedHeartbeat()]));
+  assert.equal(detections.filter((d) => d.kind === "heartbeat-anomaly").length, 0);
+});
+
+test("heartbeat detection: per-seat over-density is an anomaly; one per seat is not", () => {
+  const dense = detectEscalations(heartbeatInput([
+    boundedHeartbeat({ name: "hb-peer-1" }),
+    boundedHeartbeat({ name: "hb-peer-2" }),
+  ]));
+  const density = dense.find((d) => d.key === "heartbeat-anomaly:density:peer");
+  assert.ok(density, "two heartbeats on one seat must surface");
+  assert.match(density?.detail ?? "", /2 heartbeats target peer/);
+  const sparse = detectEscalations(heartbeatInput([
+    boundedHeartbeat({ name: "hb-peer-1" }),
+    boundedHeartbeat({ name: "hb-lead-1", targetRole: "lead" }),
+  ]));
+  assert.equal(sparse.filter((d) => d.key.startsWith("heartbeat-anomaly:density")).length, 0);
+});
+
+test("heartbeat detection: empty projection yields zero anomalies - absence of enumeration is never evidence", () => {
+  const detections = detectEscalations(heartbeatInput([]));
+  assert.equal(detections.filter((d) => d.kind === "heartbeat-anomaly").length, 0);
+});
+
+test("heartbeat closure-by-absence: deletion of the unbounded heartbeat closes the record next pump", () => {
+  const detections = detectEscalations(heartbeatInput([boundedHeartbeat({ maxRuns: null })]));
+  let ledger = upsertEscalationDetections(emptyEscalationLedger(), detections, 10_000);
+  assert.equal(ledger.records[0]?.open, true);
+  // Next pump: the heartbeat was deleted - no detection, condition closes.
+  ledger = upsertEscalationDetections(ledger, [], 20_000);
+  const record = ledger.records.find((r) => r.key === "heartbeat-anomaly:unbounded:hb-peer-1");
+  assert.equal(record?.open, false, "absence of the condition closes it for free");
+});
+
+test("heartbeat closure-by-absence: bounding the heartbeat closes the record exactly like deletion", () => {
+  const detections = detectEscalations(heartbeatInput([boundedHeartbeat({ maxRuns: null })]));
+  let ledger = upsertEscalationDetections(emptyEscalationLedger(), detections, 10_000);
+  // Next pump: the operator armed maxRuns - the bounded heartbeat produces
+  // zero detections, the exact same absence path as deletion.
+  const bounded = detectEscalations(heartbeatInput([boundedHeartbeat()]));
+  assert.equal(bounded.length, 0, "control: bounded means no detection");
+  ledger = upsertEscalationDetections(ledger, bounded, 20_000);
+  const record = ledger.records.find((r) => r.key === "heartbeat-anomaly:unbounded:hb-peer-1");
+  assert.equal(record?.open, false);
+});
+
+test("heartbeat closure adversary: the record stays open while the condition persists", () => {
+  const detections = detectEscalations(heartbeatInput([boundedHeartbeat({ maxRuns: null })]));
+  let ledger = upsertEscalationDetections(emptyEscalationLedger(), detections, 10_000);
+  const again = detectEscalations(heartbeatInput([boundedHeartbeat({ maxRuns: null })]));
+  ledger = upsertEscalationDetections(ledger, again, 20_000);
+  const record = ledger.records.find((r) => r.key === "heartbeat-anomaly:unbounded:hb-peer-1");
+  assert.equal(record?.open, true, "a persistent condition never closes");
+});
+
+test("heartbeat projection validation: exact round-trip preserves every field", () => {
+  const ledger = {
+    version: 1 as const,
+    enumeratedAt: 10_000,
+    heartbeats: [boundedHeartbeat()],
+  };
+  const validated = validateHeartbeatProjectionLedger(JSON.parse(JSON.stringify(ledger)));
+  assert.ok(validated, "a well-formed projection validates");
+  assert.equal(validated?.heartbeats[0]?.name, "hb-peer-1");
+  assert.equal(validated?.heartbeats[0]?.maxRuns, 4);
+  assert.equal(validated?.heartbeats[0]?.targetRole, "peer");
+  assert.equal(validated?.enumeratedAt, 10_000);
+});
+
+test("heartbeat projection validation: corrupt shapes reject explicit-null, never repair", () => {
+  assert.equal(validateHeartbeatProjectionLedger(null), null);
+  assert.equal(validateHeartbeatProjectionLedger({}), null);
+  assert.equal(validateHeartbeatProjectionLedger({ version: 2, enumeratedAt: 1, heartbeats: [] }), null);
+  assert.equal(validateHeartbeatProjectionLedger({ version: 1, enumeratedAt: "now", heartbeats: [] }), null);
+  assert.equal(
+    validateHeartbeatProjectionLedger({ version: 1, enumeratedAt: 1, heartbeats: [{ name: 42, targetRole: "peer", cadence: "x", maxRuns: 1, runsConsumed: 0, expiresAt: null, armedBy: "y" }] }),
+    null,
+    "wrong-typed fields reject",
+  );
+  assert.equal(
+    validateHeartbeatProjectionLedger({ version: 1, enumeratedAt: 1, heartbeats: [boundedHeartbeat({ maxRuns: "4" })] }),
+    null,
+    "string maxRuns rejects - null-or-number only",
+  );
+  const oversized = {
+    version: 1,
+    enumeratedAt: 1,
+    heartbeats: Array.from({ length: HEARTBEAT_PROJECTION_CAPACITY + 1 }, (_, i) => boundedHeartbeat({ name: `hb-${i}` })),
+  };
+  assert.equal(validateHeartbeatProjectionLedger(oversized), null, "over-capacity rejects - the bound is enforced");
+  const atCapacity = {
+    version: 1,
+    enumeratedAt: 1,
+    heartbeats: Array.from({ length: HEARTBEAT_PROJECTION_CAPACITY }, (_, i) => boundedHeartbeat({ name: `hb-${i}`, targetRole: i % 2 === 0 ? "peer" : "lead" })),
+  };
+  assert.ok(validateHeartbeatProjectionLedger(atCapacity), "exactly-at-capacity validates");
 });
