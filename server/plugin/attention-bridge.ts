@@ -25,9 +25,17 @@ import {
   RoomAttentionService,
   advanceSweepContinuity,
   buildReconcileDigest,
+  detectEscalations,
+  emptyEscalationLedger,
+  formatEscalationMessage,
+  selectEscalationsForNotification,
+  upsertEscalationDetections,
+  validateEscalationLedger,
   validateSweepContinuityState,
+  ESCALATION_EVENT_SCAN_MAX,
   type ContinuityEcho,
   type DeliveryJournalEntry,
+  type EscalationLedger,
   type ReconcileDigest,
   type SendErrorEntry,
   type SweepContinuityState,
@@ -142,6 +150,14 @@ interface BridgeRoomEntry {
   // not evidence of absence. Both start false before the first evidence.
   urgencyExpectationOpen: boolean;
   urgencyDeskWorkOpen: boolean;
+  // WS5-01a: first-open observation per seat for permission waits lacking
+  // platform timestamps. In-memory and honest about it: the age bound is
+  // since bridge start, never earlier; a cleared wait resets the entry.
+  permissionFirstOpenAt: Record<string, number>;
+  // WS5-01a: escalation keys staged this pump, consumed by the post-flush
+  // delivery resolution. In-memory only - the durable ledger carries the
+  // pending state across restarts.
+  pendingEscalationKeys: string[];
 }
 
 const CONTROL_PLANE_ROLES = new Set(["watcher", "supervisor"]);
@@ -377,8 +393,9 @@ export class PluginAttentionBridge {
   private async probePermissionCounts(
     room: RoomState,
     paseo: BridgePaseoLike,
-  ): Promise<{ entries: { seat: string; agentId: string; count: number | null }[]; notes: string[] }> {
-    const entries: { seat: string; agentId: string; count: number | null }[] = [];
+    entry?: BridgeRoomEntry,
+  ): Promise<{ entries: { seat: string; agentId: string; count: number | null; oldestSince: string | null }[]; notes: string[] }> {
+    const entries: { seat: string; agentId: string; count: number | null; oldestSince: string | null }[] = [];
     const notes: string[] = [];
     let apiMissingNoted = false;
     const seats = Object.entries(room.seats).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
@@ -389,6 +406,7 @@ export class PluginAttentionBridge {
         continue;
       }
       let count: number | null = null;
+      let platformOldestMs: number | null = null;
       try {
         const ref = paseo.agents.ref(agentId) as { refresh?: () => Promise<unknown> };
         if (typeof ref.refresh !== "function") {
@@ -405,6 +423,28 @@ export class PluginAttentionBridge {
             const pending = agent?.pendingPermissions;
             if (Array.isArray(pending)) {
               count = pending.length;
+              // WS5-01a (R5): extract platform timing evidence when the
+              // permission entries carry it - requestedAt/createdAt/at as
+              // ISO string or epoch ms. Absence of a timestamp is honest
+              // unknown, never an invented fresh wait.
+              for (const item of pending) {
+                if (typeof item !== "object" || item === null) continue;
+                const record = item as Record<string, unknown>;
+                for (const field of ["requestedAt", "createdAt", "at"]) {
+                  const raw = record[field];
+                  let parsed: number | null = null;
+                  if (typeof raw === "string") {
+                    const ms = Date.parse(raw);
+                    if (Number.isFinite(ms)) parsed = ms;
+                  } else if (typeof raw === "number" && Number.isFinite(raw)) {
+                    parsed = raw;
+                  }
+                  if (parsed !== null && (platformOldestMs === null || parsed < platformOldestMs)) {
+                    platformOldestMs = parsed;
+                  }
+                  if (parsed !== null) break;
+                }
+              }
             } else {
               notes.push(`permission probe for seat ${seatKey} returned a malformed shape: pendingPermissions is not an array; count unknown`.slice(0, 256));
             }
@@ -413,7 +453,26 @@ export class PluginAttentionBridge {
       } catch (error) {
         notes.push(`permission probe for seat ${seatKey} failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 256));
       }
-      entries.push({ seat: seatKey, agentId, count });
+      // Timing evidence resolution: platform timestamps win; otherwise the
+      // bridge's own first-open observation bounds the wait honestly (since
+      // bridge start, never earlier). A cleared wait resets the observation.
+      let oldestSince: string | null = null;
+      if (typeof count === "number" && count > 0) {
+        if (platformOldestMs !== null) {
+          oldestSince = new Date(platformOldestMs).toISOString();
+        } else if (entry !== undefined) {
+          let tracked = entry.permissionFirstOpenAt[seatKey];
+          if (tracked === undefined) {
+            tracked = this.clock();
+            entry.permissionFirstOpenAt[seatKey] = tracked;
+            notes.push(`permission wait for seat ${seatKey} has no platform timestamp; age tracking starts now and undercounts the true wait`.slice(0, 256));
+          }
+          oldestSince = new Date(tracked).toISOString();
+        }
+      } else if (entry !== undefined) {
+        delete entry.permissionFirstOpenAt[seatKey];
+      }
+      entries.push({ seat: seatKey, agentId, count, oldestSince });
     }
     return { entries, notes };
   }
@@ -481,7 +540,7 @@ export class PluginAttentionBridge {
       notes.push(`continuity write previously failed: ${entry.continuityWriteError}`.slice(0, 256));
     }
 
-    const permissions = await this.probePermissionCounts(room, paseo);
+    const permissions = await this.probePermissionCounts(room, paseo, entry);
     const expectations = await this.probeExpectationCounts(entry);
 
     const deskDir = this.deskRuntime.deskDirFor(entry.cwd);
@@ -752,6 +811,176 @@ export class PluginAttentionBridge {
     }
   }
 
+  /**
+   * WS5-01a: mechanical escalation orchestration inside the existing pump -
+   * zero LLM involvement, no new timers. Detection reads durable desk state:
+   * handoff events since the cursor, the reconcile digest, escalated dispatch
+   * expectations, and activity timestamps. The ledger write is atomic and
+   * carries the cursor advance in the same write as the anomaly records, so
+   * an interrupted pump cannot lose events: anything not yet durably recorded
+   * is re-scanned next pump. A corrupt ledger is explicit unavailability and
+   * is never overwritten with an invented-empty state - mutations refuse.
+   * Never throws.
+   */
+  private async processEscalations(entry: BridgeRoomEntry, reconcile: ReconcileDigest): Promise<void> {
+    try {
+      const ledgerPath = path.join(this.deskRuntime.deskDirFor(entry.cwd), "escalations.json");
+      let ledger: EscalationLedger | null = null;
+      let ledgerAvailable = true;
+      try {
+        const raw = await readFile(ledgerPath, "utf8");
+        try {
+          ledger = validateEscalationLedger(JSON.parse(raw));
+          if (ledger === null) ledgerAvailable = false;
+        } catch {
+          ledger = null;
+          ledgerAvailable = false;
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          ledger = emptyEscalationLedger();
+        } else {
+          ledgerAvailable = false;
+        }
+      }
+      if (!ledgerAvailable || ledger === null) {
+        // Corrupt or unreadable ledger: refuse mutation rather than
+        // overwriting in-flight tracking with invented-empty state.
+        return;
+      }
+      const asReadJson = JSON.stringify(ledger);
+      // Desk event scan since the cursor, bounded per pump. The cursor
+      // advances only over events actually processed; anything beyond the
+      // cap waits for the next pump - nothing is skipped silently.
+      const newHandoffEvents: { seq: number; handoffType: string; handoffId: string; assignmentId: string }[] = [];
+      let scannedMaxSeq = ledger.lastEventSeq;
+      try {
+        const eventsRaw = await readFile(path.join(this.deskRuntime.deskDirFor(entry.cwd), "events.jsonl"), "utf8");
+        let processed = 0;
+        for (const line of eventsRaw.split(/\r?\n/)) {
+          if (processed >= ESCALATION_EVENT_SCAN_MAX) break;
+          if (line.trim().length === 0) continue;
+          let event: { seq?: unknown; type?: unknown; payload?: { handoff?: { id?: unknown; type?: unknown; assignmentId?: unknown } } };
+          try {
+            event = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (typeof event.seq !== "number" || event.seq <= ledger.lastEventSeq) continue;
+          processed += 1;
+          if (event.seq > scannedMaxSeq) scannedMaxSeq = event.seq;
+          if (event.type !== "handoff_submitted") continue;
+          const handoff = event.payload?.handoff;
+          if (
+            typeof handoff?.id === "string" &&
+            typeof handoff.type === "string" &&
+            (handoff.type === "reopen" || handoff.type === "blocked" || handoff.type === "dependency")
+          ) {
+            newHandoffEvents.push({
+              seq: event.seq,
+              handoffType: handoff.type,
+              handoffId: handoff.id,
+              assignmentId: typeof handoff.assignmentId === "string" ? handoff.assignmentId : "unknown",
+            });
+          }
+        }
+      } catch {
+        // No events file or unreadable: zero new events is the truthful
+        // scan result; the cursor does not advance.
+      }
+
+      // Escalated dispatch expectations wire in by identity.
+      const escalatedExpectationIds: string[] = [];
+      try {
+        const store = expectationStoreFor(path.join(this.deskRuntime.deskDirFor(entry.cwd), "dispatch-expectations.json"));
+        const read = await store.read();
+        if (read.kind === "ok") {
+          for (const expectation of read.expectations) {
+            if (expectation.state === "escalated") escalatedExpectationIds.push(expectation.id);
+          }
+        }
+      } catch {
+        // Unavailable expectations are no evidence either way.
+      }
+
+      const now = this.clock();
+      // A Human decision is pending while any notified anomaly remains open.
+      const humanDecisionPending = ledger.records.some((r) => r.open && r.notificationCount > 0);
+      const detections = detectEscalations({
+        now,
+        reconcile,
+        lastActivityAt: entry.lastActivityAt,
+        escalatedExpectationIds,
+        newHandoffEvents,
+        humanDecisionPending,
+      });
+      ledger = upsertEscalationDetections(ledger, detections, now);
+      // Cursor and records advance in the same atomic write - the durable
+      // record exists before the cursor moves, never after.
+      ledger = { ...ledger, lastEventSeq: scannedMaxSeq };
+
+      const due = selectEscalationsForNotification(ledger, now);
+      const stagedKeys: string[] = [];
+      if (due.length > 0) {
+        entry.service.stageEscalation(formatEscalationMessage(due));
+        ledger = {
+          ...ledger,
+          records: ledger.records.map((record) =>
+            due.some((d) => d.key === record.key) ? { ...record, notifyState: "pending" as const } : record,
+          ),
+        };
+        for (const record of due) stagedKeys.push(record.key);
+      }
+      // Write only when state actually changed: a no-op pump must never
+      // create desk state on what is otherwise a read path (the absent-desk
+      // pin's exact intent). Detection, closure, cursor advance and staging
+      // are the mutations; serialize-compare catches them all.
+      const finalJson = JSON.stringify(ledger, null, 2);
+      if (finalJson !== JSON.stringify(JSON.parse(asReadJson), null, 2)) {
+        await writeFileAtomic(ledgerPath, finalJson);
+      }
+      entry.pendingEscalationKeys = stagedKeys;
+    } catch {
+      // Escalation processing never breaks the pump; the next pump retries
+      // from durable state.
+      entry.pendingEscalationKeys = [];
+    }
+  }
+
+  /**
+   * Delivery resolution after the flush completes: the outbox journal is
+   * the honest record of what happened to the staged escalation. Sent
+   * marks notifiedAt; anything else returns the record to unnotified so a
+   * later pump retries inside the repeat window. Never claims queue state
+   * the platform does not expose.
+   */
+  private async resolveEscalationDeliveries(entry: BridgeRoomEntry, flushResult: { readonly outcomes: readonly { readonly tag: string | undefined; readonly outcome: "sent" | "dropped" }[] }): Promise<void> {
+    const escalationOutcomes = flushResult.outcomes.filter((o) => o.tag === "mechanical-escalation");
+    if (escalationOutcomes.length === 0) return;
+    try {
+      const ledgerPath = path.join(this.deskRuntime.deskDirFor(entry.cwd), "escalations.json");
+      const raw = await readFile(ledgerPath, "utf8");
+      const ledger = validateEscalationLedger(JSON.parse(raw));
+      if (ledger === null) return;
+      const now = this.clock();
+      const anySent = escalationOutcomes.some((o) => o.outcome === "sent");
+      const records = ledger.records.map((record) => {
+        if (record.notifyState !== "pending") return record;
+        if (anySent) {
+          return { ...record, notifiedAt: now, notifyState: "delivered" as const, notificationCount: record.notificationCount + 1 };
+        }
+        // Dropped after retries: honest unknown - back to unnotified so the
+        // repeat window governs the next attempt. Still-retrying entries
+        // produce no outcome and never reach this branch.
+        return { ...record, notifyState: "unnotified" as const };
+      });
+      await writeFileAtomic(ledgerPath, JSON.stringify({ ...ledger, records }, null, 2));
+    } catch {
+      // Resolution failure leaves records pending; the gate treats them as
+      // in flight, which is the honest unknown state.
+    }
+  }
+
   private async pumpInner(paseo: BridgePaseoLike): Promise<void> {
     for (const entry of this.rooms.values()) {
       const room = await this.refreshEntry(entry, paseo);
@@ -762,8 +991,10 @@ export class PluginAttentionBridge {
       this.evaluateHeartbeatForEntry(entry);
       await this.scanDispatchExpectations(entry, paseo).catch(() => undefined);
       const inputs = await this.gatherSweepInputs(entry, room, paseo);
+      await this.processEscalations(entry, inputs.reconcile);
       entry.service.tick(undefined, inputs);
-      await entry.service.flush();
+      const flushResult = await entry.service.flush();
+      await this.resolveEscalationDeliveries(entry, flushResult);
     }
   }
 
@@ -819,9 +1050,11 @@ export class PluginAttentionBridge {
     }
     const seatCache: BridgeRoomEntry["seatCache"] = { watcher: null, supervisor: null };
     const sender = {
-      sendPrompt: async (agentId: string, text: string): Promise<void> => {
+      sendPrompt: async (agentId: string, text: string, options?: { readonly activeTurnBehavior?: "queue" }): Promise<void> => {
         if (this.paseo === null) throw new Error("paseo sender is not bound yet");
-        await this.paseo.agents.ref(agentId).send(text);
+        // Queue semantics pass through verbatim from the service - escalation
+        // and sweep traffic never steers or interrupts a recipient turn.
+        await this.paseo.agents.ref(agentId).send(text, options?.activeTurnBehavior === undefined ? undefined : { activeTurnBehavior: options.activeTurnBehavior });
       },
     };
     const inbox = new FileHumanInbox(path.join(this.deskRuntime.deskDirFor(cwd), "attention-inbox.jsonl"));
@@ -832,7 +1065,7 @@ export class PluginAttentionBridge {
       resolveAgentId: (role) => (role === "watcher" ? seatCache.watcher : seatCache.supervisor),
     });
     const canonicalCwd = canonicalizePath(cwd);
-    const entry: BridgeRoomEntry = { cwd: canonicalCwd, service, seatCache, workspaceId, roomSeen: false, unroutableDoorbells: 0, continuityWriteError: null, lastActivityAt: null, lastHeartbeatAt: null, pendingCompletions: [], urgencyExpectationOpen: false, urgencyDeskWorkOpen: false };
+    const entry: BridgeRoomEntry = { cwd: canonicalCwd, service, seatCache, workspaceId, roomSeen: false, unroutableDoorbells: 0, continuityWriteError: null, lastActivityAt: null, lastHeartbeatAt: null, pendingCompletions: [], urgencyExpectationOpen: false, urgencyDeskWorkOpen: false, permissionFirstOpenAt: {}, pendingEscalationKeys: [] };
     this.rooms.set(key, entry);
     return entry;
   }

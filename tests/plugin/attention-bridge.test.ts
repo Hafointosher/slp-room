@@ -493,11 +493,24 @@ test("WS4-01 reconcile digest carries per-seat pendingPermission counts from liv
   paseo.permissionCounts = { "agent-supervisor-1": 2, "agent-lead-1": 0, "agent-watcher-1": 5 };
   const payload = await sweepPayloadFor(cwd, bridge, paseo, advance);
   const reconcile = payload.reconcile as { status: string; pendingPermissions: Array<{ seat: string; agentId: string; count: number | null }>; notes: string[] };
-  assert.deepEqual(reconcile.pendingPermissions, [
+  // WS5-01a in-place update justification: entries gain the additive scalar
+  // oldestSince (permission-wait age, R5). Fake entries carry no platform
+  // timestamps, so the honest first-open fallback dates waits from when the
+  // bridge observed them; count-zero seats carry null. The scalar-count
+  // intent is unchanged - age is asserted by shape, never text or payload.
+  assert.deepEqual(reconcile.pendingPermissions.map(({ seat, agentId, count }) => ({ seat, agentId, count })), [
     { seat: "lead", agentId: "agent-lead-1", count: 0 },
     { seat: "supervisor", agentId: "agent-supervisor-1", count: 2 },
     { seat: "watcher", agentId: "agent-watcher-1", count: 5 },
   ], "live-probed counts keyed to seats, sorted deterministically, scalar only");
+  for (const entry of reconcile.pendingPermissions as unknown as Array<{ seat: string; count: number | null; oldestSince: string | null }>) {
+    if (typeof entry.count === "number" && entry.count > 0) {
+      assert.equal(typeof entry.oldestSince, "string", `seat ${entry.seat} with an open wait carries age evidence`);
+      assert.ok(Number.isFinite(Date.parse(entry.oldestSince as string)), "oldestSince is a valid ISO timestamp");
+    } else {
+      assert.equal(entry.oldestSince, null, `seat ${entry.seat} with no open wait carries null age`);
+    }
+  }
 });
 
 test("WS4-01 permission probe failure is explicit unavailable, never an invented zero", async (t) => {

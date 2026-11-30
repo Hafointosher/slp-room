@@ -42,8 +42,11 @@ import {
 import { ATTENTION_TRIGGER_CATALOG } from "../attention/triggers.ts";
 
 /** Narrow sender interface the plugin wiring implements over Paseo. */
+export interface PromptSenderOptions {
+  readonly activeTurnBehavior?: "queue";
+}
 export interface PromptSender {
-  sendPrompt(agentId: string, text: string): Promise<void>;
+  sendPrompt(agentId: string, text: string, options?: PromptSenderOptions): Promise<void>;
 }
 
 /** Human inbox surface for urgent attention. */
@@ -73,6 +76,10 @@ export interface DeliveryJournalEntry {
 export interface FlushResult {
   readonly sent: number;
   readonly failed: number;
+  // Per-entry outcomes for correlation-tagged sends (WS5-01a escalation
+  // resolution): sent or dropped this flush. Entries re-queued for retry
+  // produce no outcome - they are still honestly in flight.
+  readonly outcomes: readonly { readonly tag: string | undefined; readonly outcome: "sent" | "dropped" }[];
 }
 
 export interface TickResult {
@@ -104,6 +111,9 @@ interface OutboxEntry {
   readonly kind: DeliveryKind;
   readonly text: string;
   attempts: number;
+  // Internal correlation tag, never published: lets the flush report
+  // escalation outcomes without extending the RPC-published kind union.
+  readonly tag?: string;
 }
 
 const JSON_BEGIN = "---BEGIN-SLP-JSON---";
@@ -235,6 +245,11 @@ export interface ReconcileDigestPermissionCount {
   // Null is the honest unavailable marker: a failed or missing probe is
   // never rewritten to zero, because zero is a genuine observation.
   readonly count: number | null;
+  // WS5-01a (spec item a/2, R5): ISO timestamp of the oldest pending
+  // permission wait so a 5-minute-plus wait is mechanically visible.
+  // Null means no timing evidence - either no wait is open or the probe
+  // could not date it; null is never a claim that the wait is fresh.
+  readonly oldestSince: string | null;
 }
 
 export interface ReconcileDigestExpectationCounts {
@@ -291,6 +306,7 @@ export interface ReconcilePermissionSource {
   readonly seat: string;
   readonly agentId: string;
   readonly count: number | null;
+  readonly oldestSince?: string | null;
 }
 
 interface ReconcilePermissionInput {
@@ -353,7 +369,7 @@ const TERMINAL_MERGE_STATUSES = new Set(["completed", "cancelled"]);
 function permissionSlice(input: ReconcileDigestInput, notes: string[]): readonly ReconcileDigestPermissionCount[] {
   const source = input.pendingPermissions ?? [];
   const sorted = source
-    .map((entry) => ({ seat: entry.seat, agentId: entry.agentId, count: entry.count }))
+    .map((entry) => ({ seat: entry.seat, agentId: entry.agentId, count: entry.count, oldestSince: typeof entry.oldestSince === "string" ? entry.oldestSince : null }))
     .sort(compareBySeat);
   if (sorted.length > RECONCILE_PERMISSIONS_MAX) {
     notes.push(`reconcile digest truncated: ${sorted.length - RECONCILE_PERMISSIONS_MAX} more permission counts omitted`);
@@ -606,6 +622,279 @@ export function formatDirectDoorbells(envelopes: readonly DirectDoorbellEnvelope
   );
 }
 
+// ---------------------------------------------------------------------------
+// WS5-01a: mechanical escalation machinery (spec item a). Detection is pure
+// and deterministic; the bridge owns all file IO and the pump orchestration.
+// Every threshold is an explicit named constant, never a magic number.
+// ---------------------------------------------------------------------------
+
+/** Spec item a/2: a permission wait older than this escalates mechanically. */
+export const PERMISSION_WAIT_ESCALATE_MS = 5 * 60_000;
+/** Spec item a/3: no activity for this long while work is open and no Human decision pending escalates (the 15h-stall shape). */
+export const ROOM_IDLE_STALL_MS = 30 * 60_000;
+/** Spec item a/4: a non-terminal assignment/merge item untouched this long is stuck. */
+export const STUCK_ITEM_AGE_MS = 2 * 3_600_000;
+/** Spec item b: one escalation per anomaly inside this window; repeats update the record in place. */
+export const ESCALATION_REPEAT_MS = 3_600_000;
+/** Bounded desk-event scan per pump; the cursor advances only over processed events. */
+export const ESCALATION_EVENT_SCAN_MAX = 256;
+/** Bounded ledger: terminal-evict-first when full, matching the dispatch store family. */
+export const ESCALATION_LEDGER_CAPACITY = 128;
+
+export type EscalationKind =
+  | "reopen-handoff"
+  | "blocked-handoff"
+  | "dependency-handoff"
+  | "permission-aged"
+  | "room-idle-stall"
+  | "stuck-assignment"
+  | "stuck-merge-item"
+  | "expectation-escalated";
+
+export interface EscalationRecord {
+  readonly key: string;
+  readonly kind: EscalationKind;
+  readonly detail: string;
+  readonly firstDetectedAt: number;
+  readonly lastDetectedAt: number;
+  // Null means never notified. Notification state is honest: pending means
+  // staged but delivery unresolved; it never claims queue state the platform
+  // does not expose.
+  readonly notifiedAt: number | null;
+  readonly notifyState: "unnotified" | "pending" | "delivered";
+  readonly notificationCount: number;
+  readonly open: boolean;
+}
+
+export interface EscalationLedger {
+  readonly version: 1;
+  readonly lastEventSeq: number;
+  readonly records: readonly EscalationRecord[];
+}
+
+export function emptyEscalationLedger(): EscalationLedger {
+  return { version: 1, lastEventSeq: 0, records: [] };
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/** Strict shape validation for the durable ledger; corrupt never reads as empty. */
+export function validateEscalationLedger(value: unknown): EscalationLedger | null {
+  if (typeof value !== "object" || value === null) return null;
+  const record = value as Record<string, unknown>;
+  if (record.version !== 1) return null;
+  if (!isFiniteNumber(record.lastEventSeq) || record.lastEventSeq < 0) return null;
+  if (!Array.isArray(record.records) || record.records.length > ESCALATION_LEDGER_CAPACITY) return null;
+  const kinds = new Set(["reopen-handoff", "blocked-handoff", "dependency-handoff", "permission-aged", "room-idle-stall", "stuck-assignment", "stuck-merge-item", "expectation-escalated"]);
+  const records: EscalationRecord[] = [];
+  for (const raw of record.records) {
+    if (typeof raw !== "object" || raw === null) return null;
+    const r = raw as Record<string, unknown>;
+    if (typeof r.key !== "string" || r.key.length === 0 || r.key.length > 240) return null;
+    if (typeof r.kind !== "string" || !kinds.has(r.kind)) return null;
+    if (typeof r.detail !== "string" || r.detail.length > 240) return null;
+    if (!isFiniteNumber(r.firstDetectedAt) || !isFiniteNumber(r.lastDetectedAt)) return null;
+    if (r.notifiedAt !== null && !isFiniteNumber(r.notifiedAt)) return null;
+    if (r.notifyState !== "unnotified" && r.notifyState !== "pending" && r.notifyState !== "delivered") return null;
+    if (!isFiniteNumber(r.notificationCount) || r.notificationCount < 0) return null;
+    if (typeof r.open !== "boolean") return null;
+    records.push({
+      key: r.key,
+      kind: r.kind as EscalationKind,
+      detail: r.detail,
+      firstDetectedAt: r.firstDetectedAt,
+      lastDetectedAt: r.lastDetectedAt,
+      notifiedAt: r.notifiedAt as number | null,
+      notifyState: r.notifyState,
+      notificationCount: r.notificationCount,
+      open: r.open,
+    });
+  }
+  return { version: 1, lastEventSeq: record.lastEventSeq, records };
+}
+
+export interface EscalationDetection {
+  readonly key: string;
+  readonly kind: EscalationKind;
+  readonly detail: string;
+}
+
+export interface EscalationDetectionInput {
+  readonly now: number;
+  readonly reconcile: ReconcileDigest;
+  readonly lastActivityAt: number | null;
+  readonly escalatedExpectationIds: readonly string[];
+  readonly newHandoffEvents: readonly { readonly seq: number; readonly handoffType: string; readonly handoffId: string; readonly assignmentId: string }[];
+  readonly humanDecisionPending: boolean;
+}
+
+function clampDetail(text: string): string {
+  return text.length > 240 ? text.slice(0, 240) : text;
+}
+
+function isoAgeMs(iso: string, now: number): number | null {
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return null;
+  return now - parsed;
+}
+
+/**
+ * Pure anomaly detection over durable desk state - zero LLM involvement.
+ * Every rule reads evidence already flowing in the pump: the reconcile
+ * digest, desk events since the cursor, activity timestamps, and the
+ * dispatch expectation store. Absence of evidence is never an anomaly.
+ */
+export function detectEscalations(input: EscalationDetectionInput): readonly EscalationDetection[] {
+  const detections: EscalationDetection[] = [];
+  for (const event of input.newHandoffEvents) {
+    const kind: EscalationKind | null =
+      event.handoffType === "reopen" ? "reopen-handoff"
+        : event.handoffType === "blocked" ? "blocked-handoff"
+          : event.handoffType === "dependency" ? "dependency-handoff"
+            : null;
+    if (kind === null) continue;
+    detections.push({
+      key: `handoff:${event.handoffId}`,
+      kind,
+      detail: clampDetail(`${kind}: handoff ${event.handoffId} on assignment ${event.assignmentId} (desk event seq ${event.seq})`),
+    });
+  }
+  for (const permission of input.reconcile.pendingPermissions) {
+    if (typeof permission.count !== "number" || permission.count <= 0) continue;
+    if (permission.oldestSince === null) continue;
+    const ageMs = isoAgeMs(permission.oldestSince, input.now);
+    if (ageMs === null || ageMs < PERMISSION_WAIT_ESCALATE_MS) continue;
+    detections.push({
+      key: `permission-aged:${permission.seat}`,
+      kind: "permission-aged",
+      detail: clampDetail(`permission-aged: seat ${permission.seat} has waited on permission since ${permission.oldestSince} (over ${PERMISSION_WAIT_ESCALATE_MS / 60_000} minutes)`),
+    });
+  }
+  for (const assignment of input.reconcile.assignments) {
+    const ageMs = isoAgeMs(assignment.updatedAt, input.now);
+    if (ageMs === null || ageMs < STUCK_ITEM_AGE_MS) continue;
+    detections.push({
+      key: `stuck-assignment:${assignment.id}`,
+      kind: "stuck-assignment",
+      detail: clampDetail(`stuck-assignment: ${assignment.id} status ${assignment.status} untouched since ${assignment.updatedAt}`),
+    });
+  }
+  for (const item of input.reconcile.mergeQueue) {
+    const ageMs = isoAgeMs(item.updatedAt, input.now);
+    if (ageMs === null || ageMs < STUCK_ITEM_AGE_MS) continue;
+    detections.push({
+      key: `stuck-merge-item:${item.id}`,
+      kind: "stuck-merge-item",
+      detail: clampDetail(`stuck-merge-item: ${item.id} status ${item.status} untouched since ${item.updatedAt}`),
+    });
+  }
+  for (const expectationId of input.escalatedExpectationIds) {
+    detections.push({
+      key: `expectation-escalated:${expectationId}`,
+      kind: "expectation-escalated",
+      detail: clampDetail(`expectation-escalated: dispatch expectation ${expectationId} is escalated - pickup not yet observed; absence of timeline evidence is never proof of loss`),
+    });
+  }
+  // Room-idle stall: fires only while work is open, no activity has been
+  // seen for the threshold, and no Human decision is already pending.
+  const workOpen = input.reconcile.assignments.length > 0 || input.reconcile.mergeQueue.length > 0 || input.escalatedExpectationIds.length > 0;
+  const idleMs = input.lastActivityAt === null ? null : input.now - input.lastActivityAt;
+  if (workOpen && idleMs !== null && idleMs >= ROOM_IDLE_STALL_MS && !input.humanDecisionPending) {
+    detections.push({
+      key: "room-idle-stall",
+      kind: "room-idle-stall",
+      detail: clampDetail(`room-idle-stall: no room activity for ${Math.floor(idleMs / 60_000)} minutes while work is open and no Human decision is pending`),
+    });
+  }
+  return detections;
+}
+
+/**
+ * Upsert detections into the ledger: repeat detection updates the existing
+ * record in place (coalesce - never a re-notification by itself), condition
+ * records close when their condition no longer detects, event records
+ * (handoffs) are point-in-time and never close by condition. Returns a new
+ * ledger object; never mutates the input.
+ */
+export function upsertEscalationDetections(ledger: EscalationLedger, detections: readonly EscalationDetection[], now: number): EscalationLedger {
+  const detectedKeys = new Set(detections.map((d) => d.key));
+  const records: EscalationRecord[] = [];
+  for (const record of ledger.records) {
+    const detection = detections.find((d) => d.key === record.key);
+    if (detection !== undefined) {
+      records.push({ ...record, lastDetectedAt: now, open: true });
+      continue;
+    }
+    // Event anomalies are point-in-time facts; they never close by absence.
+    if (record.kind === "reopen-handoff" || record.kind === "blocked-handoff" || record.kind === "dependency-handoff") {
+      records.push(record);
+      continue;
+    }
+    if (record.open && !detectedKeys.has(record.key)) {
+      records.push({ ...record, open: false });
+      continue;
+    }
+    records.push(record);
+  }
+  for (const detection of detections) {
+    if (ledger.records.some((r) => r.key === detection.key)) continue;
+    records.push({
+      key: detection.key,
+      kind: detection.kind,
+      detail: detection.detail,
+      firstDetectedAt: now,
+      lastDetectedAt: now,
+      notifiedAt: null,
+      notifyState: "unnotified",
+      notificationCount: 0,
+      open: true,
+    });
+  }
+  // Bounded: evict closed records oldest-first when over capacity; open
+  // anomalies are never silently dropped.
+  const bounded = [...records];
+  while (bounded.length > ESCALATION_LEDGER_CAPACITY) {
+    const closedIndex = bounded.findIndex((r) => !r.open);
+    if (closedIndex === -1) break;
+    bounded.splice(closedIndex, 1);
+  }
+  return { version: 1, lastEventSeq: ledger.lastEventSeq, records: bounded };
+}
+
+/**
+ * Select records due for notification now: open, not currently in flight
+ * (the single-in-flight gate is room-level: if any record is pending,
+ * nothing new stages), and either never notified or outside the repeat
+ * window. Empty when the gate is closed.
+ */
+export function selectEscalationsForNotification(ledger: EscalationLedger, now: number): readonly EscalationRecord[] {
+  const gateClosed = ledger.records.some((r) => r.notifyState === "pending");
+  if (gateClosed) return [];
+  return ledger.records.filter((record) => {
+    if (!record.open) return false;
+    if (record.notifyState === "pending") return false;
+    if (record.notifiedAt === null) return true;
+    return now - record.notifiedAt >= ESCALATION_REPEAT_MS;
+  });
+}
+
+/** ASCII escalation message; language never claims loss, only observation. */
+export function formatEscalationMessage(records: readonly EscalationRecord[]): string {
+  const lines = [
+    "MECHANICAL ESCALATION - no LLM judgment involved",
+    "The pump detected the following anomalies from durable desk state. These are observations, not verdicts; absence of evidence is never proof of loss.",
+    "",
+  ];
+  for (const record of records) {
+    lines.push(`- [${record.kind}] ${record.detail}`);
+  }
+  lines.push("");
+  lines.push("Verify the substantive state through the desk before acting; this notice is a control-plane observation.");
+  return lines.join("\n");
+}
+
 export class RoomAttentionService {
   private readonly clock: Clock;
   private readonly sender: PromptSender;
@@ -641,6 +930,9 @@ export class RoomAttentionService {
     });
     this.router = new AttentionRouter({
       clock: this.clock,
+      // R2/WS5-01a: the production ingest path always validates trigger
+      // names against the catalog - raw doorbells never route as attention.
+      triggerCatalog: ATTENTION_TRIGGER_CATALOG,
       ...(options.batchWindowMs !== undefined ? { batchWindowMs: options.batchWindowMs } : {}),
     });
   }
@@ -725,13 +1017,26 @@ export class RoomAttentionService {
     return true;
   }
 
-  private stage(target: "agent" | "inbox", role: OutboxEntry["role"], kind: DeliveryKind, text: string): void {
+  /**
+   * WS5-01a: stage one mechanical escalation to the Supervisor and the
+   * Human inbox. The bridge composes the message from the durable
+   * escalation ledger; delivery rides the same outbox with queue semantics
+   * and retry, so an interrupted pump cannot silently lose it.
+   */
+  stageEscalation(text: string): void {
+    // Journal kind stays within the RPC-published union; the internal tag
+    // carries the escalation correlation for delivery resolution.
+    this.stage("agent", "supervisor", "urgent-attention", text, "mechanical-escalation");
+    this.stage("inbox", "human-inbox", "urgent-attention", text, "mechanical-escalation");
+  }
+
+  private stage(target: "agent" | "inbox", role: OutboxEntry["role"], kind: DeliveryKind, text: string, tag?: string): void {
     if (this.outbox.length >= OUTBOX_CAPACITY) {
       this.recordError(role, "outbox capacity exceeded; dropping the oldest staged message");
       this.outbox.shift();
     }
     const agentId = target === "agent" ? this.resolveAgentId(role === "watcher" ? "watcher" : "supervisor") : null;
-    this.outbox.push({ target, agentId, role, kind, text, attempts: 0 });
+    this.outbox.push({ target, agentId, role, kind, text, attempts: 0, ...(tag !== undefined ? { tag } : {}) });
   }
 
   private recordDelivery(entry: OutboxEntry, outcome: "sent" | "dropped", error: string | null): void {
@@ -760,6 +1065,7 @@ export class RoomAttentionService {
   private async flushInner(): Promise<FlushResult> {
     let sent = 0;
     let failed = 0;
+    const outcomes: { tag: string | undefined; outcome: "sent" | "dropped" }[] = [];
     // Swap the outbox atomically: entries staged mid-flush stay queued
     // for the next flush instead of being sent twice or wiped.
     const batch = this.outbox.splice(0, this.outbox.length);
@@ -767,6 +1073,7 @@ export class RoomAttentionService {
       const delivered = await this.attemptSend(entry);
       if (delivered) {
         sent += 1;
+        outcomes.push({ tag: entry.tag, outcome: "sent" });
         this.recordDelivery(entry, "sent", null);
         continue;
       }
@@ -776,11 +1083,12 @@ export class RoomAttentionService {
         this.outbox.push(entry);
       } else {
         const message = `dropping message after ${entry.attempts} failed send attempts`;
+        outcomes.push({ tag: entry.tag, outcome: "dropped" });
         this.recordError(entry.role, message);
         this.recordDelivery(entry, "dropped", message);
       }
     }
-    return { sent, failed };
+    return { sent, failed, outcomes };
   }
 
   private async attemptSend(entry: OutboxEntry): Promise<boolean> {
@@ -801,7 +1109,10 @@ export class RoomAttentionService {
       return false;
     }
     try {
-      await this.sender.sendPrompt(entry.agentId, entry.text);
+      // Every send carries explicit queue semantics: escalation and sweep
+      // traffic must never steer or interrupt a recipient's in-flight turn
+      // (spec item b; the adv-1/adv-2 interrupted-turn defect shape).
+      await this.sender.sendPrompt(entry.agentId, entry.text, { activeTurnBehavior: "queue" });
       return true;
     } catch (error) {
       this.recordError(entry.role, error instanceof Error ? error.message : String(error));

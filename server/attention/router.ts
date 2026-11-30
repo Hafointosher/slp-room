@@ -59,6 +59,7 @@ export interface RouteReportResult {
   readonly batchedCount: number;
   readonly recorded: readonly RoutedLogRecord[];
   readonly suppressed: readonly SuppressedRecord[];
+  readonly rejectedOffCatalog: number;
   readonly at: number;
 }
 
@@ -119,6 +120,12 @@ export type JournalEntry =
       readonly fingerprint: string;
       readonly trigger: string;
       readonly class: AttentionItem["class"];
+    }
+  | {
+      readonly kind: "off-catalog-rejected";
+      readonly at: number;
+      readonly trigger: string;
+      readonly class: AttentionItem["class"];
     };
 
 export type IngestResult =
@@ -134,6 +141,12 @@ export interface AttentionRouterOptions {
   readonly batchWindowMs?: number;
   readonly filter?: FingerprintFilter;
   readonly journalCapacity?: number;
+  // R2/WS5-01a: when a trigger catalog is injected, items whose trigger is
+  // outside it are rejected at the routing boundary - raw doorbells and
+  // invented triggers never route as validated attention. A router built
+  // without a catalog has nothing to check membership against, so the
+  // policy is the embedding system's explicit choice, never silent default.
+  readonly triggerCatalog?: readonly { readonly trigger: string }[];
 }
 
 interface PendingReportEntry {
@@ -155,6 +168,7 @@ export class AttentionRouter {
   private batch: PendingReportEntry[] = [];
   private batchStartedAt: number | null = null;
   private readonly journalEntries: JournalEntry[] = [];
+  private readonly triggerCatalog: readonly { readonly trigger: string }[] | undefined;
 
   constructor(options: AttentionRouterOptions) {
     if (typeof options?.clock !== "function") {
@@ -172,6 +186,7 @@ export class AttentionRouter {
       );
     }
     this.filter = options.filter ?? new FingerprintFilter({ clock: this.clock });
+    this.triggerCatalog = options.triggerCatalog;
     this.journalCapacity = options.journalCapacity ?? DEFAULT_JOURNAL_CAPACITY;
     if (!Number.isInteger(this.journalCapacity) || this.journalCapacity < 1) {
       throw new TypeError("journalCapacity must be a positive integer");
@@ -190,7 +205,16 @@ export class AttentionRouter {
     const recorded: RoutedLogRecord[] = [];
     const suppressed: SuppressedRecord[] = [];
     let batchedCount = 0;
+    let rejectedOffCatalog = 0;
     for (const item of output.attention) {
+      // R2/WS5-01a: the routing boundary rejects trigger names outside the
+      // catalog before classification - a raw doorbell or invented trigger
+      // never reaches the Supervisor or the batch as validated attention.
+      if (this.triggerCatalog !== undefined && !this.triggerCatalog.some((entry) => entry.trigger === item.trigger)) {
+        rejectedOffCatalog += 1;
+        this.journalPush({ kind: "off-catalog-rejected", at: now, trigger: item.trigger.slice(0, 120), class: item.class });
+        continue;
+      }
       const fingerprint = fingerprintAttentionItem(item);
       if (this.filter.mark(fingerprint).duplicate) {
         suppressed.push({ disposition: "suppressed-duplicate", item, fingerprint, at: now });
@@ -227,7 +251,7 @@ export class AttentionRouter {
         this.journalPush({ kind: "log-attention", at: now, item, fingerprint });
       }
     }
-    return { urgent, batchedCount, recorded, suppressed, at: now };
+    return { urgent, batchedCount, recorded, suppressed, rejectedOffCatalog, at: now };
   }
 
   /**

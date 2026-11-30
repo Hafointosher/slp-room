@@ -45,7 +45,7 @@ function watcherReport(items: Array<Record<string, unknown>>): string {
 // explicit null; no routing assertion is weakened or removed.
 const urgentItem = {
   class: "urgent",
-  trigger: "agent.turn.failed",
+  trigger: "destructive",
   summary: "peer-1 turn failed with a type error",
   agents: ["peer-1"],
   refs: ["activity:peer-1:turn-7"],
@@ -54,7 +54,7 @@ const urgentItem = {
 
 const reportItem = {
   class: "report",
-  trigger: "desk.blocker",
+  trigger: "dependency-request",
   summary: "peer-1 raised a blocker on schema decision",
   agents: ["peer-1"],
   refs: ["activity:peer-1:turn-7"],
@@ -150,7 +150,7 @@ test("urgent watcher items dispatch to both supervisor and human inbox with exac
   assert.equal(payload.items[0]?.verified, true);
   assert.equal(payload.items[0]?.mode, "watcher-verified");
   assert.equal(payload.items[0]?.item.class, "urgent");
-  assert.equal(payload.items[0]?.item.trigger, "agent.turn.failed");
+  assert.equal(payload.items[0]?.item.trigger, "destructive");
   assert.deepEqual(payload.items[0]?.recipients, ["supervisor", "human-inbox"]);
   const inboxPayload = extractJson(inbox.posts[0]?.text ?? "") as { kind: string };
   assert.equal(inboxPayload.kind, "urgent-attention");
@@ -682,14 +682,17 @@ test("WS4-01: digest permission counts are scalar-only, deterministically ordere
     permissionNotes: ["peer-1 refresh failed: connection reset"],
   } as never);
   assert.equal(digest.status, "ok");
+  // WS5-01a in-place update justification: entries gain the additive scalar
+  // oldestSince field (permission-wait age, R5) - a string-or-null timestamp,
+  // never text or payload, so the pin's scalar-only intent is unchanged.
   assert.deepEqual(digest.pendingPermissions, [
-    { seat: "lead", agentId: "agent-lead-1", count: 3 },
-    { seat: "peer-1", agentId: "agent-peer-1", count: null },
-    { seat: "watcher", agentId: "agent-watcher-1", count: 0 },
+    { seat: "lead", agentId: "agent-lead-1", count: 3, oldestSince: null },
+    { seat: "peer-1", agentId: "agent-peer-1", count: null, oldestSince: null },
+    { seat: "watcher", agentId: "agent-watcher-1", count: 0, oldestSince: null },
   ], "counts sorted by seat, scalar only, null is never rewritten to zero");
   assert.equal(digest.notes.some((note) => note.includes("peer-1 refresh failed")), true, "probe failure notes survive");
   for (const entry of digest.pendingPermissions) {
-    assert.deepEqual(Object.keys(entry).sort(), ["agentId", "count", "seat"], "permission entries carry no text or payload fields");
+    assert.deepEqual(Object.keys(entry).sort(), ["agentId", "count", "oldestSince", "seat"], "permission entries carry no text or payload fields");
   }
 });
 
