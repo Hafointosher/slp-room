@@ -169,6 +169,8 @@ test("required SLP desk tools are present with valid snake_case names and strict
       "slp_incident_record",
       "slp_incident_transition",
       "slp_capability_gap_record",
+      "slp_human_needed_declare",
+      "slp_dependency_declare",
       "slp_probe_echo",
     ],
   );

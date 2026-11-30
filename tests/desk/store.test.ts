@@ -812,3 +812,74 @@ test("integration-attempt future-dating is refused before append; equality, orde
   assert.equal(reconstructed.finishedAt, pastLater);
   assert.equal(reconstructed.provenance, "reconstructed-historical");
 });
+
+// ---------------------------------------------------------------------------
+// WS5-01b declaration pins (spec item 3/e): structured declaration mutations.
+// ---------------------------------------------------------------------------
+
+test("human-needed and dependency declarations persist through the event log with exact shape", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+
+  const assignment = await store.createAssignment(leadActor, assignmentInput());
+
+  const humanNeeded = await store.declareHumanNeeded(leadActor, {
+    summary: "the integration order needs a Human decision between options A and B",
+    evidenceRefs: [evidence("activity")],
+  });
+  assert.equal(humanNeeded.declaredBy, leadActor.id);
+  assert.equal(typeof humanNeeded.createdAt, "string");
+
+  const dependency = await store.declareDependency(peerActor, {
+    summary: "the merge depends on the schema decision landing first",
+    evidenceRefs: [],
+    dependencyAssignmentId: assignment.id,
+  });
+  assert.equal(dependency.dependencyAssignmentId, assignment.id);
+  assert.equal(dependency.declaredBy, peerActor.id);
+
+  const events = await readJsonLines(join(deskDir, "events.jsonl"));
+  const humanEvent = events.find((event) => event.type === "human_needed_declared") as { payload: { declaration: { summary: string } } };
+  assert.notEqual(humanEvent, undefined, "the declaration is a hash-chained desk event");
+  assert.equal(humanEvent.payload.declaration.summary, "the integration order needs a Human decision between options A and B");
+  const depEvent = events.find((event) => event.type === "dependency_declared");
+  assert.notEqual(depEvent, undefined, "the dependency declaration is a hash-chained desk event");
+});
+
+test("declaration authority: supervisor is a typed refusal, lead and peer both declare", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+
+  await assertDeskRejection(
+    store.declareHumanNeeded(supervisorActor, { summary: "the watcher must never declare", evidenceRefs: [] }),
+    DeskErrorCodes.AUTHORITY_LEAD_REQUIRED,
+  );
+  await assertDeskRejection(
+    store.declareDependency(supervisorActor, { summary: "x", evidenceRefs: [], dependencyAssignmentId: null }),
+    DeskErrorCodes.AUTHORITY_LEAD_REQUIRED,
+  );
+
+  const asLead = await store.declareHumanNeeded(leadActor, { summary: "lead judgment", evidenceRefs: [] });
+  const asPeer = await store.declareHumanNeeded(peerActor, { summary: "peer judgment", evidenceRefs: [] });
+  assert.notEqual(asLead.id, asPeer.id, "both authorities declare independently");
+});
+
+test("dependency declaration requires an existing dependency assignment; strict input rejects extras", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+
+  await assertDeskRejection(
+    store.declareDependency(leadActor, { summary: "dangling reference", evidenceRefs: [], dependencyAssignmentId: "assignment-does-not-exist" }),
+    DeskErrorCodes.ASSIGNMENT_NOT_FOUND,
+  );
+  await assertDeskRejection(
+    store.declareHumanNeeded(leadActor, { summary: "extra keys", evidenceRefs: [], authority: "lead" } as never),
+    DeskErrorCodes.SCHEMA_VALIDATION_FAILED,
+  );
+
+  const nullable = await store.declareDependency(leadActor, { summary: "no specific target", evidenceRefs: [], dependencyAssignmentId: null });
+  assert.equal(nullable.dependencyAssignmentId, null, "null is an honest open reference");
+});

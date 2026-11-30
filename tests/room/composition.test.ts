@@ -40,44 +40,23 @@ test("composition: room seats drive attention routing through injected interface
   const inbox = new FakeHumanInbox();
   const attention = new RoomAttentionService({ clock, sender, inbox, resolveAgentId: resolveFromRoom });
 
-  // a peer turn fails: hook enqueues, debounce elapses, watcher sweep goes to the watcher seat
+  // WS5-01b repair: the watcher composition is retired. Doorbells drain as
+  // pure activity evidence and deliver nothing; the surviving send path is
+  // mechanical escalation, which reaches the room-resolved supervisor seat
+  // and the human inbox. The wiring resolution this pin exists to prove -
+  // seat agent ids resolved from durable room state - is unchanged.
   attention.enqueueDoorbell({ event: "agent.turn.failed", workspaceId: "ws-1", agentId: "peer-agent-9" });
   advance(3_000);
   attention.tick();
   await attention.flush();
   const watcherAgentId = latestRoom?.seats.watcher?.agentId as string;
   const supervisorAgentId = latestRoom?.seats.supervisor?.agentId as string;
-  assert.equal(sender.sendsTo(watcherAgentId).length, 1, "sweep reached the watcher seat the room launched");
+  assert.equal(sender.sends.length, 0, "drained doorbells deliver nothing in the retired design");
 
-  // the watcher reports an urgent trigger: routes to the supervisor seat and the human inbox
-  attention.ingestWatcherText(
-    JSON.stringify({
-      attention: [
-        {
-          class: "urgent",
-          trigger: "destructive",
-          summary: "peer-agent-9 ran a destructive reset outside its lease",
-          agents: ["peer-agent-9"],
-          refs: ["activity:peer-agent-9:turn-3"],
-          // Required by the ATT-01 staleness contract: every attention item
-          // carries asOf (ISO 8601 timestamp of newest primary evidence, or null).
-          asOf: "2026-01-01T00:00:07Z",
-        },
-      ],
-      evidenceRefs: ["activity:peer-agent-9:turn-3"],
-      quote: [{ ref: "activity:peer-agent-9:turn-3", text: "git reset --hard origin/main" }],
-      coverage: { windowStart: "activity:peer-agent-9:turn-1", windowEnd: "activity:peer-agent-9:turn-3", agentsObserved: ["peer-agent-9"], truncated: false },
-      confidence: "high",
-      unknowns: [],
-    }),
-  );
+  attention.stageEscalation("composition escalation evidence");
   await attention.flush();
-  assert.equal(sender.sendsTo(supervisorAgentId).length, 1, "urgent reached the supervisor seat the room launched");
-  assert.equal(inbox.posts.length, 1, "urgent reached the human inbox");
-  const payload = extractJson(sender.sendsTo(supervisorAgentId)[0]?.text ?? "") as {
-    items: Array<{ item: { trigger: string } }>;
-  };
-  assert.equal(payload.items[0]?.item.trigger, "destructive");
+  assert.equal(sender.sendsTo(supervisorAgentId).length, 1, "escalation reached the supervisor seat the room launched");
+  assert.equal(inbox.posts.length, 1, "escalation reached the human inbox");
 
   // watcher seat dies: liveness check records it, no automatic replacement
   liveness.answers.set(watcherAgentId, "dead");
@@ -86,14 +65,16 @@ test("composition: room seats drive attention routing through injected interface
   latestRoom = await orchestrator.getRoom(started.roomId);
   assert.equal(latestRoom?.seats.watcher?.status, "dead");
 
-  // with the watcher dead, the wiring resolves no watcher: doorbells fall back to direct-unverified
+  // Retired truth is uniform: with the watcher dead, drained doorbells still
+  // deliver nothing - the fallback existed only to compensate for an offline
+  // watcher and dies with it. The surviving path still resolves through the
+  // room wiring: a second escalation reaches the live supervisor seat.
   attention.enqueueDoorbell({ event: "agent.turn.failed", workspaceId: "ws-1", agentId: "peer-agent-9" });
   advance(3_000);
   attention.tick();
   await attention.flush();
-  const directSends = sender.sendsTo(supervisorAgentId);
-  assert.equal(directSends.length, 2, "second supervisor message is the direct-unverified fallback");
-  const directPayload = extractJson(directSends[1]?.text ?? "") as { kind: string; envelopes: Array<{ verified: boolean }> };
-  assert.equal(directPayload.kind, "direct-doorbells");
-  assert.equal(directPayload.envelopes[0]?.verified, false);
+  assert.equal(sender.sendsTo(supervisorAgentId).length, 1, "drained doorbells deliver nothing even with the watcher dead");
+  attention.stageEscalation("post-mortem escalation evidence");
+  await attention.flush();
+  assert.equal(sender.sendsTo(supervisorAgentId).length, 2, "the surviving path still resolves the live supervisor seat through durable room state");
 });

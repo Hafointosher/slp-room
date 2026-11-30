@@ -14,7 +14,9 @@ import {
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { makeMsClock } from "./test-helpers.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { PluginAttentionRuntime } from "../../server/plugin/attention-runtime.ts";
+import { RoomAttentionService } from "../../server/room/attention-service.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { FakeHumanInbox, FakePromptSender } from "../room/test-helpers.ts";
 
 const noopTool = defineAgentTool({
   name: "slp_probe_echo",
@@ -162,22 +164,29 @@ test("turn and permission hooks normalize only SLP room events into doorbell inp
   assert.match(after?.detail ?? "", /deny/);
 });
 
-test("normalized hook doorbells enter the attention collector and drain as explicitly unverified direct signals", () => {
+// WS5-01b migration: this pin tested the direct-unverified dispatch path,
+// which is retired watcher-compensation machinery. Its survivor truth: hook
+// doorbells still enter the collector as activity evidence, and in the
+// retired design they are never delivered to anyone.
+test("normalized hook doorbells enter the collector as evidence and are never delivered", async () => {
   const { clock, advance } = makeMsClock();
-  const attention = new PluginAttentionRuntime({ clock, autoStart: false });
+  const sender = new FakePromptSender();
+  const inbox = new FakeHumanInbox();
+  const attention = new RoomAttentionService({
+    clock,
+    sender,
+    inbox,
+    resolveAgentId: () => "supervisor-1",
+  });
   const input = turnAfterDoorbellInput({ agent: hookAgent(), turnId: "turn-1", outcome: { kind: "completed" } });
   assert.notEqual(input, null);
 
-  attention.enqueue(input!);
+  attention.enqueueDoorbell(input!);
   attention.tick();
-  assert.equal(attention.snapshot().directDispatches.length, 0, "debounce has not elapsed");
-
   advance(2_100);
   attention.tick();
-  const snapshot = attention.snapshot();
-  assert.equal(snapshot.directDispatches.length, 1);
-  assert.equal(snapshot.directDispatches[0]?.verified, false);
-  assert.equal(snapshot.directDispatches[0]?.mode, "direct-unverified");
-  assert.match(snapshot.directDispatches[0]?.verificationMark ?? "", /UNVERIFIED/);
-  attention.close();
+  await attention.flush();
+  assert.equal(sender.sends.length, 0, "no delivery: doorbells are pure activity evidence in the retired design");
+  assert.equal(inbox.posts.length, 0);
+  assert.equal(attention.pendingDoorbellCount(), 0, "drained as consumed evidence");
 });

@@ -351,3 +351,62 @@ test("WS5-01a: corrupt escalation ledger refuses mutation rather than inventing 
   const after = await readFile(join(deskDir, "escalations.json"), "utf8");
   assert.equal(after, "{ not valid json!!!", "corrupt ledger is never overwritten with invented-empty state");
 });
+
+// ---------------------------------------------------------------------------
+// WS5-01b: declaration escalation integration. Human-needed and dependency
+// declarations are desk truth routed mechanically - verbatim summaries,
+// zero inference - through the surviving escalation machinery.
+// ---------------------------------------------------------------------------
+
+test("declarations escalate mechanically: verbatim summary, zero inference, exactly once", async (t) => {
+  const { cwd, bridge, paseo, advance, deskRuntime } = await setup(t);
+  const store = await deskRuntime.open(cwd);
+  const lead = { id: "lead-1", role: "lead" as const };
+  const assignment = await store.createAssignment(lead, {
+    title: "declaration seed",
+    goal: "seed declaration events",
+    acceptance: ["visible"],
+    scope: { paths: ["src/**"] },
+    owner: { agentId: "peer-1", role: "peer" },
+    dependencies: [],
+  });
+  const summary = "the integration order needs a Human decision between option A and option B";
+  await store.declareHumanNeeded(lead, { summary, evidenceRefs: [] });
+  const depSummary = "the merge depends on assignment schema-fix landing first";
+  const peer = { id: "peer-1", role: "peer" as const };
+  await store.declareDependency(peer, { summary: depSummary, evidenceRefs: [], dependencyAssignmentId: assignment.id });
+
+  await bridge.pump(paseo as never);
+  advance(3_000);
+  await bridge.pump(paseo as never);
+
+  const texts = escalationSends(paseo).map((s) => s.text);
+  assert.equal(texts.length >= 1, true, "declarations escalated");
+  // The formatter batches anomalies into one message; both summaries must
+  // ride it verbatim, each labeled with its mechanical kind.
+  const combined = texts.join("\n");
+  assert.equal(combined.includes(summary), true, "the human-needed summary is carried verbatim, never restated");
+  assert.equal(combined.includes(depSummary), true, "the dependency summary is carried verbatim, never restated");
+  assert.match(combined, /dependency-declared/, "the escalation names its mechanical kind");
+  assert.match(combined, /human-needed-declared/, "the escalation names its mechanical kind");
+
+  // Exactly-once across repeated pumps inside the repeat window.
+  for (let i = 0; i < 3; i += 1) {
+    advance(5_000);
+    await bridge.pump(paseo as never);
+  }
+  const after = escalationSends(paseo).filter((s) => s.text.includes(summary));
+  assert.equal(after.length, 1, "the human-needed declaration escalates exactly once inside the window");
+});
+
+test("declarations reach the human inbox file as well as the supervisor", async (t) => {
+  const { cwd, bridge, paseo, deskRuntime } = await setup(t);
+  const store = await deskRuntime.open(cwd);
+  const lead = { id: "lead-1", role: "lead" as const };
+  const summary = "a human decision is needed on the rollout window";
+  await store.declareHumanNeeded(lead, { summary, evidenceRefs: [] });
+  await bridge.pump(paseo as never);
+  const inboxPath = join(deskRuntime.deskDirFor(cwd), "attention-inbox.jsonl");
+  const inboxText = await readFile(inboxPath, "utf8");
+  assert.equal(inboxText.includes(summary), true, "the declaration summary reaches the human inbox verbatim");
+});

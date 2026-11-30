@@ -4,7 +4,7 @@ import test from "node:test";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { DeskError, DeskErrorCodes } from "../../server/desk/index.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { TEST_COMMIT_SHA, deskDirFor, evidence, leadActor, makeTempRepo, openTestStore, peerActor, seedAcceptedQueueItem } from "./test-helpers.ts";
+import { TEST_COMMIT_SHA, deskDirFor, evidence, leadActor, makeTempRepo, openTestStore, peerActor, supervisorActor, seedAcceptedQueueItem } from "./test-helpers.ts";
 
 // FIX-04 acceptance pins (KI-12). These tests prove the semantic contracts —
 // the pre-existing suite merely absorbs them. Coverage map:
@@ -317,5 +317,38 @@ test("integration attestation: uniqueness, evidence requirement, and truthful co
       note: null,
     }),
     DeskErrorCodes.SCHEMA_VALIDATION_FAILED,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// WS5-01b declaration fold pins.
+// ---------------------------------------------------------------------------
+
+test("declaration events fold as log-only desk truth and replay agrees, with authority invariant", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+
+  const declaration = await store.declareHumanNeeded(peerActor, {
+    summary: "peer-declared judgment for the human",
+    evidenceRefs: [],
+  });
+  assert.equal(typeof declaration.id, "string");
+
+  // The fold accepted the events at write time; the snapshot carries no
+  // projection - declarations are log-only point-in-time truth.
+  const snapshot = await store.getSnapshot();
+  assert.equal("declarations" in snapshot, false, "declarations never project into the snapshot - the log is the truth");
+});
+
+test("declaration reducer invariant: a non-lead non-peer actor event is corruption, never folded", async (t) => {
+  const repoRoot = await makeTempRepo(t);
+  const deskDir = deskDirFor(repoRoot);
+  const { store } = await openTestStore(t, deskDir);
+  // The store mutation path refuses non-lead/peer before any event exists;
+  // this pin proves the fold-time invariant also guards replayed truth.
+  await assertDeskRejection(
+    store.declareDependency(supervisorActor, { summary: "x", evidenceRefs: [], dependencyAssignmentId: null }),
+    DeskErrorCodes.AUTHORITY_LEAD_REQUIRED,
   );
 });

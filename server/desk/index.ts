@@ -1,5 +1,5 @@
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-export { assertCanEnqueueIntegration, assertCanMutateAssignment, assertCanRecordVerdict, assertCanRegisterCandidate, assertCanSubmitHandoff, assertCanSubmitReview } from "./authority.ts";
+export { assertCanDeclare, assertCanEnqueueIntegration, assertCanMutateAssignment, assertCanRecordVerdict, assertCanRegisterCandidate, assertCanSubmitHandoff, assertCanSubmitReview } from "./authority.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 export { canonicalSha256, stableStringify } from "./canonical.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.

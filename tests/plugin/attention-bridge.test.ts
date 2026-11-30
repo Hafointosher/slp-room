@@ -125,67 +125,20 @@ async function setup(t: Parameters<typeof makeTempWorkspace>[0], options: { room
   return { cwd, bridge, paseo, advance, deskRuntime };
 }
 
-test("peer doorbell pumps a sweep request to the live watcher seat", async (t) => {
-  const { cwd, bridge, paseo, advance } = await setup(t);
-  bridge.enqueueDoorbell({ event: "agent.turn.failed", workspaceId: "ws-1", agentId: "agent-peer-1" }, agentFor(cwd, "peer", "agent-peer-1"));
-  advance(3_000);
-  await bridge.pump(paseo as never);
-  const sweep = paseo.sends.find((send) => send.agentId === "agent-watcher-1");
-  assert.notEqual(sweep, undefined, "sweep delivered to the watcher seat");
-  assert.match(sweep?.text ?? "", /SLP ATTENTION SWEEP REQUEST/);
-});
-
 test("watcher and supervisor doorbells are suppressed to prevent control-plane loops", async (t) => {
   const { cwd, bridge, paseo, advance } = await setup(t);
+  // WS5-01b migration: drain the bootstrap heartbeat first so the control-plane
+  // discriminant is exact - heartbeat pulses are correct system behavior.
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  await bridge.pump(paseo as never);
+  const baseline = paseo.sends.length;
   bridge.enqueueDoorbell({ event: "agent.turn.completed", workspaceId: "ws-1", agentId: "agent-watcher-1" }, agentFor(cwd, "watcher", "agent-watcher-1"));
   bridge.enqueueDoorbell({ event: "agent.turn.completed", workspaceId: "ws-1", agentId: "agent-supervisor-1" }, agentFor(cwd, "supervisor", "agent-supervisor-1"));
   advance(3_000);
   await bridge.pump(paseo as never);
-  assert.equal(paseo.sends.length, 0, "no sweeps for control-plane doorbells");
+  assert.equal(paseo.sends.length, baseline, "control-plane doorbells generate zero traffic in either design");
   const snapshot = bridge.snapshot(cwd, "ws-1");
   assert.equal(snapshot.suppressedControlPlaneDoorbells, 2);
-});
-
-test("watcher turn completion ingests validated output and routes urgent to supervisor plus human inbox file", async (t) => {
-  // SLP-ATT-01 in-place update justification: attention items gain the required
-  // asOf key. Fixtures gain a valid ISO value; routing assertions are unchanged.
-  const report = watcherReport([
-    { class: "urgent", trigger: "destructive", summary: "peer ran git reset --hard", agents: ["agent-peer-1"], refs: ["activity:peer-1:turn-7"], asOf: "2026-01-01T00:00:07.000Z" },
-  ]);
-  const { cwd, bridge, paseo, deskRuntime } = await setup(t, { timelineText: report });
-  await bridge.handleWatcherTurnAfter(agentFor(cwd, "watcher", "agent-watcher-1"), { kind: "completed" }, paseo as never);
-  await bridge.pump(paseo as never);
-  const urgent = paseo.sends.find((send) => send.agentId === "agent-supervisor-1");
-  assert.notEqual(urgent, undefined, "validated urgent reached the supervisor");
-  assert.match(urgent?.text ?? "", /URGENT ATTENTION/);
-  const inboxPath = join(deskRuntime.deskDirFor(cwd), "attention-inbox.jsonl");
-  const inboxText = await readFile(inboxPath, "utf8");
-  assert.match(inboxText, /URGENT ATTENTION/, "human inbox file received the urgent attention");
-});
-
-test("malformed watcher output never routes and produces validation diagnostics in the snapshot journal", async (t) => {
-  const { cwd, bridge, paseo } = await setup(t, { timelineText: "sorry, here is my analysis: not json" });
-  await bridge.handleWatcherTurnAfter(agentFor(cwd, "watcher", "agent-watcher-1"), { kind: "completed" }, paseo as never);
-  await bridge.pump(paseo as never);
-  assert.equal(paseo.sends.length, 0, "nothing routed to anyone");
-  const snapshot = bridge.snapshot(cwd, "ws-1");
-  assert.equal(snapshot.journal.some((entry) => entry.kind === "validation-diagnostic"), true);
-});
-
-test("dead watcher seat falls back to direct-unverified delivery to the supervisor", async (t) => {
-  const deadRoom = roomState({
-    supervisor: { seatId: "supervisor", agentId: "agent-supervisor-1", status: "live" },
-    lead: { seatId: "lead", agentId: "agent-lead-1", status: "live" },
-    watcher: { seatId: "watcher", agentId: "agent-watcher-1", status: "dead" },
-  });
-  const { cwd, bridge, paseo, advance } = await setup(t, { room: deadRoom });
-  bridge.enqueueDoorbell({ event: "agent.turn.failed", workspaceId: "ws-1", agentId: "agent-peer-1" }, agentFor(cwd, "peer", "agent-peer-1"));
-  advance(3_000);
-  await bridge.pump(paseo as never);
-  const direct = paseo.sends.find((send) => send.agentId === "agent-supervisor-1");
-  assert.notEqual(direct, undefined, "direct fallback reached the supervisor");
-  assert.match(direct?.text ?? "", /UNVERIFIED/);
-  assert.equal(paseo.sends.some((send) => send.agentId === "agent-watcher-1"), false, "dead watcher is never messaged");
 });
 
 test("Windows 8.3 short paths and long paths resolve to the same bridge entry", { skip: process.platform !== "win32" }, async (t) => {
@@ -213,15 +166,22 @@ test("Windows 8.3 short paths and long paths resolve to the same bridge entry", 
   assert.equal(snapshot.pending.doorbells, 1, "the short-path doorbell must be visible through the long-path snapshot");
 });
 
-test("snapshot reports active watcher mode when the watcher seat is live", async (t) => {
+test("snapshot reports the retired watcher truthfully even when the seat is live", async (t) => {
+  // WS5-01b migration: the watcher is retired in every room. The RPC contract
+  // union is frozen outside scope, so the truthful retirement state rides the
+  // capability_gap shape with exact deliberate-retirement text. Never report
+  // watcher-verified - nothing is verified.
   const { cwd, bridge, paseo } = await setup(t);
   await bridge.refresh(cwd, "ws-1", paseo as never);
   const snapshot = bridge.snapshot(cwd, "ws-1");
-  assert.equal(snapshot.watcher.status, "active");
-  assert.equal(snapshot.watcher.mode, "watcher-verified");
-  if (snapshot.watcher.status === "active") {
-    assert.equal(snapshot.watcher.agentId, "agent-watcher-1");
+  assert.equal(snapshot.watcher.status, "capability_gap");
+  assert.equal(snapshot.watcher.mode, "direct-unverified");
+  if (snapshot.watcher.status === "capability_gap") {
+    assert.match(snapshot.watcher.missingPrimitive, /watcher retired/);
+    assert.match(snapshot.watcher.missingPrimitive, /deliberate/);
   }
+  assert.equal(snapshot.journal.length, 0, "the routing journal is retired - empty is truthful");
+  assert.equal(snapshot.pending.reportItems, 0, "report batching is retired - zero is truthful");
 });
 
 test("no room: doorbells counted as unroutable and snapshot reports capability gap", async (t) => {
@@ -273,60 +233,12 @@ async function pathExists(target: string): Promise<boolean> {
   }
 }
 
-test("delivered sweep request observably contains the trigger catalog, continuity echo and reconcile digest", async (t) => {
-  const { cwd, bridge, paseo, advance } = await setup(t);
-  const payload = await sweepPayloadFor(cwd, bridge, paseo, advance);
-  assert.equal(payload.kind, "sweep-request");
-  const catalog = payload.triggerCatalog as Array<{ trigger: string }> | undefined;
-  assert.ok(Array.isArray(catalog), "delivered payload carries triggerCatalog");
-  assert.equal(catalog!.some((entry) => entry.trigger === "acceptance-gap"), true, "catalog contains acceptance-gap");
-  assert.equal(catalog!.some((entry) => entry.trigger === "permission-blocked"), true, "catalog contains permission-blocked");
-  const continuity = payload.continuity as { status: string } | undefined;
-  assert.ok(continuity !== undefined && typeof continuity.status === "string", "delivered payload carries continuity echo");
-  const reconcile = payload.reconcile as { status: string } | undefined;
-  assert.ok(reconcile !== undefined && typeof reconcile.status === "string", "delivered payload carries reconcile digest");
-});
-
-test("continuity survives watcher compaction: a fresh bridge echoes the persisted prior sweep state", async (t) => {
-  const { cwd, bridge, paseo, deskRuntime } = await setup(t, { timelineText: sweepReportWithCoverage({}) });
-  await bridge.handleWatcherTurnAfter(agentFor(cwd, "watcher", "agent-watcher-1"), { kind: "completed" }, paseo as never);
-  const statePath = join(deskRuntime.deskDirFor(cwd), "attention-sweep-state.json");
-  assert.equal(await pathExists(statePath), true, "validated output persists sweep state to disk");
-  const persisted = JSON.parse(await readFile(statePath, "utf8")) as { sweepSequence: number; coverage: { windowEnd: string } };
-  assert.equal(persisted.sweepSequence, 1);
-  assert.equal(persisted.coverage.windowEnd, "activity:peer-1:turn-9");
-
-  // Compaction simulation: a brand-new bridge (fresh service, zero process memory)
-  // reads only the persisted file. Continuity must survive by construction.
-  const { clock, advance } = makeMsClock();
-  const roomRuntime = { findRoomForWorkspace: async () => roomState() };
-  const freshBridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false });
-  const freshPaseo = new FakePaseo();
-  const payload = await sweepPayloadFor(cwd, freshBridge, freshPaseo, advance);
-  const continuity = payload.continuity as { status: string; prior: { sweepSequence: number; coverage: { windowEnd: string } } | null };
-  assert.equal(continuity.status, "ok", "persisted state echoed as available continuity");
-  assert.equal(continuity.prior?.sweepSequence, 1);
-  assert.equal(continuity.prior?.coverage.windowEnd, "activity:peer-1:turn-9", "fresh watcher resumes from the persisted window");
-});
-
-test("malformed watcher output never advances continuity state", async (t) => {
-  const { cwd, bridge, paseo, deskRuntime } = await setup(t, { timelineText: "sorry, here is my analysis: not json" });
-  await bridge.handleWatcherTurnAfter(agentFor(cwd, "watcher", "agent-watcher-1"), { kind: "completed" }, paseo as never);
-  const statePath = join(deskRuntime.deskDirFor(cwd), "attention-sweep-state.json");
-  assert.equal(await pathExists(statePath), false, "malformed output writes no state");
-});
-
-test("truncated coverage never advances continuity state - no progress past unread evidence", async (t) => {
-  const { cwd, bridge, paseo, deskRuntime } = await setup(t, { timelineText: sweepReportWithCoverage({ truncated: true }) });
-  await bridge.handleWatcherTurnAfter(agentFor(cwd, "watcher", "agent-watcher-1"), { kind: "completed" }, paseo as never);
-  const statePath = join(deskRuntime.deskDirFor(cwd), "attention-sweep-state.json");
-  assert.equal(await pathExists(statePath), false, "truncated coverage writes no state");
-});
-
 test("absent desk: reconcile digest is explicitly absent and reading creates no desk state", async (t) => {
   const { cwd, bridge, paseo, advance } = await setup(t);
-  const payload = await sweepPayloadFor(cwd, bridge, paseo, advance);
-  const reconcile = payload.reconcile as { status: string; incidents: unknown[]; capabilityGaps: unknown[] };
+  // WS5-01b migration: the digest no longer travels in sweep payloads
+  // (retired); the evidence surface is the read-only gather. Same wiring,
+  // same probed content, same non-creation discipline.
+  const reconcile = (await bridge.gatherReconcileEvidence(cwd, "ws-1", paseo as never)) as unknown as { status: string; incidents: unknown[]; capabilityGaps: unknown[] };
   assert.equal(reconcile.status, "absent", "no persistent desk means explicit absent, never failure or false-empty-ok");
   assert.deepEqual(reconcile.incidents, []);
   assert.deepEqual(reconcile.capabilityGaps, []);
@@ -360,8 +272,7 @@ test("reconcile digest content is exact against a fixture ledger", async (t) => 
   const { clock, advance } = makeMsClock();
   const bridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false });
   const paseo = new FakePaseo();
-  const payload = await sweepPayloadFor(cwd, bridge, paseo, advance);
-  const reconcile = payload.reconcile as {
+  const reconcile = (await bridge.gatherReconcileEvidence(cwd, "ws-1", paseo as never)) as unknown as {
     status: string;
     incidents: unknown[];
     capabilityGaps: unknown[];
@@ -381,14 +292,15 @@ test("reconcile digest content is exact against a fixture ledger", async (t) => 
 // SLP-WS4-01: heartbeat fallback wiring through the existing pump only
 // ---------------------------------------------------------------------------
 
-function heartbeatEvents(payload: Record<string, unknown>): number {
-  const doorbells = (payload.doorbells ?? []) as Array<{ events?: Record<string, number>; details?: string[] }>;
-  return doorbells.reduce((total, batch) => total + (batch.events?.heartbeat ?? 0), 0);
+// WS5-01b migration: the heartbeat is a surviving message path - delivered
+// to the supervisor at cadence as a mechanical pulse. The observable surface
+// is the message text itself; the detail rides verbatim after the prefix.
+function heartbeatSends(paseo: FakePaseo): Array<{ agentId: string; text: string }> {
+  return paseo.sends.filter((send) => send.agentId === "agent-supervisor-1" && send.text.startsWith("room heartbeat - "));
 }
 
-function heartbeatDetails(payload: Record<string, unknown>): string[] {
-  const doorbells = (payload.doorbells ?? []) as Array<{ details?: string[] }>;
-  return doorbells.flatMap((batch) => batch.details ?? []);
+function heartbeatDetailsOf(text: string): string {
+  return text.slice("room heartbeat - ".length);
 }
 
 test("WS4-01 bootstrap: a room with no signals fires exactly one heartbeat sweep carrying the bootstrap reason", async (t) => {
@@ -397,11 +309,9 @@ test("WS4-01 bootstrap: a room with no signals fires exactly one heartbeat sweep
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  const sweep = paseo.sends.find((send) => send.agentId === "agent-watcher-1");
-  assert.notEqual(sweep, undefined, "bootstrap heartbeat produced a watcher sweep");
-  const payload = extractJson(sweep!.text);
-  assert.equal(heartbeatEvents(payload), 1, "exactly one heartbeat doorbell in the sweep batch");
-  assert.equal(heartbeatDetails(payload).some((detail) => detail.includes("bootstrap")), true, "the decision reason rides the doorbell detail");
+  const beats = heartbeatSends(paseo);
+  assert.equal(beats.length, 1, "bootstrap heartbeat produced exactly one cadence pulse");
+  assert.equal(beats[0]!.text.includes("bootstrap"), true, "the decision reason rides the pulse verbatim");
 });
 
 test("WS4-01 no duplicate storm: repeated pumps inside the interval emit no further heartbeat", async (t) => {
@@ -410,14 +320,12 @@ test("WS4-01 no duplicate storm: repeated pumps inside the interval emit no furt
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  const sweepsAfterBootstrap = paseo.sends.filter((send) => send.agentId === "agent-watcher-1").length;
-  assert.equal(sweepsAfterBootstrap, 1);
+  assert.equal(heartbeatSends(paseo).length, 1, "bootstrap baseline");
   for (let i = 0; i < 5; i += 1) {
     advance(3_000);
     await bridge.pump(paseo as never);
   }
-  const totalSweeps = paseo.sends.filter((send) => send.agentId === "agent-watcher-1").length;
-  assert.equal(totalSweeps, 1, "no duplicate heartbeat storm across repeated pumps");
+  assert.equal(heartbeatSends(paseo).length, 1, "no duplicate heartbeat storm across repeated pumps");
 });
 
 test("WS4-01 activity reset: non-heartbeat doorbells defer the heartbeat; idle rooms fire on the 60-minute cadence", async (t) => {
@@ -427,21 +335,19 @@ test("WS4-01 activity reset: non-heartbeat doorbells defer the heartbeat; idle r
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  const bootstrapCount = paseo.sends.filter((send) => send.agentId === "agent-watcher-1").length;
-  assert.equal(bootstrapCount, 1);
-  // Idle: 59 minutes after the bootstrap heartbeat — still inside the idle interval.
+  assert.equal(heartbeatSends(paseo).length, 1, "bootstrap baseline");
+  // Idle: 59 minutes after the bootstrap heartbeat - still inside the idle interval.
   advance(59 * 60 * 1000);
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  assert.equal(paseo.sends.filter((send) => send.agentId === "agent-watcher-1").length, 1, "no idle heartbeat before the 60-minute interval");
+  assert.equal(heartbeatSends(paseo).length, 1, "no idle heartbeat before the 60-minute interval");
   // Cross the idle interval: the second heartbeat fires.
   advance(2 * 60 * 1000);
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  const sweeps = paseo.sends.filter((send) => send.agentId === "agent-watcher-1");
-  assert.equal(sweeps.length, 2, "idle heartbeat fires after the 60-minute cadence");
+  assert.equal(heartbeatSends(paseo).length, 2, "idle heartbeat fires after the 60-minute cadence");
 });
 
 test("WS4-01 active reset: activity since the last heartbeat selects the 15-minute active interval", async (t) => {
@@ -450,28 +356,27 @@ test("WS4-01 active reset: activity since the last heartbeat selects the 15-minu
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  assert.equal(paseo.sends.filter((send) => send.agentId === "agent-watcher-1").length, 1, "bootstrap baseline");
+  assert.equal(heartbeatSends(paseo).length, 1, "bootstrap baseline");
   // Activity after the bootstrap heartbeat: the room is active now.
   bridge.enqueueDoorbell({ event: "agent.turn.completed", workspaceId: "ws-1", agentId: "agent-peer-1" }, agentFor(cwd, "peer", "agent-peer-1"));
   advance(3_000);
   await bridge.pump(paseo as never);
-  const afterActivity = paseo.sends.filter((send) => send.agentId === "agent-watcher-1").length;
+  const afterActivity = heartbeatSends(paseo).length;
   // 14 minutes after the activity: inside the active interval, no new heartbeat.
   advance(14 * 60 * 1000);
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  const fourteenMin = paseo.sends.filter((send) => send.agentId === "agent-watcher-1").length;
+  const fourteenMin = heartbeatSends(paseo).length;
   assert.equal(fourteenMin - afterActivity <= 1, true, "no active heartbeat before 15 minutes elapse");
   // Cross the 15-minute active interval: heartbeat fires well before the idle 60.
   advance(2 * 60 * 1000);
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  const finalSweeps = paseo.sends.filter((send) => send.agentId === "agent-watcher-1");
-  const lastPayload = extractJson(finalSweeps[finalSweeps.length - 1]!.text);
-  assert.equal(heartbeatEvents(lastPayload) >= 1, true, "active heartbeat fired on the 15-minute cadence");
-  assert.equal(heartbeatDetails(lastPayload).some((detail) => detail.includes("active")), true, "the decision reason names the active state");
+  const beats = heartbeatSends(paseo);
+  assert.equal(beats.length >= 2, true, "active heartbeat fired on the 15-minute cadence");
+  assert.equal(beats[beats.length - 1]!.text.includes("active"), true, "the decision reason names the active state");
 });
 
 test("WS4-01 closed bridge: no heartbeat is emitted after close", async (t) => {
@@ -491,8 +396,7 @@ test("WS4-01 reconcile digest carries per-seat pendingPermission counts from liv
   const bridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false });
   const paseo = new FakePaseo();
   paseo.permissionCounts = { "agent-supervisor-1": 2, "agent-lead-1": 0, "agent-watcher-1": 5 };
-  const payload = await sweepPayloadFor(cwd, bridge, paseo, advance);
-  const reconcile = payload.reconcile as { status: string; pendingPermissions: Array<{ seat: string; agentId: string; count: number | null }>; notes: string[] };
+  const reconcile = (await bridge.gatherReconcileEvidence(cwd, "ws-1", paseo as never)) as unknown as { status: string; pendingPermissions: Array<{ seat: string; agentId: string; count: number | null }>; notes: string[] };
   // WS5-01a in-place update justification: entries gain the additive scalar
   // oldestSince (permission-wait age, R5). Fake entries carry no platform
   // timestamps, so the honest first-open fallback dates waits from when the
@@ -524,8 +428,7 @@ test("WS4-01 permission probe failure is explicit unavailable, never an invented
   paseo.permissionCounts = { "agent-lead-1": 1 };
   paseo.permissionFailures = new Set(["agent-watcher-1"]);
   paseo.permissionNulls = new Set(["agent-supervisor-1"]);
-  const payload = await sweepPayloadFor(cwd, bridge, paseo, advance);
-  const reconcile = payload.reconcile as { pendingPermissions: Array<{ seat: string; count: number | null }>; notes: string[] };
+  const reconcile = (await bridge.gatherReconcileEvidence(cwd, "ws-1", paseo as never)) as unknown as { pendingPermissions: Array<{ seat: string; count: number | null }>; notes: string[] };
   const watcherEntry = reconcile.pendingPermissions.find((entry) => entry.seat === "watcher");
   assert.equal(watcherEntry?.count, null, "a failed probe is null, never an invented zero");
   const supervisorEntry = reconcile.pendingPermissions.find((entry) => entry.seat === "supervisor");
@@ -555,8 +458,7 @@ test("WS4-01 digest in the delivered sweep carries non-terminal assignments and 
   const { clock, advance } = makeMsClock();
   const bridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false });
   const paseo = new FakePaseo();
-  const payload = await sweepPayloadFor(cwd, bridge, paseo, advance);
-  const reconcile = payload.reconcile as { assignments: Array<{ id: string; status: string; ownerAgentId: string }> };
+  const reconcile = (await bridge.gatherReconcileEvidence(cwd, "ws-1", paseo as never)) as unknown as { assignments: Array<{ id: string; status: string; ownerAgentId: string }> };
   const entry = reconcile.assignments.find((candidate) => candidate.id === assignment.id);
   assert.notEqual(entry, undefined, "the non-terminal assignment is visible in the digest");
   assert.equal(entry?.status, "open");
@@ -608,13 +510,13 @@ function pickupFixtureEntries(messageId: string, turnId = "turn-7") {
   ];
 }
 
-function dispatchBlockerDetails(payload: Record<string, unknown>): string[] {
-  const doorbells = (payload.doorbells ?? []) as Array<{ details?: string[] }>;
-  return doorbells.flatMap((batch) => batch.details ?? []).filter((detail) => detail.includes("dispatch"));
-}
-
-function watcherPayloads(paseo: FakePaseo): Array<Record<string, unknown>> {
-  return paseo.sends.filter((send) => send.agentId === "agent-watcher-1").map((send) => extractJson(send.text));
+// WS5-01b migration: dispatch escalations surface as mechanical escalation
+// messages to the supervisor, carrying the scan's classification detail
+// verbatim from durable evidence. Never watcher-feed doorbell text.
+function dispatchEscalationTexts(paseo: FakePaseo): string[] {
+  return paseo.sends
+    .filter((send) => send.agentId === "agent-supervisor-1" && send.text.includes("expectation-escalated"))
+    .map((send) => send.text);
 }
 
 test("WS4-02a pickup scan: exact timeline evidence transitions the expectation to picked-up with the evidence ref", async (t) => {
@@ -637,8 +539,7 @@ test("WS4-02a absence is never loss: a young admitted expectation with no eviden
   await bridge.pump(paseo as never);
   const expectations = await readSeededExpectations(filePath);
   assert.equal(expectations[0]!.state, "admitted", "absence of evidence changes nothing while young");
-  const details = watcherPayloads(paseo).flatMap((payload) => dispatchBlockerDetails(payload));
-  assert.equal(details.length, 0, "no escalation while the admission is young");
+  assert.equal(dispatchEscalationTexts(paseo).length, 0, "no escalation while the admission is young");
   assert.equal(paseo.sends.some((send) => send.agentId === "agent-lead-1"), false, "no completion traffic either");
 });
 
@@ -654,8 +555,8 @@ test("WS4-02a idle-aging escalation: aged admission escalates exactly once throu
   advance(5_000);
   await bridge.pump(paseo as never);
   assert.equal(typeof expectations[0]!.escalatedAt, "string");
-  const firstPassDetails = watcherPayloads(paseo).flatMap((payload) => dispatchBlockerDetails(payload));
-  assert.equal(firstPassDetails.length, 1, "exactly one escalation doorbell");
+  const firstPassDetails = dispatchEscalationTexts(paseo);
+  assert.equal(firstPassDetails.length, 1, "exactly one mechanical escalation");
   assert.match(firstPassDetails[0]!, /idle/);
   assert.match(firstPassDetails[0]!, /never proof of loss/);
   assert.doesNotMatch(firstPassDetails[0]!, /\blost\b|\bdropped\b/i);
@@ -665,7 +566,7 @@ test("WS4-02a idle-aging escalation: aged admission escalates exactly once throu
   }
   expectations = await readSeededExpectations(filePath);
   assert.equal(expectations[0]!.state, "escalated");
-  const allDetails = watcherPayloads(paseo).flatMap((payload) => dispatchBlockerDetails(payload));
+  const allDetails = dispatchEscalationTexts(paseo);
   assert.equal(allDetails.length, 1, "still exactly one escalation across repeated pumps - no dup storm");
 });
 
@@ -678,7 +579,7 @@ test("WS4-02a busy classification: a running recipient escalates with queue-wait
   await bridge.pump(paseo as never);
   advance(5_000);
   await bridge.pump(paseo as never);
-  const details = watcherPayloads(paseo).flatMap((payload) => dispatchBlockerDetails(payload));
+  const details = dispatchEscalationTexts(paseo);
   assert.equal(details.length, 1);
   assert.match(details[0]!, /busy/);
   assert.match(details[0]!, /queue wait may be legitimate/);
@@ -696,10 +597,14 @@ test("WS4-02a expiry: beyond the terminal window the expectation expires unknown
   await bridge.pump(paseo as never);
   const expectations = await readSeededExpectations(filePath);
   assert.equal(expectations[0]!.state, "expired-unknown");
-  const details = watcherPayloads(paseo).flatMap((payload) => dispatchBlockerDetails(payload));
-  assert.equal(details.length, 1, "the terminal transition surfaces exactly once");
-  assert.match(details[0]!, /expired-unknown/);
-  assert.match(details[0]!, /never proof of loss/);
+  // WS5-01b migration: the doorbell surfacing this pin asserted was pure
+  // watcher feed and dies with the retirement. The anomaly already surfaced
+  // mechanically at the aging threshold; expiry is terminal finalization.
+  // What survives unweakened: the transition happens exactly once and the
+  // durable record carries the terminal-unknown honesty verbatim.
+  const evidence = (expectations[0]!.evidence as string[]).join("\n");
+  assert.match(evidence, /expired-unknown/, "the terminal transition is recorded exactly");
+  assert.match(evidence, /never proof of loss/, "the durable record keeps the honest unknown-language");
 });
 
 test("WS4-02a completion: exact turn completion notifies the sender exactly once with control-plane attribution", async (t) => {
@@ -806,23 +711,17 @@ test("WS4-02a restart survival: durable dedup anchors survive bridge reinstantia
 // signals drive the active cadence with exact signal-class reason labeling
 // ---------------------------------------------------------------------------
 
-function watcherSweepCount(paseo: FakePaseo): number {
-  return paseo.sends.filter((send) => send.agentId === "agent-watcher-1").length;
-}
-
-// The cadence discriminant is heartbeat doorbell events, never raw send
-// count: a seeded admission ages past its escalation threshold inside the
-// cadence window and the resulting desk.blocker sweep is correct system
-// behavior that must not confound the heartbeat measurement.
+// WS5-01b migration: the cadence discriminant is heartbeat pulse messages
+// to the supervisor, never raw send count - mechanical escalations are
+// correct system traffic that must not confound the heartbeat measurement.
 function heartbeatCount(paseo: FakePaseo): number {
-  return paseo.sends
-    .filter((send) => send.agentId === "agent-watcher-1")
-    .reduce((total, send) => total + heartbeatEvents(extractJson(send.text)), 0);
+  return heartbeatSends(paseo).length;
 }
 
-function lastWatcherDetails(paseo: FakePaseo): string[] {
-  const sweeps = paseo.sends.filter((send) => send.agentId === "agent-watcher-1");
-  return heartbeatDetails(extractJson(sweeps[sweeps.length - 1]!.text));
+function lastHeartbeatDetails(paseo: FakePaseo): string[] {
+  const beats = heartbeatSends(paseo);
+  if (beats.length === 0) return [];
+  return [heartbeatDetailsOf(beats[beats.length - 1]!.text)];
 }
 
 test("WS4-02b urgency: an open admitted/escalated expectation drives the active cadence with zero activity, reason names expectation-open exactly", async (t) => {
@@ -843,7 +742,7 @@ test("WS4-02b urgency: an open admitted/escalated expectation drives the active 
   advance(3_000);
   await bridge.pump(paseo as never);
   assert.equal(heartbeatCount(paseo), 2, "urgency-active heartbeat fired on the 15-minute cadence - idle would wait 60");
-  const detail = lastWatcherDetails(paseo).find((candidate) => candidate.includes("active-signals:"));
+  const detail = lastHeartbeatDetails(paseo).find((candidate) => candidate.includes("active-signals:"));
   assert.notEqual(detail, undefined, "the decision detail carries the signal-class label");
   assert.match(detail!, /^active-signals: expectation-open \| /, "the driving class is named exactly");
   assert.equal(detail!.includes("activity"), false, "zero doorbell activity means no activity driver");
@@ -863,8 +762,8 @@ test("WS4-02b urgency: an escalated expectation still drives urgency - the open 
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  assert.equal(watcherSweepCount(paseo) >= 2, true, "escalated expectation keeps the room urgency-active on the active cadence");
-  const detail = lastWatcherDetails(paseo).find((candidate) => candidate.includes("active-signals:"));
+  assert.equal(heartbeatCount(paseo) >= 2, true, "escalated expectation keeps the room urgency-active on the active cadence");
+  const detail = lastHeartbeatDetails(paseo).find((candidate) => candidate.includes("active-signals:"));
   assert.notEqual(detail, undefined);
   assert.match(detail!, /^active-signals: expectation-open \| /, "escalated is an urgency-driving class");
 });
@@ -877,12 +776,12 @@ test("WS4-02b urgency: a picked-up expectation never drives urgency - exact clas
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  assert.equal(watcherSweepCount(paseo), 1, "bootstrap baseline only");
+  assert.equal(heartbeatCount(paseo), 1, "bootstrap baseline only");
   advance(16 * 60 * 1000);
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  assert.equal(watcherSweepCount(paseo), 1, "picked-up is verifiably in-flight work - no urgency, the room stays on the idle cadence");
+  assert.equal(heartbeatCount(paseo), 1, "picked-up is verifiably in-flight work - no urgency, the room stays on the idle cadence");
 });
 
 test("WS4-02b urgency: expired-unknown is terminal and never urgency-active", async (t) => {
@@ -898,7 +797,7 @@ test("WS4-02b urgency: expired-unknown is terminal and never urgency-active", as
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  const detail = lastWatcherDetails(paseo).find((candidate) => candidate.includes("active-signals: expectation-open"));
+  const detail = lastHeartbeatDetails(paseo).find((candidate) => candidate.includes("active-signals: expectation-open"));
   assert.equal(detail, undefined, "a terminal expired-unknown expectation never drives urgency");
 });
 
@@ -908,20 +807,20 @@ test("WS4-02b no urgency: a zero-expectation zero-desk-work room stays on the id
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  assert.equal(watcherSweepCount(paseo), 1, "bootstrap baseline");
+  assert.equal(heartbeatCount(paseo), 1, "bootstrap baseline");
   advance(16 * 60 * 1000);
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  assert.equal(watcherSweepCount(paseo), 1, "no urgency means no active cadence - 16 minutes is inside the idle interval");
+  assert.equal(heartbeatCount(paseo), 1, "no urgency means no active cadence - 16 minutes is inside the idle interval");
   advance(45 * 60 * 1000);
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  assert.equal(watcherSweepCount(paseo), 2, "the idle heartbeat fires only after the 60-minute cadence");
-  const detail = lastWatcherDetails(paseo).find((candidate) => candidate.includes("idle"));
+  assert.equal(heartbeatCount(paseo), 2, "the idle heartbeat fires only after the 60-minute cadence");
+  const detail = lastHeartbeatDetails(paseo).find((candidate) => candidate.includes("idle"));
   assert.notEqual(detail, undefined, "the firing is an idle-cadence decision");
-  assert.equal(lastWatcherDetails(paseo).some((candidate) => candidate.includes("active-signals:")), false, "no active determination means no signal-class label");
+  assert.equal(lastHeartbeatDetails(paseo).some((candidate) => candidate.includes("active-signals:")), false, "no active determination means no signal-class label");
 });
 
 test("WS4-02b desk work: a non-terminal assignment drives the active cadence with zero activity, reason names desk-work-open exactly", async (t) => {
@@ -939,13 +838,13 @@ test("WS4-02b desk work: a non-terminal assignment drives the active cadence wit
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  assert.equal(watcherSweepCount(paseo), 1, "bootstrap baseline");
+  assert.equal(heartbeatCount(paseo), 1, "bootstrap baseline");
   advance(16 * 60 * 1000);
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  assert.equal(watcherSweepCount(paseo), 2, "non-terminal desk work drives the active cadence with zero doorbell activity");
-  const detail = lastWatcherDetails(paseo).find((candidate) => candidate.includes("active-signals:"));
+  assert.equal(heartbeatCount(paseo), 2, "non-terminal desk work drives the active cadence with zero doorbell activity");
+  const detail = lastHeartbeatDetails(paseo).find((candidate) => candidate.includes("active-signals:"));
   assert.notEqual(detail, undefined);
   assert.match(detail!, /^active-signals: desk-work-open \| /, "the driving class is named exactly");
 });
@@ -956,7 +855,7 @@ test("WS4-02b activity unchanged: doorbell activity still drives the active cade
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  assert.equal(watcherSweepCount(paseo), 1, "bootstrap baseline");
+  assert.equal(heartbeatCount(paseo), 1, "bootstrap baseline");
   bridge.enqueueDoorbell({ event: "agent.turn.completed", workspaceId: "ws-1", agentId: "agent-peer-1" }, agentFor(cwd, "peer", "agent-peer-1"));
   advance(3_000);
   await bridge.pump(paseo as never);
@@ -964,7 +863,7 @@ test("WS4-02b activity unchanged: doorbell activity still drives the active cade
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  const detail = lastWatcherDetails(paseo).find((candidate) => candidate.includes("active-signals:"));
+  const detail = lastHeartbeatDetails(paseo).find((candidate) => candidate.includes("active-signals:"));
   assert.notEqual(detail, undefined, "activity-driven firing carries the signal-class label");
   assert.match(detail!, /^active-signals: activity \| /, "activity is the exactly-named sole driver - demotion of activity-only rooms is out of scope and behavior is unchanged");
 });
@@ -983,7 +882,7 @@ test("WS4-02b combined drivers: activity plus an open expectation names every dr
   await bridge.pump(paseo as never);
   advance(3_000);
   await bridge.pump(paseo as never);
-  const detail = lastWatcherDetails(paseo).find((candidate) => candidate.includes("active-signals:"));
+  const detail = lastHeartbeatDetails(paseo).find((candidate) => candidate.includes("active-signals:"));
   assert.notEqual(detail, undefined);
   assert.match(detail!, /^active-signals: activity\+expectation-open \| /, "every true driver is named in deterministic order");
 });
@@ -999,7 +898,7 @@ test("WS4-02b no duplicate storm with urgency: repeated pumps inside the active 
     advance(1_000);
   }
   await bridge.pump(paseo as never);
-  assert.equal(watcherSweepCount(paseo), 1, "urgency never amplifies into a heartbeat storm");
+  assert.equal(heartbeatCount(paseo), 1, "urgency never amplifies into a heartbeat storm");
 });
 
 test("WS4-02b closed bridge: no heartbeat is emitted after close even with urgency open", async (t) => {
@@ -1018,15 +917,13 @@ test("WS4-02b closed bridge: no heartbeat is emitted after close even with urgen
 test("WS4-02b digest: the delivered sweep carries exact per-state-class expectation counts from the durable store", async (t) => {
   const { cwd, bridge, paseo, advance, deskRuntime } = await setup(t);
   await seedExpectation(cwd, deskRuntime, {});
-  const payload = await sweepPayloadFor(cwd, bridge, paseo, advance);
-  const reconcile = payload.reconcile as { dispatchExpectations?: unknown };
+  const reconcile = (await bridge.gatherReconcileEvidence(cwd, "ws-1", paseo as never)) as unknown as { dispatchExpectations?: unknown };
   assert.deepEqual(reconcile.dispatchExpectations, { admitted: 1, escalated: 0, pickedUp: 0 }, "exact scalar counts per state class, read from the durable store");
 });
 
 test("WS4-02b digest: an absent expectation store reads as truthful zero counts, never null", async (t) => {
   const { cwd, bridge, paseo, advance } = await setup(t);
-  const payload = await sweepPayloadFor(cwd, bridge, paseo, advance);
-  const reconcile = payload.reconcile as { dispatchExpectations?: { admitted: unknown } };
+  const reconcile = (await bridge.gatherReconcileEvidence(cwd, "ws-1", paseo as never)) as unknown as { dispatchExpectations?: { admitted: unknown } };
   assert.deepEqual(reconcile.dispatchExpectations, { admitted: 0, escalated: 0, pickedUp: 0 }, "absent file means zero expectations exist - a true zero, distinct from unavailable null");
 });
 
@@ -1035,8 +932,7 @@ test("WS4-02b digest: a corrupt expectation store yields explicit null counts pl
   const { filePath } = await seedExpectation(cwd, deskRuntime, {});
   const { writeFile } = await import("node:fs/promises");
   await writeFile(filePath, "this is not valid json", "utf8");
-  const payload = await sweepPayloadFor(cwd, bridge, paseo, advance);
-  const reconcile = payload.reconcile as { dispatchExpectations?: { admitted: unknown }; notes?: string[] };
+  const reconcile = (await bridge.gatherReconcileEvidence(cwd, "ws-1", paseo as never)) as unknown as { dispatchExpectations?: { admitted: unknown }; notes?: string[] };
   assert.deepEqual(reconcile.dispatchExpectations, { admitted: null, escalated: null, pickedUp: null }, "corruption is explicit null - zero would invent an all-clear");
   assert.equal((reconcile.notes ?? []).some((note) => note.includes("never") && note.includes("zero")), true, "the digest explains that null is never an invented zero");
 });

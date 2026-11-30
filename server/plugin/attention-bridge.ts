@@ -2,13 +2,13 @@
  * Plugin attention bridge: wires the pure RoomAttentionService into the
  * live plugin server. Hook doorbells land in per-workspace services keyed
  * by canonical cwd; a caller-driven pump resolves seat agent ids from
- * durable room state (never trusting liveness guesses), ticks the
- * collector/router and flushes the outbox through a Paseo-backed sender.
- * Watcher turn completions are read back from the agent timeline and
- * ingested at the validation boundary - malformed output never routes.
- * Control-plane roles (watcher, supervisor) never generate doorbells:
- * the watcher observing itself would be an infinite loop, and the
- * watcher's coverage contract is Leads and Peers only.
+ * durable room state (never trusting liveness guesses), evaluates the
+ * heartbeat fallback, scans dispatch expectations, runs the mechanical
+ * escalation machinery, ticks the collector and flushes the outbox
+ * through a Paseo-backed sender. WS5-01b: the periodic LLM watcher is
+ * retired - doorbells are pure activity evidence, never delivered, and
+ * watcher turn completions carry no attention content. Control-plane
+ * roles (watcher, supervisor) never generate doorbells.
  */
 import { access, appendFile, mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
@@ -23,7 +23,6 @@ import { evaluateHeartbeat } from "../attention/heartbeat.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import {
   RoomAttentionService,
-  advanceSweepContinuity,
   buildReconcileDigest,
   detectEscalations,
   emptyEscalationLedger,
@@ -31,15 +30,11 @@ import {
   selectEscalationsForNotification,
   upsertEscalationDetections,
   validateEscalationLedger,
-  validateSweepContinuityState,
   ESCALATION_EVENT_SCAN_MAX,
-  type ContinuityEcho,
   type DeliveryJournalEntry,
   type EscalationLedger,
   type ReconcileDigest,
   type SendErrorEntry,
-  type SweepContinuityState,
-  type SweepInputs,
 } from "../room/attention-service.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { liveSeatAgentId } from "../room/orchestrator.ts";
@@ -130,7 +125,6 @@ interface BridgeRoomEntry {
   workspaceId: string | null;
   roomSeen: boolean;
   unroutableDoorbells: number;
-  continuityWriteError: string | null;
   // Heartbeat fallback signals, ms epoch on the bridge clock. Activity is
   // stamped by non-heartbeat doorbells only; the heartbeat reference is
   // stamped when the fallback fires. Both start null (bootstrap).
@@ -163,7 +157,6 @@ interface BridgeRoomEntry {
 const CONTROL_PLANE_ROLES = new Set(["watcher", "supervisor"]);
 const MAX_PENDING_COMPLETIONS = 64;
 const NO_ROOM_GAP = "No SLP room exists for this workspace; attention has nowhere to route";
-const WATCHER_SEAT_ABSENT = "watcher seat is absent or not live; doorbells forward directly to the supervisor marked unverified";
 
 function runtimeKey(cwd: string): string {
   const canonical = canonicalizePath(cwd);
@@ -205,19 +198,6 @@ function unwrapRefreshedAgent(value: unknown): Record<string, unknown> | null {
   const inner = record.agent;
   if (typeof inner === "object" && inner !== null) return inner as Record<string, unknown>;
   return record;
-}
-
-function journalSummary(entry: { kind: string }): string {
-  switch (entry.kind) {
-    case "log-attention":
-      return "watcher log-class attention recorded";
-    case "validation-diagnostic":
-      return "watcher output failed validation";
-    case "duplicate-suppressed":
-      return "duplicate attention fingerprint suppressed";
-    default:
-      return entry.kind;
-  }
 }
 
 export class PluginAttentionBridge {
@@ -300,86 +280,19 @@ export class PluginAttentionBridge {
    * last assistant message of the tail is treated as the sweep answer;
    * malformed text becomes typed diagnostics and never routes.
    */
+  // WS5-01b: preserved as a documented no-op because index.server.ts
+  // (outside this tranche's scope) invokes it on every turn completion.
+  // Watcher turn output no longer carries attention meaning: the ingest
+  // boundary it fed is retired. Turn completions that matter to dispatch
+  // tracking are already captured in enqueueDoorbell's completion path.
   async handleWatcherTurnAfter(
     agent: BridgeAgentLike,
     outcome: { readonly kind: string },
     paseo: BridgePaseoLike,
   ): Promise<void> {
-    if (this.closed) return;
+    void agent;
+    void outcome;
     this.bindPaseo(paseo);
-    if (agent.metadata["slp/role"] !== "watcher") return;
-    if (outcome.kind !== "completed") return;
-    const entry = this.entryFor(agent.cwd, agent.workspaceId);
-    let text: string | null = null;
-    try {
-      const page = await paseo.agents.ref(agent.id).timeline.refetch({ direction: "tail", limit: 5, wholeTurns: true });
-      for (const timelineEntry of [...page.entries].reverse()) {
-        const item = timelineEntry.item;
-        if (item?.type === "assistant_message" && typeof item.text === "string" && item.text.trim().length > 0) {
-          text = item.text;
-          break;
-        }
-      }
-    } catch {
-      return;
-    }
-    if (text === null) return;
-    const ingested = entry.service.ingestWatcherText(text);
-    await entry.service.flush();
-    if (ingested.ok && ingested.output !== null) {
-      await this.advanceContinuityState(entry, ingested.output);
-    }
-  }
-
-  private continuityPathFor(cwd: string): string {
-    return path.join(this.deskRuntime.deskDirFor(cwd), "attention-sweep-state.json");
-  }
-
-  private isoNow(): string {
-    return new Date(this.clock()).toISOString();
-  }
-
-  /**
-   * Read the durable continuity state for one workspace. Missing file is
-   * an honest absent (first sweep ever); corrupt or partial content is
-   * unavailable, never a false memory. Never throws.
-   */
-  private async readContinuityState(cwd: string): Promise<{ state: SweepContinuityState | null; readError: string | null }> {
-    let text: string;
-    try {
-      text = await readFile(this.continuityPathFor(cwd), "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: null, readError: null };
-      return { state: null, readError: error instanceof Error ? error.message : String(error) };
-    }
-    try {
-      const validated = validateSweepContinuityState(JSON.parse(text));
-      if (validated === null) return { state: null, readError: "continuity state file failed shape validation" };
-      return { state: validated, readError: null };
-    } catch (error) {
-      return { state: null, readError: error instanceof Error ? error.message : String(error) };
-    }
-  }
-
-  /**
-   * Advance the durable continuity state after a validated watcher output.
-   * The prior state is re-read fresh so sequence increments are correct even
-   * when tick-time reads happened earlier. Malformed output and truncated
-   * coverage never reach this path's write - the file simply stays unchanged,
-   * which is the safe direction: the next sweep re-echoes the older state.
-   * Write failures are captured on the entry and surface in the next sweep
-   * echo notes; they never throw into the hook path.
-   */
-  private async advanceContinuityState(entry: BridgeRoomEntry, output: import("../attention/watcher-output.ts").WatcherOutput): Promise<void> {
-    const { state: prior } = await this.readContinuityState(entry.cwd);
-    const next = advanceSweepContinuity(prior, output, this.isoNow());
-    if (next === null) return;
-    try {
-      await writeFileAtomic(this.continuityPathFor(entry.cwd), `${JSON.stringify(next, null, 2)}\n`);
-      entry.continuityWriteError = null;
-    } catch (error) {
-      entry.continuityWriteError = error instanceof Error ? error.message : String(error);
-    }
   }
 
   /**
@@ -525,21 +438,9 @@ export class PluginAttentionBridge {
    * read path must never create desk state. Never throws: every failure
    * becomes explicit unavailable content instead.
    */
-  private async gatherSweepInputs(entry: BridgeRoomEntry, room: RoomState, paseo: BridgePaseoLike): Promise<SweepInputs> {
-    const { state, readError } = await this.readContinuityState(entry.cwd);
-    const notes: string[] = [];
-    let continuity: ContinuityEcho;
-    if (readError !== null) {
-      continuity = { status: "unavailable", prior: null, notes: [readError] };
-    } else if (state === null) {
-      continuity = { status: "absent", prior: null, notes };
-    } else {
-      continuity = { status: "ok", prior: state, notes };
-    }
-    if (entry.continuityWriteError !== null) {
-      notes.push(`continuity write previously failed: ${entry.continuityWriteError}`.slice(0, 256));
-    }
-
+  private async gatherReconcileDigest(entry: BridgeRoomEntry, room: RoomState, paseo: BridgePaseoLike): Promise<ReconcileDigest> {
+    // WS5-01b: the continuity echo is retired with the watcher. What survives
+    // is the reconcile digest - the escalation machinery's desk evidence.
     const permissions = await this.probePermissionCounts(room, paseo, entry);
     const expectations = await this.probeExpectationCounts(entry);
 
@@ -600,7 +501,28 @@ export class PluginAttentionBridge {
     } else if (reconcile.status === "absent") {
       entry.urgencyDeskWorkOpen = false;
     }
-    return { continuity, reconcile };
+    return reconcile;
+  }
+
+  /**
+   * WS5-01b: public read-only evidence surface for the reconcile digest.
+   * The digest no longer travels in sweep payloads (retired); it feeds the
+   * mechanical escalation machinery internally. This surface exists so the
+   * evidence wiring - live permission probes, desk reads, expectation
+   * counts - remains observable and pinnable. It creates no desk state and
+   * delivers nothing.
+   */
+  async gatherReconcileEvidence(cwd: string, workspaceId: string, paseo: BridgePaseoLike): Promise<ReconcileDigest | null> {
+    this.bindPaseo(paseo);
+    let room: RoomState | null = null;
+    try {
+      room = await this.roomRuntime.findRoomForWorkspace(cwd, workspaceId, paseo);
+    } catch {
+      return null;
+    }
+    if (room === null) return null;
+    const entry = this.entryFor(cwd, workspaceId);
+    return this.gatherReconcileDigest(entry, room, paseo);
   }
 
   /**
@@ -660,8 +582,9 @@ export class PluginAttentionBridge {
    * enqueues a heartbeat doorbell whose detail names exactly which signal
    * class or classes drove the active determination (activity,
    * expectation-open, desk-work-open) ahead of the primitive's verbatim
-   * reason, so the watcher can tell urgency-driven fallback sweeps from
-   * activity-driven ones. An idle determination carries no driver label.
+   * reason. An idle determination carries no driver label. The heartbeat
+   * doorbell is evidence of the room cadence state; it routes nowhere in
+   * the retired design.
    */
   private evaluateHeartbeatForEntry(entry: BridgeRoomEntry): void {
     if (entry.workspaceId === null) return;
@@ -684,11 +607,12 @@ export class PluginAttentionBridge {
     if (entry.urgencyExpectationOpen) drivers.push("expectation-open");
     if (entry.urgencyDeskWorkOpen) drivers.push("desk-work-open");
     const detail = active ? `active-signals: ${drivers.join("+")} | ${decision.reason}` : decision.reason;
-    entry.service.enqueueDoorbell({
-      event: "heartbeat",
-      workspaceId: entry.workspaceId,
-      detail,
-    });
+    // WS5-01b: the heartbeat is a surviving MESSAGE PATH, delivered to the
+    // supervisor at cadence - pure mechanical state, zero inference. It no
+    // longer enters the collector: doorbells are activity evidence and the
+    // heartbeat is explicitly not activity. Content is exactly the driver
+    // label plus the primitive reason, bounded and ASCII.
+    entry.service.stageHeartbeat(`room heartbeat - ${detail}`.slice(0, 240));
   }
 
   /**
@@ -721,11 +645,11 @@ export class PluginAttentionBridge {
       return;
     }
     if (read.kind === "unavailable") {
-      entry.service.enqueueDoorbell({
-        event: "desk.blocker",
-        workspaceId: entry.workspaceId,
-        detail: `dispatch expectation store unavailable - in-flight expectations unreadable, never invented-empty: ${read.error}`.slice(0, 240),
-      });
+      // WS5-01b: no desk.blocker doorbell - the watcher feed is retired.
+      // Unavailability is absence of evidence this round; the urgency cache
+      // stands rather than inventing either answer. Residual risk documented
+      // in the tranche handoff: an unreadable store no longer surfaces as a
+      // message.
       return;
     }
     const now = this.clock();
@@ -764,14 +688,21 @@ export class PluginAttentionBridge {
           .transition(expectation.id, "escalated", decision.detail, { escalatedAt: new Date(now).toISOString() })
           .catch(() => null);
         if (transitioned !== null) {
-          entry.service.enqueueDoorbell({ event: "desk.blocker", workspaceId: entry.workspaceId, detail: decision.detail });
+          // WS5-01b: no desk.blocker doorbell - the watcher feed it existed
+          // for is retired. The escalation surfaces mechanically in this
+          // same pump: processEscalations reads the escalated state and the
+          // classification detail rides verbatim from the durable evidence.
+          void transitioned;
         }
       } else if (decision.kind === "expire") {
         const transitioned = await store
           .transition(expectation.id, "expired-unknown", buildExpiryDetail(expectation))
           .catch(() => null);
         if (transitioned !== null) {
-          entry.service.enqueueDoorbell({ event: "desk.blocker", workspaceId: entry.workspaceId, detail: buildExpiryDetail(expectation) });
+          // WS5-01b: expiry is terminal-unknown recorded in durable state.
+          // No doorbell: the escalation at the aging threshold already
+          // surfaced the anomaly mechanically; expiry finalizes the record.
+          void transitioned;
         }
       }
     }
@@ -853,6 +784,9 @@ export class PluginAttentionBridge {
       // advances only over events actually processed; anything beyond the
       // cap waits for the next pump - nothing is skipped silently.
       const newHandoffEvents: { seq: number; handoffType: string; handoffId: string; assignmentId: string }[] = [];
+      // WS5-01b: declaration events are captured in the same cursor scan -
+      // the declared judgment rides verbatim into mechanical escalation.
+      const newDeclarationEvents: { seq: number; declarationType: string; declarationId: string; declaredBy: string; summary: string }[] = [];
       let scannedMaxSeq = ledger.lastEventSeq;
       try {
         const eventsRaw = await readFile(path.join(this.deskRuntime.deskDirFor(entry.cwd), "events.jsonl"), "utf8");
@@ -860,7 +794,7 @@ export class PluginAttentionBridge {
         for (const line of eventsRaw.split(/\r?\n/)) {
           if (processed >= ESCALATION_EVENT_SCAN_MAX) break;
           if (line.trim().length === 0) continue;
-          let event: { seq?: unknown; type?: unknown; payload?: { handoff?: { id?: unknown; type?: unknown; assignmentId?: unknown } } };
+          let event: { seq?: unknown; type?: unknown; payload?: { handoff?: { id?: unknown; type?: unknown; assignmentId?: unknown }; declaration?: { id?: unknown; declaredBy?: unknown; summary?: unknown } } };
           try {
             event = JSON.parse(line);
           } catch {
@@ -869,6 +803,19 @@ export class PluginAttentionBridge {
           if (typeof event.seq !== "number" || event.seq <= ledger.lastEventSeq) continue;
           processed += 1;
           if (event.seq > scannedMaxSeq) scannedMaxSeq = event.seq;
+          if (event.type === "human_needed_declared" || event.type === "dependency_declared") {
+            const declaration = (event.payload as { declaration?: { id?: unknown; declaredBy?: unknown; summary?: unknown } } | undefined)?.declaration;
+            if (typeof declaration?.id === "string") {
+              newDeclarationEvents.push({
+                seq: event.seq,
+                declarationType: event.type === "human_needed_declared" ? "human-needed" : "dependency",
+                declarationId: declaration.id,
+                declaredBy: typeof declaration.declaredBy === "string" ? declaration.declaredBy : "unknown",
+                summary: typeof declaration.summary === "string" ? declaration.summary : "",
+              });
+            }
+            continue;
+          }
           if (event.type !== "handoff_submitted") continue;
           const handoff = event.payload?.handoff;
           if (
@@ -890,13 +837,17 @@ export class PluginAttentionBridge {
       }
 
       // Escalated dispatch expectations wire in by identity.
-      const escalatedExpectationIds: string[] = [];
+      const escalatedExpectations: { id: string; detail: string }[] = [];
       try {
         const store = expectationStoreFor(path.join(this.deskRuntime.deskDirFor(entry.cwd), "dispatch-expectations.json"));
         const read = await store.read();
         if (read.kind === "ok") {
           for (const expectation of read.expectations) {
-            if (expectation.state === "escalated") escalatedExpectationIds.push(expectation.id);
+            if (expectation.state !== "escalated") continue;
+            // The transition reason is durable in the evidence tail - it IS
+            // the scan's honest classification language, carried verbatim.
+            const detail = expectation.evidence.length > 0 ? expectation.evidence[expectation.evidence.length - 1]! : "";
+            escalatedExpectations.push({ id: expectation.id, detail });
           }
         }
       } catch {
@@ -910,8 +861,9 @@ export class PluginAttentionBridge {
         now,
         reconcile,
         lastActivityAt: entry.lastActivityAt,
-        escalatedExpectationIds,
+        escalatedExpectations,
         newHandoffEvents,
+        newDeclarationEvents,
         humanDecisionPending,
       });
       ledger = upsertEscalationDetections(ledger, detections, now);
@@ -990,9 +942,9 @@ export class PluginAttentionBridge {
       }
       this.evaluateHeartbeatForEntry(entry);
       await this.scanDispatchExpectations(entry, paseo).catch(() => undefined);
-      const inputs = await this.gatherSweepInputs(entry, room, paseo);
-      await this.processEscalations(entry, inputs.reconcile);
-      entry.service.tick(undefined, inputs);
+      const reconcile = await this.gatherReconcileDigest(entry, room, paseo);
+      await this.processEscalations(entry, reconcile);
+      entry.service.tick();
       const flushResult = await entry.service.flush();
       await this.resolveEscalationDeliveries(entry, flushResult);
     }
@@ -1014,11 +966,14 @@ export class PluginAttentionBridge {
         journal: [],
       };
     }
+    // WS5-01b: the watcher is retired in every room, even where the seat
+    // still exists operationally. The RPC contract union is fixed outside
+    // this tranche's scope, so the truthful retirement state rides the
+    // capability_gap shape: the primitive is absent BY DESIGN, which the
+    // text states exactly. Never report watcher-verified - nothing is verified.
     const watcher: AttentionWatcherState = !entry.roomSeen
       ? { status: "capability_gap", mode: "direct-unverified", missingPrimitive: NO_ROOM_GAP }
-      : entry.seatCache.watcher !== null
-        ? { status: "active", mode: "watcher-verified", agentId: entry.seatCache.watcher }
-        : { status: "degraded", mode: "direct-unverified", reason: WATCHER_SEAT_ABSENT };
+      : { status: "capability_gap", mode: "direct-unverified", missingPrimitive: "watcher retired in the mechanical-escalation design (spec item d/5) - deliberate, never a malfunction" };
     return {
       ok: true,
       workspaceId: entry.workspaceId ?? workspaceId,
@@ -1026,18 +981,19 @@ export class PluginAttentionBridge {
       pending: {
         keys: entry.service.pendingKeyCount(),
         doorbells: entry.service.pendingDoorbellCount(),
-        reportItems: entry.service.pendingReportCount(),
+        // Report batching is retired with the watcher boundary: zero is
+        // truthful here - no report items can ever accumulate.
+        reportItems: 0,
         outboundSends: entry.service.pendingSendCount(),
       },
       deliveries: entry.service.deliveryJournal(),
       sendErrors: entry.service.sendErrors(),
       suppressedControlPlaneDoorbells: this.suppressedControlPlane,
       unroutableDoorbells: entry.unroutableDoorbells,
-      journal: entry.service.journal().map((journalEntry) => ({
-        kind: journalEntry.kind,
-        at: journalEntry.at,
-        summary: journalSummary(journalEntry),
-      })),
+      // The routing journal is retired with the boundary it recorded.
+      // Empty is truthful: no routing decisions happen in the retired
+      // design; escalations journal in the delivery ledger instead.
+      journal: [],
     };
   }
 
@@ -1065,7 +1021,7 @@ export class PluginAttentionBridge {
       resolveAgentId: (role) => (role === "watcher" ? seatCache.watcher : seatCache.supervisor),
     });
     const canonicalCwd = canonicalizePath(cwd);
-    const entry: BridgeRoomEntry = { cwd: canonicalCwd, service, seatCache, workspaceId, roomSeen: false, unroutableDoorbells: 0, continuityWriteError: null, lastActivityAt: null, lastHeartbeatAt: null, pendingCompletions: [], urgencyExpectationOpen: false, urgencyDeskWorkOpen: false, permissionFirstOpenAt: {}, pendingEscalationKeys: [] };
+    const entry: BridgeRoomEntry = { cwd: canonicalCwd, service, seatCache, workspaceId, roomSeen: false, unroutableDoorbells: 0, lastActivityAt: null, lastHeartbeatAt: null, pendingCompletions: [], urgencyExpectationOpen: false, urgencyDeskWorkOpen: false, permissionFirstOpenAt: {}, pendingEscalationKeys: [] };
     this.rooms.set(key, entry);
     return entry;
   }

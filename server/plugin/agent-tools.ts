@@ -13,6 +13,8 @@ import {
   AssignmentUpdateInputSchema,
   CandidateRegisterInputSchema,
   CapabilityGapInputSchema,
+  HumanNeededDeclareInputSchema,
+  DependencyDeclareInputSchema,
   HandoffInputSchema,
   IncidentRecordInputSchema,
   IncidentTransitionInputSchema,
@@ -573,6 +575,36 @@ export function createSlpDeskTools(options: SlpDeskToolsOptions): AgentToolDefin
           async ({ cwd, trusted }) => await (await store(cwd)).recordCapabilityGap(trusted.actor, input),
           (capabilityGap) => `Capability gap ${capabilityGap.id} recorded.`,
           "capabilityGap",
+        );
+      },
+    }),
+    defineAgentTool({
+      name: "slp_human_needed_declare",
+      title: "Declare Human-needed",
+      description:
+        "Declare as durable desk truth that the Human's attention or decision is needed, with evidence. Routed mechanically to the Human escalation path - judgment travels as structured desk truth, never as restated inference.",
+      input: HumanNeededDeclareInputSchema,
+      async execute(input, context) {
+        return await mutation(
+          context,
+          async ({ cwd, trusted }) => await (await store(cwd)).declareHumanNeeded(trusted.actor, input),
+          (declaration) => `Human-needed declaration ${declaration.id} recorded; the pump routes it mechanically to the Human.`,
+          "declaration",
+        );
+      },
+    }),
+    defineAgentTool({
+      name: "slp_dependency_declare",
+      title: "Declare dependency",
+      description:
+        "Declare as durable desk truth a dependency affecting the room's work, with evidence and an optional dependency assignment reference. Routed mechanically - judgment travels as structured desk truth, never as restated inference.",
+      input: DependencyDeclareInputSchema,
+      async execute(input, context) {
+        return await mutation(
+          context,
+          async ({ cwd, trusted }) => await (await store(cwd)).declareDependency(trusted.actor, input),
+          (declaration) => `Dependency declaration ${declaration.id} recorded.`,
+          "declaration",
         );
       },
     }),

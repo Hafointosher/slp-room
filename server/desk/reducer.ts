@@ -459,6 +459,30 @@ export function applyDeskEvent(snapshot: DeskSnapshot, event: DeskEvent): void {
       break;
     }
 
+    case "human_needed_declared": {
+      // WS5-01b: declarations are point-in-time desk truth consumed by the
+      // pump escalation scan directly from the log; they never project into
+      // the snapshot. The invariant still guards authority at fold time.
+      invariant(
+        event.actor.role === "lead" || event.actor.role === "peer",
+        "declaration actor must be Lead or Peer",
+        { actor: event.actor },
+      );
+      break;
+    }
+
+    case "dependency_declared": {
+      invariant(
+        event.actor.role === "lead" || event.actor.role === "peer",
+        "declaration actor must be Lead or Peer",
+        { actor: event.actor },
+      );
+      if (event.payload.declaration.dependencyAssignmentId !== null) {
+        requireAssignment(snapshot, event.payload.declaration.dependencyAssignmentId);
+      }
+      break;
+    }
+
     case "candidate_invalidated": {
       invariant(event.actor.role === "lead" || event.actor.role === "system", "candidate invalidation actor must be Lead or system", {
         actor: event.actor,

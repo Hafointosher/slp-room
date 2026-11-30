@@ -4,11 +4,11 @@ import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { AssignmentSchema, AssignmentCreateInputSchema, AssignmentUpdateInputSchema, CandidateSchema, CandidateRegisterInputSchema, CapabilityGapInputSchema, CapabilityGapSchema, DESK_EVENT_SCHEMA_VERSION, DeskActorSchema, DeskEventSchema, DeskSnapshotSchema, HandoffInputSchema, HandoffSchema, IncidentRecordInputSchema, IncidentSchema, IncidentTransitionInputSchema, IntegrationAttemptInputSchema, IntegrationAttemptSchema, IntegrationAttestationInputSchema, IntegrationAttestationSchema, MergeQueueItemSchema, ReviewSchema, ReviewSubmitInputSchema, CandidateVerdictSchema, VerdictRecordInputSchema, IntegrationEnqueueInputSchema } from "../../shared/desk-schema.ts";
+import { AssignmentSchema, AssignmentCreateInputSchema, AssignmentUpdateInputSchema, CandidateSchema, CandidateRegisterInputSchema, CapabilityGapInputSchema, CapabilityGapSchema, DESK_EVENT_SCHEMA_VERSION, DeskActorSchema, DeskEventSchema, DeskSnapshotSchema, HandoffInputSchema, HandoffSchema, IncidentRecordInputSchema, IncidentSchema, IncidentTransitionInputSchema, IntegrationAttemptInputSchema, IntegrationAttemptSchema, IntegrationAttestationInputSchema, IntegrationAttestationSchema, MergeQueueItemSchema, ReviewSchema, ReviewSubmitInputSchema, CandidateVerdictSchema, VerdictRecordInputSchema, IntegrationEnqueueInputSchema, HumanNeededDeclarationSchema, HumanNeededDeclareInputSchema, DependencyDeclarationSchema, DependencyDeclareInputSchema } from "../../shared/desk-schema.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import type { Assignment, AssignmentCreateInput, AssignmentStatus, AssignmentUpdateInput, Candidate, CandidateInvalidation, CandidateRegisterInput, CapabilityGap, CapabilityGapInput, CandidateVerdict, DeskActor, DeskEvent, DeskSnapshot, Handoff, HandoffInput, Incident, IncidentRecordInput, IncidentTransitionInput, IntegrationAttempt, IntegrationAttemptInput, IntegrationAttestation, IntegrationAttestationInput, IntegrationEnqueueInput, MergeQueueItem, MergeQueueStatus, Review, ReviewSubmitInput, VerdictRecordInput } from "../../shared/desk-schema.ts";
+import type { Assignment, AssignmentCreateInput, AssignmentStatus, AssignmentUpdateInput, Candidate, CandidateInvalidation, CandidateRegisterInput, CapabilityGap, CapabilityGapInput, CandidateVerdict, DeskActor, DeskEvent, DeskSnapshot, Handoff, HandoffInput, Incident, IncidentRecordInput, IncidentTransitionInput, IntegrationAttempt, IntegrationAttemptInput, IntegrationAttestation, IntegrationAttestationInput, IntegrationEnqueueInput, MergeQueueItem, MergeQueueStatus, Review, ReviewSubmitInput, VerdictRecordInput, HumanNeededDeclaration, HumanNeededDeclareInput, DependencyDeclaration, DependencyDeclareInput } from "../../shared/desk-schema.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { assertCanEnqueueIntegration, assertCanMutateAssignment, assertCanRecordVerdict, assertCanRegisterCandidate, assertCanSubmitHandoff, assertCanSubmitReview } from "./authority.ts";
+import { assertCanDeclare, assertCanEnqueueIntegration, assertCanMutateAssignment, assertCanRecordVerdict, assertCanRegisterCandidate, assertCanSubmitHandoff, assertCanSubmitReview } from "./authority.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { canonicalSha256, stableStringify, stripUndefinedObjectProperties } from "./canonical.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
@@ -1391,6 +1391,50 @@ export class DeskStore {
         "capability gap",
       );
       return { payload: { capabilityGap }, result: capabilityGap };
+    });
+  }
+
+  // WS5-01b (spec item 3/e): structured declaration mutations. Lead/Peer
+  // judgment outputs travel as hash-chained desk truth. Typed refusal for
+  // every other role; strict input validation, no extra keys.
+  async declareHumanNeeded(actor: DeskActor, input: HumanNeededDeclareInput): Promise<HumanNeededDeclaration> {
+    const parsedInput = parseSchema(HumanNeededDeclareInputSchema, input, "human-needed declaration input");
+    return this.mutate(actor, "human_needed_declared", (at) => {
+      assertCanDeclare(actor);
+      const declaration = parseSchema(
+        HumanNeededDeclarationSchema,
+        {
+          schemaVersion: 1,
+          id: this.idFactory("human-needed"),
+          ...parsedInput,
+          declaredBy: actor.id,
+          createdAt: at,
+        },
+        "human-needed declaration",
+      );
+      return { payload: { declaration }, result: declaration };
+    });
+  }
+
+  async declareDependency(actor: DeskActor, input: DependencyDeclareInput): Promise<DependencyDeclaration> {
+    const parsedInput = parseSchema(DependencyDeclareInputSchema, input, "dependency declaration input");
+    return this.mutate(actor, "dependency_declared", (at) => {
+      assertCanDeclare(actor);
+      if (parsedInput.dependencyAssignmentId !== null) {
+        this.requireAssignment(parsedInput.dependencyAssignmentId);
+      }
+      const declaration = parseSchema(
+        DependencyDeclarationSchema,
+        {
+          schemaVersion: 1,
+          id: this.idFactory("dependency-declaration"),
+          ...parsedInput,
+          declaredBy: actor.id,
+          createdAt: at,
+        },
+        "dependency declaration",
+      );
+      return { payload: { declaration }, result: declaration };
     });
   }
 

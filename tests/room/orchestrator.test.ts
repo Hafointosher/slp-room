@@ -298,14 +298,21 @@ test("lead prompt owns decomposition and peer creation; human final acceptance i
   assert.match(prompt, /human (retains|reserves|owns) final acceptance/i);
 });
 
-test("watcher prompt is read-only observe-and-report with exact JSON output", async (t) => {
+test("watcher prompt is an honest stand-down - the role is retired", async (t) => {
+  // WS5-01b forced repair (out-of-scope file, compile/behavior closure): the
+  // observe-and-report contract this pin asserted is retired watcher doctrine
+  // and dies with the machinery it served. The surviving truth: the contract
+  // is an honest stand-down - no sweeps, no classification, never a whisper
+  // of the retired JSON output contract.
   const { launcher, orchestrator } = await setup(t);
   await orchestrator.startRoom(startInput);
   const prompt = launcher.launchesForRole("watcher")[0]?.prompt ?? "";
   assertAsciiOnly(prompt, "watcher prompt");
-  assert.match(prompt, /never implement|observe and report only/i);
-  assert.match(prompt, /read-only|do not edit|never edit/i);
-  assert.match(prompt, /exactly one JSON object/i);
+  assert.match(prompt, /retired/i);
+  assert.match(prompt, /perform no sweeps/i);
+  assert.match(prompt, /never edit project files/i);
+  assert.doesNotMatch(prompt, /exactly one JSON object/i, "no residue of the retired output contract");
+  assert.doesNotMatch(prompt, /trigger catalog/i, "no residue of the retired classification duty");
 });
 
 test("peer prompt forbids orchestration and self-acceptance", async (t) => {

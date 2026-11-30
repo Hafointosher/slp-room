@@ -270,3 +270,42 @@ test("CW-01: assignment read-projection schemas are strict contract shapes", () 
   assert.equal(AssignmentGetInputSchema.safeParse({ assignmentId: "" }).success, false);
   assert.equal(AssignmentGetInputSchema.safeParse({ assignmentId: "assignment-1", actor: { id: "attacker", role: "lead" } }).success, false);
 });
+
+// ---------------------------------------------------------------------------
+// WS5-01b declaration schema pins.
+// ---------------------------------------------------------------------------
+
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { HumanNeededDeclareInputSchema, DependencyDeclareInputSchema } from "../../shared/desk-schema.ts";
+
+test("declaration input schemas accept valid lead/peer judgment and round-trip exactly", () => {
+  const human = HumanNeededDeclareInputSchema.parse({
+    summary: "the integration order needs a Human decision",
+    evidenceRefs: [{ kind: "activity", ref: "activity-1" }],
+  });
+  assert.equal(human.summary, "the integration order needs a Human decision");
+  const dep = DependencyDeclareInputSchema.parse({
+    summary: "blocked on the schema decision",
+    evidenceRefs: [],
+    dependencyAssignmentId: "assignment-abc",
+  });
+  assert.equal(dep.dependencyAssignmentId, "assignment-abc");
+});
+
+test("declaration input schemas are strict: extras, empties and wrong shapes are rejected", () => {
+  assert.throws(() => HumanNeededDeclareInputSchema.parse({
+    summary: "x",
+    evidenceRefs: [],
+    authority: "lead",
+  }), "extra keys are rejected - strict judgment input");
+  assert.throws(() => HumanNeededDeclareInputSchema.parse({
+    summary: "",
+    evidenceRefs: [],
+  }), "empty summary is rejected - a declaration without content is no declaration");
+  assert.throws(() => DependencyDeclareInputSchema.parse({
+    summary: "x",
+    evidenceRefs: [],
+  }), "dependencyAssignmentId is required even when null - absence is a schema violation");
+  const nullable = DependencyDeclareInputSchema.parse({ summary: "x", evidenceRefs: [], dependencyAssignmentId: null });
+  assert.equal(nullable.dependencyAssignmentId, null, "null is the honest open reference");
+});

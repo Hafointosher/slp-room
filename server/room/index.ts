@@ -53,13 +53,8 @@ export {
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 export {
   RoomAttentionService,
-  formatDirectDoorbells,
-  formatReportBatch,
-  formatSweepRequest,
-  formatUrgentAttention,
   type FlushResult,
   type HumanInbox,
-  type IngestWatcherResult,
   type PromptSender,
   type ResolveAgentId,
   type SendErrorEntry,

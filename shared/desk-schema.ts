@@ -571,6 +571,49 @@ export const CapabilityGapInputSchema = z
   })
   .strict();
 
+// WS5-01b (spec item 3/e): structured declaration records. Lead/Peer-declared
+// human-needed and dependency judgments travel as hash-chained desk truth,
+// never as LLM inference restated by a watcher. Point-in-time facts: they do
+// not project into the snapshot (the log is the truth); the pump escalation
+// scan consumes them directly from the event ledger.
+export const HumanNeededDeclarationSchema = z
+  .strictObject({
+    schemaVersion: z.literal(DESK_SCHEMA_VERSION),
+    id: EntityIdSchema,
+    summary: boundedString(DESK_LIMITS.text),
+    evidenceRefs: EvidenceRefsSchema,
+    declaredBy: EntityIdSchema,
+    createdAt: IsoDateTimeSchema,
+  })
+  .strict();
+
+export const DependencyDeclarationSchema = z
+  .strictObject({
+    schemaVersion: z.literal(DESK_SCHEMA_VERSION),
+    id: EntityIdSchema,
+    summary: boundedString(DESK_LIMITS.text),
+    evidenceRefs: EvidenceRefsSchema,
+    dependencyAssignmentId: EntityIdSchema.nullable(),
+    declaredBy: EntityIdSchema,
+    createdAt: IsoDateTimeSchema,
+  })
+  .strict();
+
+export const HumanNeededDeclareInputSchema = z
+  .strictObject({
+    summary: boundedString(DESK_LIMITS.text),
+    evidenceRefs: EvidenceRefsSchema,
+  })
+  .strict();
+
+export const DependencyDeclareInputSchema = z
+  .strictObject({
+    summary: boundedString(DESK_LIMITS.text),
+    evidenceRefs: EvidenceRefsSchema,
+    dependencyAssignmentId: EntityIdSchema.nullable(),
+  })
+  .strict();
+
 export const CandidateInvalidationSchema = z
   .strictObject({
     candidateId: EntityIdSchema,
@@ -672,6 +715,16 @@ export const DeskEventSchema = z.discriminatedUnion("type", [
   }),
   z.strictObject({
     ...eventBase,
+    type: z.literal("human_needed_declared"),
+    payload: z.strictObject({ declaration: HumanNeededDeclarationSchema }),
+  }),
+  z.strictObject({
+    ...eventBase,
+    type: z.literal("dependency_declared"),
+    payload: z.strictObject({ declaration: DependencyDeclarationSchema }),
+  }),
+  z.strictObject({
+    ...eventBase,
     type: z.literal("candidate_invalidated"),
     payload: CandidateInvalidationSchema.extend({
       assignmentId: EntityIdSchema,
@@ -765,5 +818,9 @@ export type IntegrationAttestationInput = z.infer<typeof IntegrationAttestationI
 export type IncidentTransitionInput = z.infer<typeof IncidentTransitionInputSchema>;
 export type IncidentRecordInput = z.infer<typeof IncidentRecordInputSchema>;
 export type CapabilityGapInput = z.infer<typeof CapabilityGapInputSchema>;
+export type HumanNeededDeclaration = z.infer<typeof HumanNeededDeclarationSchema>;
+export type DependencyDeclaration = z.infer<typeof DependencyDeclarationSchema>;
+export type HumanNeededDeclareInput = z.infer<typeof HumanNeededDeclareInputSchema>;
+export type DependencyDeclareInput = z.infer<typeof DependencyDeclareInputSchema>;
 export type DeskEvent = z.infer<typeof DeskEventSchema>;
 export type DeskSnapshot = z.infer<typeof DeskSnapshotSchema>;

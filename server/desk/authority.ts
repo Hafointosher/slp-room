@@ -34,6 +34,18 @@ export function assertCanEnqueueIntegration(actorInput: DeskActor): void {
   requireLead(parseActor(actorInput));
 }
 
+// WS5-01b: declaration authority is Lead or Peer - the seats whose
+// judgment outputs these declarations are. Every other role is a typed refusal.
+export function assertCanDeclare(actorInput: DeskActor): void {
+  const actor = parseActor(actorInput);
+  if (actor.role !== "lead" && actor.role !== "peer") {
+    throw new DeskError(DeskErrorCodes.AUTHORITY_LEAD_REQUIRED, "only a Lead or Peer actor may submit a declaration", {
+      actorId: actor.id,
+      role: actor.role,
+    });
+  }
+}
+
 export function assertCanSubmitHandoff(actorInput: DeskActor, assignment: Assignment): void {
   const actor = parseActor(actorInput);
   if (actor.role !== "peer") {
