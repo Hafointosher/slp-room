@@ -183,6 +183,7 @@ export class DeskRuntime {
       if (this.idFactory !== undefined) options.idFactory = this.idFactory;
       const store = await this.openStore(options);
       this.stores.set(identity.key, store);
+      await this.writeOrientationReadme(workspaceCwd);
       return store;
     })();
     this.opening.set(identity.key, opening);
@@ -190,6 +191,31 @@ export class DeskRuntime {
       return await opening;
     } finally {
       this.opening.delete(identity.key);
+    }
+  }
+
+  // WS6-04 orientation: exactly five lines written once at workspace initialization
+  // (first desk open). Never overwritten — an operator edit is truth, not drift.
+  // Failure is non-fatal: orientation text must never block the desk write path.
+  private async writeOrientationReadme(workspaceCwd: string): Promise<void> {
+    const readmePath = path.join(reportingPathFor(workspaceCwd), ".paseo-slp", "README.md");
+    try {
+      await access(readmePath);
+      return;
+    } catch {
+      // absent — write it
+    }
+    const lines = [
+      "This workspace runs an SLP room: a bounded multi-agent orchestration loop whose durable work-state lives in the desk, not in chat.",
+      "The seats are the Lead (framing, decomposition, verdicts, integration), peer implementers the Lead creates, and reviewer seats; oversight roles are retired and no longer spawned.",
+      "To message the Lead, use the room dispatch channel or address the lead seat agent directly; chat and timeline text are not the source of truth.",
+      "Non-seat agents cannot mutate the desk, dispatch through the room, register candidates, or exercise any seat authority — every mutation is authority-checked against seat metadata.",
+      "The desk lives in .paseo-slp/desk — a hash-chained append-only event ledger with derived state; the workspace protocol is .paseo-slp/workspace-protocol.md.",
+    ];
+    try {
+      await writeFileAtomic(readmePath, lines.join("\n") + "\n");
+    } catch {
+      // non-fatal by design
     }
   }
 

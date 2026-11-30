@@ -29,6 +29,21 @@ test("composition: room seats drive attention routing through injected interface
   });
   assert.equal(started.seats.every((seat) => seat.action === "launched"), true);
 
+  // WS6-04 forced repair (out-of-scope test, closure-blocking): new rooms freeze
+  // oversight seats, so this composition pin seeds them as pre-freeze recorded
+  // seats — exactly what a room created before the freeze carries in durable state.
+  // The wiring resolution this test exists to prove is unchanged: seat agent ids
+  // resolve from room state, and pre-freeze rooms keep their recorded seats live.
+  const leadSeat = (await orchestrator.getRoom(started.roomId))?.seats.lead;
+  await store.mutateRoom(started.roomId, (current) => ({
+    ...current,
+    seats: {
+      ...current.seats,
+      supervisor: { ...leadSeat!, seatId: "supervisor", role: "supervisor" as const, providerId: "slp-devin-supervisor", agentId: "comp-supervisor-1", status: "live" as const },
+      watcher: { ...leadSeat!, seatId: "watcher", role: "watcher" as const, providerId: "slp-devin-watcher", agentId: "comp-watcher-1", status: "live" as const },
+    },
+  }));
+
   // The wiring pattern: resolve seat agent ids from durable room state.
   // Only LIVE seats resolve: a dead seat keeps its agent id for
   // forensics, but routing to it would black-hole the messages.

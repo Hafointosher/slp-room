@@ -101,3 +101,30 @@ test("workspaceProtocolTemplate is safe markdown with a declared empty gate plac
   assert.match(template, /- Gate command: not declared/);
   assert.match(template, /Every handback must include exact candidate\/base/);
 });
+
+test("WS6-04 orientation: .paseo-slp/README.md is written at workspace initialization with exactly the five specified lines", async (t) => {
+  const cwd = await makeTempWorkspace(t);
+  const runtime = new DeskRuntime({ clock: makeIsoClock(), idFactory: makeIdFactory() });
+  t.after(async () => runtime.closeAll());
+
+  const readmePath = join(cwd, ".paseo-slp", "README.md");
+  assert.equal(await exists(readmePath), false, "absent before first desk open");
+
+  await runtime.open(cwd);
+  assert.equal(await exists(readmePath), true, "written by the first desk open — the workspace initialization trigger");
+
+  const content = await readFile(readmePath, "utf8");
+  const lines = content.trim().split("\n");
+  assert.equal(lines.length, 5, "exactly five lines");
+  assert.match(lines[0] ?? "", /runs an SLP room/, "line 1: what the room is");
+  assert.match(lines[1] ?? "", /seats are the Lead/, "line 2: who the seats are");
+  assert.match(lines[2] ?? "", /message the Lead/, "line 3: how to message the Lead");
+  assert.match(lines[3] ?? "", /Non-seat agents cannot/, "line 4: what non-seat agents cannot do");
+  assert.match(lines[4] ?? "", /desk lives in/, "line 5: where the desk lives");
+
+  // never overwritten: operator truth is not drift
+  await writeFile(readmePath, "operator edit\n");
+  await runtime.close(cwd);
+  await runtime.open(cwd);
+  assert.equal(await readFile(readmePath, "utf8"), "operator edit\n", "an existing README is never overwritten");
+});

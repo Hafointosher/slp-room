@@ -8,6 +8,8 @@ import { RoomError, RoomErrorCodes } from "../../server/room/errors.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { postureForRole, RoomOrchestrator } from "../../server/room/orchestrator.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+import { buildRolePrompt } from "../../server/room/prompts.ts";
+// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { RoomStore } from "../../server/room/store.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { METADATA_KEYS, ROOM_DEFAULTS } from "../../server/room/types.ts";
@@ -33,16 +35,62 @@ const startInput = {
   cwd: "C:/Users/Test User/demo repo",
 };
 
-test("first start launches exactly the core seats: supervisor, lead, watcher - never peers", async (t) => {
-  const { launcher, orchestrator } = await setup(t);
+test("WS6-04 freeze: first start launches exactly the lead seat — supervisor and watcher are never created", async (t) => {
+  const { launcher, orchestrator, store } = await setup(t);
   const result = await orchestrator.startRoom(startInput);
   assert.equal(result.created, true);
-  assert.equal(launcher.requests.length, 3);
-  const roles = launcher.requests.map((request) => request.metadata["slp/role"]).sort();
-  assert.deepEqual(roles, ["lead", "supervisor", "watcher"]);
+  assert.equal(launcher.requests.length, 1, "exactly one seat launches");
+  const roles = launcher.requests.map((request) => request.metadata["slp/role"]);
+  assert.deepEqual(roles, ["lead"], "the creation path omits supervisor and watcher entirely");
   assert.equal(launcher.launchesForRole("peer").length, 0, "peers must never be launched automatically");
-  const outcomes = result.seats.map((seat) => seat.action).sort();
-  assert.deepEqual(outcomes, ["launched", "launched", "launched"]);
+  assert.deepEqual(result.seats.map((seat) => seat.action), ["launched"]);
+  const room = await store.getRoom(result.roomId);
+  assert.deepEqual(Object.keys(room?.seats ?? {}), ["lead"], "room state carries no oversight seat records at all");
+});
+
+test("WS6-04 freeze: restart of a pre-freeze room keeps its recorded oversight seats on the keep-live path", async (t) => {
+  const { orchestrator, store, launcher, liveness, ids, clock } = await setup(t);
+  // simulate a pre-freeze room: all three core seats recorded in state, agents alive
+  const first = await orchestrator.startRoom(startInput);
+  await store.mutateRoom(first.roomId, (current) => ({
+    ...current,
+    seats: {
+      ...current.seats,
+      supervisor: { ...current.seats.lead!, seatId: "supervisor", role: "supervisor" as const, providerFamily: current.seats.lead!.providerFamily, providerId: "slp-devin-supervisor", agentId: "agent-sup-1", status: "live" as const },
+      watcher: { ...current.seats.lead!, seatId: "watcher", role: "watcher" as const, providerFamily: current.seats.lead!.providerFamily, providerId: "slp-devin-watcher", agentId: "agent-watch-1", status: "live" as const },
+    },
+  }));
+  liveness.answers.set("agent-sup-1", "alive");
+  liveness.answers.set("agent-watch-1", "alive");
+  const room0 = await store.getRoom(first.roomId);
+  const leadId = room0?.seats.lead?.agentId ?? null;
+  if (leadId) liveness.answers.set(leadId, "alive");
+  const before = launcher.requests.length;
+  const again = await orchestrator.startRoom(startInput);
+  assert.equal(again.created, false);
+  const actions = again.seats.map((s) => `${s.role}:${s.action}`).sort();
+  assert.deepEqual(actions, ["lead:kept-live", "supervisor:kept-live", "watcher:kept-live"], "recorded seats are kept live, never duplicated, never recreated");
+  assert.equal(launcher.requests.length, before, "no relaunch of live recorded seats");
+  void ids; void clock;
+});
+
+test("WS6-04 orientation: lead boot asks the Human for the mission when unfilled, frames against it when filled", async (t) => {
+  const { launcher, orchestrator } = await setup(t);
+  await orchestrator.startRoom(startInput);
+  const unfilled = launcher.requests.find((r) => r.metadata["slp/role"] === "lead");
+  assert.match(unfilled?.prompt ?? "", /ask the Human what the mission for this room is/, "unfilled boot asks for the mission");
+  assert.match(unfilled?.prompt ?? "", /boot into void/, "the void-boot hazard is named");
+  assert.doesNotMatch(unfilled?.prompt ?? "", /The room mission as given by the Human/, "no mission is fabricated");
+
+  const root2 = await makeTempDir(t);
+  const store2 = await RoomStore.open({ deskDir: join(root2, "desk"), clock: makeIsoClock() });
+  t.after(async () => { await store2.close().catch(() => undefined); });
+  const launcher2 = new FakeLauncher();
+  const orchestrator2 = new RoomOrchestrator({ store: store2, launcher: launcher2, liveness: new FakeLiveness(), clock: makeIsoClock(), idFactory: makeIdFactory() });
+  await orchestrator2.startRoom({ ...startInput, workspaceId: "ws-2", mission: "Ship the orientation tranche" });
+  const filled = launcher2.requests.find((r) => r.metadata["slp/role"] === "lead");
+  assert.match(filled?.prompt ?? "", /The room mission as given by the Human: Ship the orientation tranche/, "filled mission rides the boot verbatim");
+  assert.doesNotMatch(filled?.prompt ?? "", /boot into void/, "filled boot does not ask");
 });
 
 test("room defaults: provider family devin, model swe-2-1-medium, thinking option max", async (t) => {
@@ -71,11 +119,13 @@ test("launch requests carry workspace, cwd, role provider id and pass-through en
 test("WS6-02: every core-seat launch request carries the canonical posture set for its role", async (t) => {
   const { launcher, orchestrator } = await setup(t);
   await orchestrator.startRoom(startInput);
-  assert.equal(launcher.requests.length, 3);
+  assert.equal(launcher.requests.length, 1, "WS6-04 freeze: lead only");
   const byRole = new Map(launcher.requests.map((request) => [request.metadata["slp/role"], request]));
   assert.equal(byRole.get("lead")?.posture.modeId, "smart", "lead is a working seat — shell-capable mediated posture");
-  assert.equal(byRole.get("supervisor")?.posture.modeId, "ask", "supervisor is oversight — capability-restricted read-only posture");
-  assert.equal(byRole.get("watcher")?.posture.modeId, "ask", "watcher is oversight — capability-restricted read-only posture");
+  // WS6-04: oversight seats are frozen for new rooms — their postures stay defined
+  // for pre-freeze rooms and explicit replacement, pinned at the canonical source
+  assert.equal(postureForRole("supervisor" as never).modeId, "ask", "supervisor is oversight — capability-restricted read-only posture");
+  assert.equal(postureForRole("watcher" as never).modeId, "ask", "watcher is oversight — capability-restricted read-only posture");
   for (const request of launcher.requests) {
     assert.equal(request.posture, postureForRole(request.metadata["slp/role"] as never), "requests resolve posture through the canonical named sets, never literals");
     assert.notEqual(request.posture.modeId, "bypass", "blanket bypass is never a designed posture");
@@ -129,10 +179,10 @@ test("labels identify the room, role and family for discovery", async (t) => {
 test("idempotent restart: live seats are not duplicated", async (t) => {
   const { launcher, orchestrator } = await setup(t);
   const first = await orchestrator.startRoom(startInput);
-  assert.equal(launcher.requests.length, 3);
+  assert.equal(launcher.requests.length, 1);
   const second = await orchestrator.startRoom(startInput);
   assert.equal(second.created, false);
-  assert.equal(launcher.requests.length, 3, "no additional launches while seats are live");
+  assert.equal(launcher.requests.length, 1, "no additional launches while seats are live");
   assert.ok(second.seats.every((seat) => seat.action === "kept-live"));
   assert.equal(second.roomId, first.roomId);
 });
@@ -304,9 +354,9 @@ test("non-ASCII brief titles are ASCII-rendered in seat titles", async (t) => {
 });
 
 test("supervisor prompt forbids implementing and accepting; enforces evidence-seeking", async (t) => {
-  const { launcher, orchestrator } = await setup(t);
-  await orchestrator.startRoom(startInput);
-  const prompt = launcher.launchesForRole("supervisor")[0]?.prompt ?? "";
+  // WS6-04: oversight seats are frozen for new rooms — the contract is pinned at
+  // the builder, which still serves pre-freeze rooms and explicit replacement
+  const prompt = buildRolePrompt({ role: "supervisor", roomId: "room-1", workspaceId: "ws-1", cwd: "C:/x", providerFamily: "devin" });
   assertAsciiOnly(prompt, "supervisor prompt");
   assert.match(prompt, /do not implement/i);
   assert.match(prompt, /never (accept|write a verdict|integrate)/i);
@@ -329,9 +379,9 @@ test("watcher prompt is an honest stand-down - the role is retired", async (t) =
   // and dies with the machinery it served. The surviving truth: the contract
   // is an honest stand-down - no sweeps, no classification, never a whisper
   // of the retired JSON output contract.
-  const { launcher, orchestrator } = await setup(t);
-  await orchestrator.startRoom(startInput);
-  const prompt = launcher.launchesForRole("watcher")[0]?.prompt ?? "";
+  // WS6-04: oversight seats are frozen for new rooms — the stand-down contract is
+  // pinned at the builder, which still serves pre-freeze rooms and explicit replacement
+  const prompt = buildRolePrompt({ role: "watcher", roomId: "room-1", workspaceId: "ws-1", cwd: "C:/x", providerFamily: "devin" });
   assertAsciiOnly(prompt, "watcher prompt");
   assert.match(prompt, /retired/i);
   assert.match(prompt, /perform no sweeps/i);
@@ -357,7 +407,7 @@ test("no prompt contains Vietnamese or other non-ASCII runtime-contract violatio
   const started = await orchestrator.startRoom(startInput);
   const leadAgentId = launcher.launchesForRole("lead")[0]?.resultAgentId as string;
   await orchestrator.launchPeer(started.roomId, { id: leadAgentId, role: "lead" }, { title: "bounded outcome" });
-  assert.equal(launcher.requests.length, 4);
+  assert.equal(launcher.requests.length, 2, "WS6-04 freeze: lead + peer only");
   for (const request of launcher.requests) {
     assertAsciiOnly(request.prompt, `prompt for ${request.metadata["slp/role"]}`);
     assertAsciiOnly(request.title, `title for ${request.metadata["slp/role"]}`);
@@ -366,26 +416,26 @@ test("no prompt contains Vietnamese or other non-ASCII runtime-contract violatio
 
 test("launch failure records an incident and does not brick the other seats", async (t) => {
   const { launcher, orchestrator } = await setup(t);
-  launcher.failForRoles.add("watcher");
+  // WS6-04: single-seat rooms — the failure path is pinned on the lead itself
+  launcher.failForRoles.add("lead");
   const result = await orchestrator.startRoom(startInput);
-  assert.equal(launcher.requests.length, 2, "watcher launch never recorded a success");
-  const watcherOutcome = result.seats.find((seat) => seat.role === "watcher");
-  assert.equal(watcherOutcome?.action, "launch-failed");
-  assert.equal(result.seats.filter((seat) => seat.action === "launched").length, 2);
+  assert.equal(launcher.requests.length, 0, "failed launch never recorded a success");
+  const leadOutcome = result.seats.find((seat) => seat.role === "lead");
+  assert.equal(leadOutcome?.action, "launch-failed");
+  assert.equal(result.seats.filter((seat) => seat.action === "launched").length, 0);
   const room = await orchestrator.getRoom(result.roomId);
   assert.ok(room?.incidents.some((entry) => entry.kind === "launch-failed"));
 });
 
 test("a seat that never launched is retried on restart - no duplicate is possible", async (t) => {
   const { launcher, orchestrator } = await setup(t);
-  launcher.failForRoles.add("watcher");
+  launcher.failForRoles.add("lead");
   const first = await orchestrator.startRoom(startInput);
-  assert.equal(first.seats.find((seat) => seat.role === "watcher")?.action, "launch-failed");
+  assert.equal(first.seats.find((seat) => seat.role === "lead")?.action, "launch-failed");
   launcher.failForRoles.clear();
   const second = await orchestrator.startRoom(startInput);
-  assert.equal(second.seats.find((seat) => seat.role === "watcher")?.action, "launched");
-  assert.equal(launcher.launchesForRole("supervisor").length, 1, "live seats untouched");
-  assert.equal(launcher.launchesForRole("watcher").length, 1);
+  assert.equal(second.seats.find((seat) => seat.role === "lead")?.action, "launched");
+  assert.equal(launcher.launchesForRole("lead").length, 1, "exactly one retry launch, no duplicate");
 });
 
 test("launch env is never persisted into room.json - no credential material at rest", async (t) => {
@@ -420,7 +470,7 @@ test("seat state survives store close and reopen", async (t) => {
   const room = await orch2.getRoom(started.roomId);
   assert.ok(room, "room recovered after reopen");
   assert.equal(room.workspaceId, "ws-1");
-  assert.equal(Object.keys(room.seats).length, 3);
+  assert.equal(Object.keys(room.seats).length, 1, "WS6-04 freeze: lead seat state survives");
   assert.equal(room.seats["lead"]?.status, "live");
   assert.ok(room.seats["lead"]?.agentId);
 });

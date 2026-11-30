@@ -51,7 +51,11 @@ export default function contribute(client: PluginClientContext) {
     }),
     client.addWorkspacePanel({
       id: "slp-room",
-      title: "Phòng SLP",
+      // WS6-04: the room mode is marked experimental where it is human-visible.
+      // This panel title is the surface the operator opens to run the room — the
+      // marking belongs here, not buried in settings. Vietnamese consistent with
+      // the surrounding UI: "thử nghiệm" = experimental.
+      title: "Phòng SLP (thử nghiệm)",
       icon: "Network",
       locations: ["workspace", "explorer"],
       Component: createRoomPanel(openActivation),

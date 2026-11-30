@@ -117,6 +117,10 @@ export interface StartRoomInput {
   readonly model?: string;
   readonly thinkingOption?: string;
   readonly env?: Record<string, string>;
+  // WS6-04: optional mission text threaded into the lead boot prompt. No persistent
+  // mission state exists in room types — the boot branch is what the acceptance pins;
+  // a durable carrier is Phase 1 scope, documented in the handoff.
+  readonly mission?: string;
 }
 
 export type SeatAction = "launched" | "kept-live" | "dead-recorded" | "liveness-unknown" | "launch-failed";
@@ -223,7 +227,7 @@ export class RoomOrchestrator {
     return this.store.getRoom(roomId);
   }
 
-  private buildLaunchRequest(room: RoomState, seatId: string, role: RoomRole, parentLeadAgentId: string | null, env: Record<string, string> | undefined, briefTitle?: string): LaunchRequest {
+  private buildLaunchRequest(room: RoomState, seatId: string, role: RoomRole, parentLeadAgentId: string | null, env: Record<string, string> | undefined, briefTitle?: string, mission?: string): LaunchRequest {
     const request: LaunchRequest = {
       workspaceId: room.workspaceId,
       cwd: room.cwd,
@@ -237,6 +241,7 @@ export class RoomOrchestrator {
         workspaceId: room.workspaceId,
         cwd: room.cwd,
         providerFamily: room.providerFamily,
+        ...(mission !== undefined ? { mission } : {}),
       }),
       metadata: metadataFor(room.roomId, seatId, role, room.providerFamily, parentLeadAgentId),
       labels: labelsFor(room.roomId, role, room.providerFamily),
@@ -305,7 +310,14 @@ export class RoomOrchestrator {
         const thinkingOption = input.thinkingOption ?? ROOM_DEFAULTS.thinkingOption;
         const now = this.clock();
         const seats: Record<string, RoomSeat> = {};
+        // WS6-04 freeze: new rooms create the lead seat only. WS5-01b retired the
+        // watcher/supervisor attention machinery but never the creation loop —
+        // oversight seats kept launching into contract-enforced idleness, burning
+        // provider capacity for zero function. Retirement of that remainder happens
+        // here. Existing rooms are unaffected: the ensure loop below iterates the
+        // seats present in room state, so pre-freeze rooms keep their recorded seats.
         for (const role of CORE_SEAT_ROLES) {
+          if (role !== "lead") continue;
           seats[role] = this.newCoreSeat(role, role, family, model, thinkingOption);
         }
         await this.store.upsertRoom({
@@ -324,8 +336,13 @@ export class RoomOrchestrator {
         created = true;
       }
       const seats: SeatOutcome[] = [];
-      for (const role of CORE_SEAT_ROLES) {
-        seats.push(await this.ensureCoreSeat(roomId, role, input.env));
+      // WS6-04 freeze: ensure only the seats the room state actually carries. New
+      // rooms hold the lead alone; pre-freeze rooms keep their recorded oversight
+      // seats on the idempotent keep-live path. Never iterate CORE_SEAT_ROLES here —
+      // absent frozen seats must not be recreated or throw.
+      const roomState = await this.store.getRoom(roomId);
+      for (const role of Object.keys(roomState?.seats ?? {})) {
+        seats.push(await this.ensureCoreSeat(roomId, role as RoomRole, input.env, input.mission));
       }
       return { roomId, created, seats };
     });
@@ -336,7 +353,7 @@ export class RoomOrchestrator {
     return rooms.find((room) => room.workspaceId === workspaceId) ?? null;
   }
 
-  private async ensureCoreSeat(roomId: string, role: RoomRole, env: Record<string, string> | undefined): Promise<SeatOutcome> {
+  private async ensureCoreSeat(roomId: string, role: RoomRole, env: Record<string, string> | undefined, mission?: string): Promise<SeatOutcome> {
     const room = await this.store.getRoom(roomId);
     if (room === null) {
       throw new RoomError(RoomErrorCodes.ROOM_NOT_FOUND, "room does not exist", { roomId });
@@ -381,7 +398,7 @@ export class RoomOrchestrator {
       return { seatId: seat.seatId, role, action: "dead-recorded", agentId: seat.agentId };
     }
 
-    return this.launchIntoSeat(roomId, seat, null, env, role);
+    return this.launchIntoSeat(roomId, seat, null, env, role, undefined, mission);
   }
 
   private async checkLiveness(agentId: string): Promise<LivenessAnswer> {
@@ -399,12 +416,13 @@ export class RoomOrchestrator {
     env: Record<string, string> | undefined,
     role: RoomRole,
     briefTitle?: string,
+    mission?: string,
   ): Promise<SeatOutcome & { agentId: string | null }> {
     const room = await this.store.getRoom(roomId);
     if (room === null) {
       throw new RoomError(RoomErrorCodes.ROOM_NOT_FOUND, "room does not exist", { roomId });
     }
-    const request = this.buildLaunchRequest(room, seat.seatId, role, parentLeadAgentId, env, briefTitle);
+    const request = this.buildLaunchRequest(room, seat.seatId, role, parentLeadAgentId, env, briefTitle, mission);
     let agentId: string;
     try {
       const result = await this.launcher.launch(request);

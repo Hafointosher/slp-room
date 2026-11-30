@@ -122,9 +122,18 @@ const DISPATCH_MIGRATION_DOCTRINE = [
  * Compose the initial prompt for one seat. Deterministic: same inputs
  * produce byte-identical prompts, so seat launches are reproducible.
  */
-export function buildRolePrompt(input: RolePromptInput): string {
+export function buildRolePrompt(input: RolePromptInput & { readonly mission?: string | null }): string {
   const contract = ROLE_CONTRACTS[input.role];
-  const task = ROLE_INITIAL_TASKS[input.role];
+  // WS6-04 orientation: the lead boot branches on mission state. Unfilled, the boot
+  // must not dive into void framing — the first act is asking the Human what the
+  // room is for. Filled, the mission rides the boot verbatim and framing starts
+  // against it. Deterministic string branching only — no state machinery.
+  const task =
+    input.role === "lead"
+      ? input.mission !== undefined && input.mission !== null && input.mission.trim().length > 0
+        ? `Initial task: acknowledge your role contract, read the Workspace Protocol, then frame the current outcome. The room mission as given by the Human: ${asciiMachineText(input.mission, 600)}`
+        : "Initial task: acknowledge your role contract, read the Workspace Protocol, then ask the Human what the mission for this room is. Do not frame or decompose until the mission is stated; a boot without a mission is a boot into void."
+      : ROLE_INITIAL_TASKS[input.role];
   return [
     contract,
     "",
