@@ -1,0 +1,301 @@
+diff --git a/server/plugin/attention-bridge.ts b/server/plugin/attention-bridge.ts
+index f6da909..7ff0d98 100644
+--- a/server/plugin/attention-bridge.ts
++++ b/server/plugin/attention-bridge.ts
+@@ -44,6 +44,8 @@ import {
+ // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+ import { liveSeatAgentId } from "../room/orchestrator.ts";
+ // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
++import { classifyPermissionForSeatMediation } from "./hooks.ts";
++// @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+ import type { RoomState } from "../room/types.ts";
+ // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+ import type { DeskRuntime } from "./desk-runtime.ts";
+@@ -448,7 +450,10 @@ export class PluginAttentionBridge {
+       let count: number | null = null;
+       let platformOldestMs: number | null = null;
+       try {
+-        const ref = paseo.agents.ref(agentId) as { refresh?: () => Promise<unknown> };
++        const ref = paseo.agents.ref(agentId) as {
++          refresh?: () => Promise<unknown>;
++          respondToPermission?: (options: { requestId: string; response: { behavior: "allow" } }) => Promise<void>;
++        };
+         if (typeof ref.refresh !== "function") {
+           if (!apiMissingNoted) {
+             notes.push("permission probe unavailable: the agent refresh API is missing on this surface; counts are unknown, never zero");
+@@ -485,6 +490,44 @@ export class PluginAttentionBridge {
+                   if (parsed !== null) break;
+                 }
+               }
++              // A2-phase-2 Layer 1: seat-level straggler mediation. Whitelisted
++              // read-only stragglers resolve one-shot without Human contact;
++              // everything else pends untouched. Respond failure never throws —
++              // the request simply stays pending, the conservative direction.
++              // Notes make every mediation attention-visible in the digest.
++              for (const item of pending) {
++                if (typeof item !== "object" || item === null) continue;
++                const record = item as Record<string, unknown>;
++                if (typeof record.id !== "string" || record.id.length === 0) continue;
++                const classification = classifyPermissionForSeatMediation({
++                  id: record.id,
++                  provider: record.provider,
++                  name: typeof record.name === "string" ? record.name : "unknown",
++                  kind: record.kind,
++                  detail: record.detail,
++                  input: record.input,
++                } as unknown as Parameters<typeof classifyPermissionForSeatMediation>[0]);
++                if (classification.decision !== "auto-approve") continue;
++                if (typeof ref.respondToPermission !== "function") break;
++                const mediatedNote = `seat-mediated permission ${record.id} for seat ${seatKey}: auto-approved read-only straggler one-shot, ${classification.reason}`;
++                const respond = () =>
++                  (ref.respondToPermission as NonNullable<typeof ref.respondToPermission>)({
++                    requestId: record.id as string,
++                    response: { behavior: "allow" },
++                  });
++                try {
++                  await respond();
++                  notes.push(mediatedNote.slice(0, 256));
++                } catch {
++                  await new Promise((resolve) => this.setTimeoutFn(() => resolve(undefined), 750));
++                  try {
++                    await respond();
++                    notes.push(mediatedNote.slice(0, 256));
++                  } catch {
++                    notes.push(`seat mediation respond failed for permission ${record.id} on seat ${seatKey}: left pending for the Human`.slice(0, 256));
++                  }
++                }
++              }
+             } else {
+               notes.push(`permission probe for seat ${seatKey} returned a malformed shape: pendingPermissions is not an array; count unknown`.slice(0, 256));
+             }
+diff --git a/server/plugin/hooks.ts b/server/plugin/hooks.ts
+index afbffe5..6f8b006 100644
+--- a/server/plugin/hooks.ts
++++ b/server/plugin/hooks.ts
+@@ -401,6 +401,48 @@ export function classifyShellPermission(request: AgentPermissionRequest): ShellP
+   return { decision: "fallthrough", reason: `binary ${name} is not whitelisted` };
+ }
+ 
++/**
++ * A2-phase-2 Layer 1: seat-level straggler classification. The hook plane
++ * mediates shell tool requests at the platform hook; this classifier covers
++ * the stragglers the hook plane does not reach — intrinsically read-only
++ * detail types (read, search including web_search) plus shell requests through
++ * the identical classifyShellPermission standard. The invariant is the hook
++ * plane's own: this function may only ever ADD auto-approval. It never denies,
++ * never modifies, and question/plan/mode/other kinds fall through untouched
++ * regardless of detail shape — question-kind exclusion is the ratified Lead
++ * decision (no crisp mechanical-answerability definition; judgment-in-disguise
++ * risk). No seat identity enters classification: every seat is measured by the
++ * same mechanical standard.
++ */
++export type SeatMediationClassification =
++  | { readonly decision: "auto-approve"; readonly reason: string }
++  | { readonly decision: "fallthrough"; readonly reason: string };
++
++export function classifyPermissionForSeatMediation(request: AgentPermissionRequest): SeatMediationClassification {
++  if (request.kind !== "tool") {
++    return { decision: "fallthrough", reason: `kind ${request.kind} is never seat-mediated — tool kind only` };
++  }
++  const detail = request.detail;
++  if (typeof detail !== "object" || detail === null || typeof (detail as { type?: unknown }).type !== "string") {
++    return { decision: "fallthrough", reason: "request carries no typed tool detail" };
++  }
++  const detailType = (detail as { type: string }).type;
++  if (detailType === "read") {
++    return { decision: "auto-approve", reason: "read detail type is intrinsically read-only" };
++  }
++  if (detailType === "search") {
++    return { decision: "auto-approve", reason: "search detail type (including web_search) is intrinsically read-only" };
++  }
++  if (detailType === "shell") {
++    const shell = classifyShellPermission(request);
++    if (shell.decision === "auto-approve") {
++      return { decision: "auto-approve", reason: "shell command meets the hook-plane read-only whitelist standard" };
++    }
++    return { decision: "fallthrough", reason: `shell straggler fails the whitelist standard: ${shell.reason}` };
++  }
++  return { decision: "fallthrough", reason: `detail type ${detailType} is not whitelisted for seat mediation` };
++}
++
+ export type PermissionMediationOutcome = "not-room-agent" | "fallthrough" | "auto-approved" | "respond-error";
+ 
+ /** Structural minimum of the Paseo SDK surface the mediation needs — keeps the hook logic testable without the daemon. */
+diff --git a/tests/plugin/attention-bridge.test.ts b/tests/plugin/attention-bridge.test.ts
+index 22cb70d..b24af9a 100644
+--- a/tests/plugin/attention-bridge.test.ts
++++ b/tests/plugin/attention-bridge.test.ts
+@@ -58,6 +58,10 @@ class FakePaseo {
+   permissionCounts: Record<string, number> = {};
+   permissionFailures = new Set<string>();
+   permissionNulls = new Set<string>();
++  // A2-phase-2: full permission-entry fixtures + respond spy for seat-mediation pins.
++  permissionEntries: Record<string, Record<string, unknown>[]> = {};
++  respondCalls: { agentId: string; requestId: string; response: unknown }[] = [];
++  respondFailures = new Set<string>();
+   // WS4-02a scan harness: per-agent timeline entry fixtures for the
+   // pickup scan, and per-agent status/activeTurn shapes for recipient
+   // classification. Defaults preserve the WS4-01 behavior exactly.
+@@ -71,6 +75,10 @@ class FakePaseo {
+       send: async (text: string, options?: unknown) => {
+         this.sends.push({ agentId: id, text, options });
+       },
++      respondToPermission: async (options: { requestId: string; response: unknown }) => {
++        this.respondCalls.push({ agentId: id, requestId: options.requestId, response: options.response });
++        if (this.respondFailures.has(id)) throw new Error("respond failed: connection reset");
++      },
+       timeline: {
+         refetch: async () => {
+           if (id in this.timelineEntries) return { entries: this.timelineEntries[id]! };
+@@ -83,10 +91,11 @@ class FakePaseo {
+         if (this.permissionFailures.has(id)) throw new Error("refresh failed: connection reset");
+         if (this.permissionNulls.has(id)) return null;
+         const count = this.permissionCounts[id] ?? 0;
++        const entries = this.permissionEntries[id];
+         const statusShape = this.statusByAgent[id];
+         return {
+           agent: {
+-            pendingPermissions: Array.from({ length: count }, () => ({})),
++            pendingPermissions: entries ?? Array.from({ length: count }, () => ({})),
+             ...(statusShape !== undefined ? { status: statusShape.status, activeTurn: statusShape.activeTurn ?? null } : {}),
+           },
+         };
+@@ -1249,3 +1258,77 @@ test("R5 absent-desk invariant: empty successful enumeration over an absent file
+   const exists = await readFile(join(deskDir, "heartbeats.json"), "utf8").then(() => true, () => false);
+   assert.equal(exists, false, "zero heartbeats over absent file is semantically identical to the absent file - never created");
+ });
++
++// A2-phase-2 Layer 1: seat-level straggler mediation pump pins.
++async function mediationSetup(t: Parameters<typeof makeTempWorkspace>[0]) {
++  const cwd = await makeTempWorkspace(t);
++  const deskRuntime = new DeskRuntime({ clock: makeIsoClock() });
++  t.after(async () => deskRuntime.closeAll());
++  const roomRuntime = { findRoomForWorkspace: async () => roomState() };
++  const { clock } = makeMsClock();
++  const bridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false, heartbeatEnumerator: async () => ({ ok: true as const, heartbeats: [] }) });
++  const paseo = new FakePaseo();
++  return { cwd, bridge, paseo };
++}
++
++test("A2P2 whitelisted read-only straggler resolves one-shot without Human contact, exact response shape", async (t) => {
++  const { cwd, bridge, paseo } = await mediationSetup(t);
++  paseo.permissionEntries = {
++    "agent-lead-1": [
++      { id: "perm-read-1", kind: "tool", name: "read", detail: { type: "read", filePath: "x.ts" }, requestedAt: new Date().toISOString() },
++    ],
++  };
++  const reconcile = (await bridge.gatherReconcileEvidence(cwd, "ws-1", paseo as never)) as unknown as { notes: string[] };
++  assert.equal(paseo.respondCalls.length, 1, "exactly one respond call for the whitelisted straggler");
++  assert.equal(paseo.respondCalls[0]!.agentId, "agent-lead-1");
++  assert.equal(paseo.respondCalls[0]!.requestId, "perm-read-1");
++  assert.deepEqual(paseo.respondCalls[0]!.response, { behavior: "allow" }, "one-shot allow only - never persistent actions, never permission mutations");
++  assert.ok(reconcile.notes.some((n) => n.includes("seat-mediated permission perm-read-1")), "mediation is attention-visible in the digest notes");
++});
++
++test("A2P2 non-whitelisted requests pend untouched - zero respond calls", async (t) => {
++  const { cwd, bridge, paseo } = await mediationSetup(t);
++  paseo.permissionEntries = {
++    "agent-lead-1": [
++      { id: "perm-write-1", kind: "tool", name: "write", detail: { type: "write", filePath: "x.ts", content: "y" } },
++      { id: "perm-shell-1", kind: "tool", name: "shell", detail: { type: "shell", command: "git push origin main" } },
++    ],
++  };
++  await bridge.gatherReconcileEvidence(cwd, "ws-1", paseo as never);
++  assert.equal(paseo.respondCalls.length, 0, "write and non-whitelisted shell pend untouched for the Human");
++});
++
++test("A2P2 question-kind never mediates even with read-only-looking detail (Lead exclusion at pump level)", async (t) => {
++  const { cwd, bridge, paseo } = await mediationSetup(t);
++  paseo.permissionEntries = {
++    "agent-lead-1": [
++      { id: "perm-q-1", kind: "question", name: "question", detail: { type: "read", filePath: "x.ts" } },
++    ],
++  };
++  await bridge.gatherReconcileEvidence(cwd, "ws-1", paseo as never);
++  assert.equal(paseo.respondCalls.length, 0, "question-kind falls through regardless of detail shape");
++});
++
++test("A2P2 respond failure never throws and leaves the request pending for the Human", async (t) => {
++  const { cwd, bridge, paseo } = await mediationSetup(t);
++  paseo.permissionEntries = {
++    "agent-lead-1": [
++      { id: "perm-fail-1", kind: "tool", name: "read", detail: { type: "read", filePath: "x.ts" } },
++    ],
++  };
++  paseo.respondFailures = new Set(["agent-lead-1"]);
++  const reconcile = (await bridge.gatherReconcileEvidence(cwd, "ws-1", paseo as never)) as unknown as { notes: string[] };
++  assert.ok(reconcile.notes.some((n) => n.includes("seat mediation respond failed") && n.includes("left pending")), "failure is visible and conservative");
++});
++
++test("A2P2 malformed entries without ids are skipped, never responded", async (t) => {
++  const { cwd, bridge, paseo } = await mediationSetup(t);
++  paseo.permissionEntries = {
++    "agent-lead-1": [
++      { kind: "tool", name: "read", detail: { type: "read", filePath: "x.ts" } },
++      { id: "", kind: "tool", detail: { type: "read", filePath: "x.ts" } },
++    ],
++  };
++  await bridge.gatherReconcileEvidence(cwd, "ws-1", paseo as never);
++  assert.equal(paseo.respondCalls.length, 0, "entries without a usable id can never be responded to");
++});
+diff --git a/tests/plugin/hooks.test.ts b/tests/plugin/hooks.test.ts
+index 3bdc918..dec70ab 100644
+--- a/tests/plugin/hooks.test.ts
++++ b/tests/plugin/hooks.test.ts
+@@ -5,6 +5,7 @@ import { defineAgentTool, type AgentToolDefinition, type PluginHookAgent, type P
+ 
+ // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
+ import {
++  classifyPermissionForSeatMediation,
+   classifyShellPermission,
+   mediatePermissionIfReadOnly,
+   permissionAfterDoorbellInput,
+@@ -528,3 +529,48 @@ test("WS6-03 authority closure: peer injection excludes every lead-only tool", (
+   // family-independent: the filter keys on role, not provider family
+   assert.deepEqual(injectedToolNames("slp-claude-peer"), injectedToolNames("slp-devin-peer"));
+ });
++
++// A2-phase-2 Layer 1: seat-mediation classifier adversarial pins.
++function seatRequest(overrides: Record<string, unknown>): never {
++  return { id: "req-1", provider: "slp-devin-peer", name: "tool", kind: "tool", ...overrides } as never;
++}
++
++test("seat mediation auto-approves intrinsically read-only detail types", () => {
++  for (const detail of [
++    { type: "read", filePath: "x" },
++    { type: "search", query: "q" },
++    { type: "search", query: "q", toolName: "web_search" },
++  ]) {
++    const r = classifyPermissionForSeatMediation(seatRequest({ detail }));
++    assert.equal(r.decision, "auto-approve", `detail ${detail.type} should auto-approve`);
++  }
++});
++
++test("seat mediation delegates shell requests to the hook-plane whitelist verbatim", () => {
++  const good = classifyPermissionForSeatMediation(seatRequest({ detail: { type: "shell", command: "git log --oneline" } }));
++  assert.equal(good.decision, "auto-approve");
++  const bad = classifyPermissionForSeatMediation(seatRequest({ detail: { type: "shell", command: "git push origin main" } }));
++  assert.equal(bad.decision, "fallthrough");
++  const worse = classifyPermissionForSeatMediation(seatRequest({ detail: { type: "shell", command: "rm -rf x" } }));
++  assert.equal(worse.decision, "fallthrough");
++});
++
++test("seat mediation NEVER mediates non-tool kinds even with read-only-looking detail (Lead question-exclusion)", () => {
++  for (const kind of ["question", "plan", "mode", "other"]) {
++    const r = classifyPermissionForSeatMediation(seatRequest({ kind, detail: { type: "read", filePath: "x" } }));
++    assert.equal(r.decision, "fallthrough", `kind ${kind} must fall through even with read detail`);
++  }
++});
++
++test("seat mediation falls through on writes, edits, missing detail, and unknown types", () => {
++  for (const detail of [
++    { type: "write", filePath: "x", content: "y" },
++    { type: "edit", filePath: "x" },
++    { type: "unknown-future-type" },
++    undefined,
++    null,
++  ]) {
++    const r = classifyPermissionForSeatMediation(seatRequest({ detail }));
++    assert.equal(r.decision, "fallthrough");
++  }
++});
