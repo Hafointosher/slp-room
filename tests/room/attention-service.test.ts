@@ -603,9 +603,9 @@ function boundedHeartbeat(overrides: Record<string, unknown> = {}) {
     targetRole: "peer",
     cadence: "cron:*/15 * * * *",
     maxRuns: 4,
-    runsConsumed: 1,
     expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-    armedBy: "slp-devin-peer",
+    status: "active",
+    lastRunAt: null,
     ...overrides,
   };
 }
@@ -690,43 +690,59 @@ test("heartbeat closure adversary: the record stays open while the condition per
 
 test("heartbeat projection validation: exact round-trip preserves every field", () => {
   const ledger = {
-    version: 1 as const,
+    version: 2 as const,
     enumeratedAt: 10_000,
     heartbeats: [boundedHeartbeat()],
+    lastEnumerationError: null,
   };
   const validated = validateHeartbeatProjectionLedger(JSON.parse(JSON.stringify(ledger)));
   assert.ok(validated, "a well-formed projection validates");
   assert.equal(validated?.heartbeats[0]?.name, "hb-peer-1");
   assert.equal(validated?.heartbeats[0]?.maxRuns, 4);
   assert.equal(validated?.heartbeats[0]?.targetRole, "peer");
+  assert.equal(validated?.heartbeats[0]?.status, "active");
+  assert.equal(validated?.lastEnumerationError, null);
   assert.equal(validated?.enumeratedAt, 10_000);
 });
 
 test("heartbeat projection validation: corrupt shapes reject explicit-null, never repair", () => {
   assert.equal(validateHeartbeatProjectionLedger(null), null);
   assert.equal(validateHeartbeatProjectionLedger({}), null);
-  assert.equal(validateHeartbeatProjectionLedger({ version: 2, enumeratedAt: 1, heartbeats: [] }), null);
+  assert.equal(validateHeartbeatProjectionLedger({ version: 1, enumeratedAt: 1, heartbeats: [] }), null, "v1 rejects outright - reset-and-rewrite is the honest transition");
   assert.equal(validateHeartbeatProjectionLedger({ version: 1, enumeratedAt: "now", heartbeats: [] }), null);
   assert.equal(
-    validateHeartbeatProjectionLedger({ version: 1, enumeratedAt: 1, heartbeats: [{ name: 42, targetRole: "peer", cadence: "x", maxRuns: 1, runsConsumed: 0, expiresAt: null, armedBy: "y" }] }),
+    validateHeartbeatProjectionLedger({ version: 2, enumeratedAt: 1, heartbeats: [{ name: 42, targetRole: "peer", cadence: "x", maxRuns: 1, expiresAt: null, status: "active", lastRunAt: null }], lastEnumerationError: null }),
     null,
     "wrong-typed fields reject",
   );
   assert.equal(
-    validateHeartbeatProjectionLedger({ version: 1, enumeratedAt: 1, heartbeats: [boundedHeartbeat({ maxRuns: "4" })] }),
+    validateHeartbeatProjectionLedger({ version: 2, enumeratedAt: 1, heartbeats: [boundedHeartbeat({ maxRuns: "4" })], lastEnumerationError: null }),
     null,
     "string maxRuns rejects - null-or-number only",
   );
   const oversized = {
-    version: 1,
+    version: 2,
     enumeratedAt: 1,
+    lastEnumerationError: null,
     heartbeats: Array.from({ length: HEARTBEAT_PROJECTION_CAPACITY + 1 }, (_, i) => boundedHeartbeat({ name: `hb-${i}` })),
   };
   assert.equal(validateHeartbeatProjectionLedger(oversized), null, "over-capacity rejects - the bound is enforced");
   const atCapacity = {
-    version: 1,
+    version: 2,
     enumeratedAt: 1,
+    lastEnumerationError: null,
     heartbeats: Array.from({ length: HEARTBEAT_PROJECTION_CAPACITY }, (_, i) => boundedHeartbeat({ name: `hb-${i}`, targetRole: i % 2 === 0 ? "peer" : "lead" })),
   };
   assert.ok(validateHeartbeatProjectionLedger(atCapacity), "exactly-at-capacity validates");
+});
+
+test("detection behaviorally unchanged: status/lastRunAt variance never alters detection output", () => {
+  // The reshape added status/lastRunAt and dropped runsConsumed/armedBy;
+  // detection reads only name/targetRole/maxRuns/expiresAt. Same heartbeat,
+  // different run-state fields: detections must be byte-identical.
+  const base = detectEscalations(heartbeatInput([boundedHeartbeat({ maxRuns: null })]));
+  const varied = detectEscalations(heartbeatInput([boundedHeartbeat({ maxRuns: null, status: "completed", lastRunAt: "2026-11-30T19:25:22.204Z" })]));
+  assert.deepEqual(varied, base, "detection output is invariant to the reshaped run-state fields");
+  const quiet = detectEscalations(heartbeatInput([boundedHeartbeat({ status: "paused", lastRunAt: "2026-11-30T03:01:14.624Z" })]));
+  assert.equal(quiet.filter((d) => d.kind === "heartbeat-anomaly").length, 0, "run-state never creates or suppresses anomalies");
 });

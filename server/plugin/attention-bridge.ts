@@ -87,6 +87,13 @@ export interface BridgePaseoLike {
   };
 }
 
+/** FIX-heartbeat-projection R4: enumeration outcome is a discriminated union -
+ * failure carries the bounded error message so the pump can surface it in the
+ * projection; silent failure becomes visible failure. */
+export type HeartbeatEnumeration =
+  | { readonly ok: true; readonly heartbeats: readonly HeartbeatProjection[] }
+  | { readonly ok: false; readonly message: string };
+
 /**
  * A1-phase-2b: enumerate the platform schedule store through a plugin-internal
  * loopback host client and project heartbeat visibility for the room's seats.
@@ -103,16 +110,62 @@ export interface BridgePaseoLike {
  * The connection is purpose-narrow: read-only scheduleList enumeration, never
  * mutation, opened and closed inside one pump cycle.
  */
-async function enumerateHeartbeatProjection(seatAgentIds: ReadonlyMap<string, string>): Promise<HeartbeatProjection[] | null> {
-  let client: { connect(): Promise<void>; close(): Promise<void>; scheduleList(requestId?: string): Promise<unknown> } | null = null;
+/**
+ * Pure schedule-to-projection mapping, exported for the verbatim platform
+ * fixture pins. Returns null when the schedule does not target a room seat -
+ * an unresolvable target means not room-visible, never a guess.
+ */
+export function projectScheduleForVisibility(schedule: Record<string, unknown>, seatAgentIds: ReadonlyMap<string, string>): HeartbeatProjection | null {
+  const targetRaw = typeof schedule.target === "string" ? schedule.target : typeof (schedule.target as Record<string, unknown> | undefined)?.agentId === "string" ? String((schedule.target as Record<string, unknown>).agentId) : "";
+  const targetId = targetRaw.replace(/^agent:/, "");
+  let targetRole: string | null = null;
+  for (const [role, agentId] of seatAgentIds) {
+    if (agentId.length > 0 && (targetId === agentId || (targetId.length >= 8 && agentId.startsWith(targetId)))) {
+      targetRole = role;
+      break;
+    }
+  }
+  if (targetRole === null) return null;
+  const name = typeof schedule.name === "string" ? schedule.name : typeof schedule.id === "string" ? schedule.id : "unnamed";
+  // FIX-heartbeat-projection R1: the platform carries cadence as an object
+  // {type, expression} (verbatim production evidence), not a string -
+  // render it type:expression; the string forms are tolerated for other
+  // surfaces. R2/R3: only platform-truthful fields project - status and
+  // lastRunAt are the verbatim run evidence the listing surface exposes;
+  // run counts are unmeasurable from it and arming identity absent from
+  // it, so neither exists here (never constant noise masquerading as data).
+  const cadenceObj = typeof schedule.cadence === "object" && schedule.cadence !== null ? (schedule.cadence as { type?: unknown; expression?: unknown }) : null;
+  const cadence =
+    typeof schedule.cadence === "string"
+      ? schedule.cadence
+      : cadenceObj !== null && typeof cadenceObj.expression === "string"
+        ? `${typeof cadenceObj.type === "string" ? cadenceObj.type : "cron"}:${cadenceObj.expression}`
+        : typeof schedule.cron === "string"
+          ? `cron:${schedule.cron}`
+          : "unknown";
+  return {
+    name,
+    targetRole,
+    cadence,
+    maxRuns: typeof schedule.maxRuns === "number" ? schedule.maxRuns : null,
+    expiresAt: typeof schedule.expiresAt === "string" ? schedule.expiresAt : null,
+    status: typeof schedule.status === "string" && schedule.status.length > 0 ? schedule.status : "unknown",
+    lastRunAt: typeof schedule.lastRunAt === "string" ? schedule.lastRunAt : null,
+  };
+}
+
+type ScheduleListClient = { connect(): Promise<void>; close(): Promise<void>; scheduleList(requestId?: string): Promise<unknown> };
+
+async function enumerateHeartbeatProjection(seatAgentIds: ReadonlyMap<string, string>): Promise<HeartbeatEnumeration> {
+  let client: ScheduleListClient | null = null;
   try {
     const home = process.env.PASEO_HOME ?? path.join(homedir(), ".paseo");
     const lock = JSON.parse(await readFile(path.join(home, "paseo.pid"), "utf8")) as { listen?: unknown };
-    if (typeof lock.listen !== "string") return null;
+    if (typeof lock.listen !== "string") return { ok: false, message: "paseo.pid missing listen field" };
     const listen = lock.listen.replace(/^tcp:\/\//, "").replace(/^127\.0\.0\.1|^0\.0\.0\.0/, "localhost");
     const credential = (await readFile(path.join(home, "local-credential"), "utf8")).trim();
     const nodeClient = await import("@getpaseo/client/node");
-    if (typeof nodeClient.createHostClient !== "function") return null;
+    if (typeof nodeClient.createHostClient !== "function") return { ok: false, message: "createHostClient missing on client module" };
     client = nodeClient.createHostClient(listen, {
       clientId: "slp-room-heartbeat-visibility",
       clientType: "cli",
@@ -121,7 +174,7 @@ async function enumerateHeartbeatProjection(seatAgentIds: ReadonlyMap<string, st
       connectTimeoutMs: 5000,
       reconnect: { enabled: false },
       logger: { debug() {}, info() {}, warn() {}, error() {} },
-    }) as unknown as typeof client;
+    }) as unknown as ScheduleListClient;
     await client!.connect();
     const response = (await client!.scheduleList()) as { schedules?: unknown };
     const schedules = Array.isArray((response as { schedules?: unknown })?.schedules)
@@ -132,37 +185,15 @@ async function enumerateHeartbeatProjection(seatAgentIds: ReadonlyMap<string, st
     const projections: HeartbeatProjection[] = [];
     for (const raw of schedules) {
       if (typeof raw !== "object" || raw === null) continue;
-      const schedule = raw as Record<string, unknown>;
-      // Target resolution: the platform carries agent targets in several
-      // shapes across surfaces (string "agent:<id>", nested target object).
-      // Defensive extraction - an unresolvable target means the schedule is
-      // not room-visible, never a guess.
-      const targetRaw = typeof schedule.target === "string" ? schedule.target : typeof (schedule.target as Record<string, unknown> | undefined)?.agentId === "string" ? String((schedule.target as Record<string, unknown>).agentId) : "";
-      const targetId = targetRaw.replace(/^agent:/, "");
-      let targetRole: string | null = null;
-      for (const [role, agentId] of seatAgentIds) {
-        if (agentId.length > 0 && (targetId === agentId || targetId.length >= 8 && agentId.startsWith(targetId))) {
-          targetRole = role;
-          break;
-        }
-      }
-      if (targetRole === null) continue;
-      const name = typeof schedule.name === "string" ? schedule.name : typeof schedule.id === "string" ? schedule.id : "unnamed";
-      const cadence = typeof schedule.cadence === "string" ? schedule.cadence : typeof schedule.cron === "string" ? `cron:${schedule.cron}` : "unknown";
-      const runs = Array.isArray(schedule.runs) ? schedule.runs.length : typeof schedule.runsConsumed === "number" ? schedule.runsConsumed : 0;
-      projections.push({
-        name,
-        targetRole,
-        cadence,
-        maxRuns: typeof schedule.maxRuns === "number" ? schedule.maxRuns : null,
-        runsConsumed: runs,
-        expiresAt: typeof schedule.expiresAt === "string" ? schedule.expiresAt : null,
-        armedBy: typeof schedule.createdBy === "string" ? schedule.createdBy : "unknown",
-      });
+      const projection = projectScheduleForVisibility(raw as Record<string, unknown>, seatAgentIds);
+      if (projection !== null) projections.push(projection);
     }
-    return projections;
-  } catch {
-    return null;
+    return { ok: true, heartbeats: projections };
+  } catch (error) {
+    // The bounded honest message: enough to diagnose, never a dump. This text
+    // lands in the durable projection through the pump's error-carrying path.
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: false, message: message.length > 240 ? message.slice(0, 240) : message };
   } finally {
     if (client !== null) {
       await client.close().catch(() => undefined);
@@ -183,9 +214,9 @@ export interface PluginAttentionBridgeOptions {
   readonly setTimeoutFn?: (callback: () => void, ms: number) => unknown;
   readonly clearTimeoutFn?: (handle: unknown) => void;
   // A1-phase-2b: heartbeat projection enumerator. Injectable so tests never
-  // open loopback connections to a real daemon; null means enumeration
+  // open loopback connections to a real daemon; ok:false means enumeration
   // failure (the fail-safe consumes last-known durable projection).
-  readonly heartbeatEnumerator?: (seatAgentIds: ReadonlyMap<string, string>) => Promise<HeartbeatProjection[] | null>;
+  readonly heartbeatEnumerator?: (seatAgentIds: ReadonlyMap<string, string>) => Promise<HeartbeatEnumeration>;
 }
 
 export type AttentionWatcherState =
@@ -301,7 +332,7 @@ export class PluginAttentionBridge {
   private readonly clearTimeoutFn: (handle: unknown) => void;
   // A1-phase-2b: injectable so tests never open loopback connections to a
   // real daemon - production uses the default platform enumerator.
-  private readonly heartbeatEnumerator: (seatAgentIds: ReadonlyMap<string, string>) => Promise<HeartbeatProjection[] | null>;
+  private readonly heartbeatEnumerator: (seatAgentIds: ReadonlyMap<string, string>) => Promise<HeartbeatEnumeration>;
   private readonly rooms = new Map<string, BridgeRoomEntry>();
   private paseo: BridgePaseoLike | null = null;
   private suppressedControlPlane = 0;
@@ -971,37 +1002,67 @@ export class PluginAttentionBridge {
       }
       const projectionPath = path.join(this.deskRuntime.deskDirFor(entry.cwd), "heartbeats.json");
       let heartbeatsForDetection: readonly HeartbeatProjection[] = [];
-      const enumerated = await this.heartbeatEnumerator(seatAgentIds);
-      if (enumerated !== null) {
-        heartbeatsForDetection = enumerated;
-        const projectionLedger: HeartbeatProjectionLedger = { version: 1, enumeratedAt: now, heartbeats: enumerated };
-        const projectionJson = JSON.stringify(projectionLedger, null, 2);
-        let unchangedProjection = false;
-        try {
-          const existing = await readFile(projectionPath, "utf8");
-          const existingLedger = validateHeartbeatProjectionLedger(JSON.parse(existing));
-          if (existingLedger !== null) {
-            // Compare ignoring the enumeration timestamp: content equality is
-            // what makes a pump a no-op; the timestamp rides every write.
-            unchangedProjection = JSON.stringify({ ...existingLedger, enumeratedAt: 0 }) === JSON.stringify({ ...projectionLedger, enumeratedAt: 0 });
-          }
-        } catch {
-          unchangedProjection = false;
-        }
+      const enumeration = await this.heartbeatEnumerator(seatAgentIds);
+      // FIX-heartbeat-projection R4: the projection carries a liveness signal.
+      // enumeratedAt is last-SUCCESSFUL-enumeration time and refreshes on a
+      // bounded cadence even when content is unchanged, so staleness beyond
+      // the window is positive evidence of failure; failures carry the bounded
+      // error through lastEnumerationError. enumeratedAt is never refreshed by
+      // a failure write - it measures success, honestly.
+      const LIVENESS_WINDOW_MS = 5 * 60_000;
+      let existingLedger: HeartbeatProjectionLedger | null = null;
+      let projectionFileExists = false;
+      try {
+        const existing = await readFile(projectionPath, "utf8");
+        projectionFileExists = true;
+        existingLedger = validateHeartbeatProjectionLedger(JSON.parse(existing));
+      } catch {
+        existingLedger = null;
+      }
+      if (enumeration.ok) {
+        heartbeatsForDetection = enumeration.heartbeats;
+        const projectionLedger: HeartbeatProjectionLedger = {
+          version: 2,
+          enumeratedAt: now,
+          heartbeats: enumeration.heartbeats,
+          lastEnumerationError: null,
+        };
+        // Content equality ignores only the timestamp: heartbeat shape and
+        // error state are the content; the timestamp rides every write.
+        const unchangedProjection =
+          existingLedger !== null &&
+          existingLedger.lastEnumerationError === null &&
+          JSON.stringify({ ...existingLedger, enumeratedAt: 0 }) === JSON.stringify({ ...projectionLedger, enumeratedAt: 0 });
         // An absent projection file and an empty projection are semantically
         // identical (zero known heartbeats): never create desk state just to
         // record emptiness - the absent-desk read-path pin's exact intent.
-        const fileExists = await access(projectionPath).then(() => true, () => false);
-        if (!unchangedProjection && (enumerated.length > 0 || fileExists)) {
-          await writeFileAtomic(projectionPath, projectionJson);
+        const emptyOverAbsent = enumeration.heartbeats.length === 0 && !projectionFileExists;
+        // The liveness rewrite: unchanged content still rewrites once the
+        // durable enumeratedAt ages past the window - staleness beyond the
+        // window can then only mean enumeration is not succeeding.
+        const staleBeyondWindow = existingLedger === null || now - existingLedger.enumeratedAt >= LIVENESS_WINDOW_MS;
+        if (!emptyOverAbsent && (!unchangedProjection || staleBeyondWindow)) {
+          await writeFileAtomic(projectionPath, JSON.stringify(projectionLedger, null, 2));
         }
       } else {
-        try {
-          const existing = await readFile(projectionPath, "utf8");
-          const existingLedger = validateHeartbeatProjectionLedger(JSON.parse(existing));
-          if (existingLedger !== null) heartbeatsForDetection = existingLedger.heartbeats;
-        } catch {
-          // No durable projection either: zero evidence, zero detection input.
+        // Failure: last-known stands for detection, never a fabricated empty.
+        heartbeatsForDetection = existingLedger?.heartbeats ?? [];
+        // Error-carrying write, bounded by the same window: skip while the
+        // identical error is already durable within the window - no write
+        // amplification - but never suppress a new or changed failure. The
+        // write preserves last-known heartbeats and the last-success
+        // enumeratedAt verbatim; only the error evidence freshens.
+        const existingError = existingLedger?.lastEnumerationError ?? null;
+        const sameErrorWithinWindow =
+          existingError !== null && existingError.message === enumeration.message && now - existingError.at < LIVENESS_WINDOW_MS;
+        if (!sameErrorWithinWindow) {
+          const failureLedger: HeartbeatProjectionLedger = {
+            version: 2,
+            enumeratedAt: existingLedger?.enumeratedAt ?? 0,
+            heartbeats: existingLedger?.heartbeats ?? [],
+            lastEnumerationError: { at: now, message: enumeration.message },
+          };
+          await writeFileAtomic(projectionPath, JSON.stringify(failureLedger, null, 2));
         }
       }
       // A Human decision is pending while any notified anomaly remains open.

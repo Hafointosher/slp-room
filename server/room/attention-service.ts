@@ -366,28 +366,38 @@ export type EscalationKind =
 /** A1-phase-2b: one heartbeat's projected visibility state, enumerated from the
  * platform schedule store at pump time. maxRuns/expiresAt are null when the
  * heartbeat is unbounded in that dimension - the exact anomaly the visibility
- * machinery exists to detect. */
+ * machinery exists to detect. FIX-heartbeat-projection (v2): the projection
+ * carries only what the platform listing surface truthfully exposes - status
+ * and lastRunAt are the verbatim run evidence; run counts are unmeasurable
+ * from that surface and arming identity does not exist in it (both platform
+ * capability gaps, never fabricated as constant noise). */
 export interface HeartbeatProjection {
   readonly name: string;
   readonly targetRole: string;
   readonly cadence: string;
   readonly maxRuns: number | null;
-  readonly runsConsumed: number;
   readonly expiresAt: string | null;
-  readonly armedBy: string;
+  readonly status: string;
+  readonly lastRunAt: string | null;
 }
 
 /** Durable projection ledger: the room's visibility surface over armed
  * heartbeats. Rewritten wholesale each successful enumeration - it is a
- * projection of platform truth, never an accumulator. */
+ * projection of platform truth, never an accumulator. Version 2 (FIX-heartbeat
+ * -projection): enumeratedAt is last-SUCCESSFUL-enumeration time and refreshes
+ * on a bounded cadence even when content is unchanged, so staleness beyond the
+ * window is positive evidence of enumeration failure; lastEnumerationError
+ * carries the most recent failure bounded, converting silent failure into
+ * visible failure without breaking the never-break-the-pump discipline. */
 export interface HeartbeatProjectionLedger {
-  readonly version: 1;
+  readonly version: 2;
   readonly enumeratedAt: number;
   readonly heartbeats: readonly HeartbeatProjection[];
+  readonly lastEnumerationError: { readonly at: number; readonly message: string } | null;
 }
 
 export function emptyHeartbeatProjectionLedger(): HeartbeatProjectionLedger {
-  return { version: 1, enumeratedAt: 0, heartbeats: [] };
+  return { version: 2, enumeratedAt: 0, heartbeats: [], lastEnumerationError: null };
 }
 
 export const HEARTBEAT_PROJECTION_CAPACITY = 64;
@@ -396,13 +406,22 @@ export const HEARTBEAT_PROJECTION_CAPACITY = 64;
 export const HEARTBEAT_PER_SEAT_MAX = 1;
 
 /** Strict shape validation mirroring the escalation-ledger family: corrupt
- * never reads as empty, capacity overflow refuses the whole ledger. */
+ * never reads as empty, capacity overflow refuses the whole ledger. v1 files
+ * reject outright - their fields cannot upgrade honestly (no status/lastRunAt
+ * source exists in v1 data) and the wholesale rewrite on the next successful
+ * enumeration makes reset-and-rewrite the honest transition. */
 export function validateHeartbeatProjectionLedger(value: unknown): HeartbeatProjectionLedger | null {
   if (typeof value !== "object" || value === null) return null;
   const record = value as Record<string, unknown>;
-  if (record.version !== 1) return null;
+  if (record.version !== 2) return null;
   if (!isFiniteNumber(record.enumeratedAt) || record.enumeratedAt < 0) return null;
   if (!Array.isArray(record.heartbeats) || record.heartbeats.length > HEARTBEAT_PROJECTION_CAPACITY) return null;
+  if (record.lastEnumerationError !== null) {
+    if (typeof record.lastEnumerationError !== "object" || record.lastEnumerationError === null) return null;
+    const err = record.lastEnumerationError as Record<string, unknown>;
+    if (!isFiniteNumber(err.at) || err.at < 0) return null;
+    if (typeof err.message !== "string" || err.message.length === 0 || err.message.length > 240) return null;
+  }
   const heartbeats: HeartbeatProjection[] = [];
   for (const raw of record.heartbeats) {
     if (typeof raw !== "object" || raw === null) return null;
@@ -411,20 +430,26 @@ export function validateHeartbeatProjectionLedger(value: unknown): HeartbeatProj
     if (typeof h.targetRole !== "string" || h.targetRole.length > 80) return null;
     if (typeof h.cadence !== "string" || h.cadence.length > 80) return null;
     if (h.maxRuns !== null && !isFiniteNumber(h.maxRuns)) return null;
-    if (!isFiniteNumber(h.runsConsumed) || h.runsConsumed < 0) return null;
     if (h.expiresAt !== null && typeof h.expiresAt !== "string") return null;
-    if (typeof h.armedBy !== "string" || h.armedBy.length > 240) return null;
+    if (typeof h.status !== "string" || h.status.length === 0 || h.status.length > 80) return null;
+    if (h.lastRunAt !== null && typeof h.lastRunAt !== "string") return null;
     heartbeats.push({
       name: h.name,
       targetRole: h.targetRole,
       cadence: h.cadence,
       maxRuns: h.maxRuns as number | null,
-      runsConsumed: h.runsConsumed,
       expiresAt: h.expiresAt as string | null,
-      armedBy: h.armedBy,
+      status: h.status,
+      lastRunAt: h.lastRunAt as string | null,
     });
   }
-  return { version: 1, enumeratedAt: record.enumeratedAt, heartbeats };
+  const err = record.lastEnumerationError as { at: number; message: string } | null;
+  return {
+    version: 2,
+    enumeratedAt: record.enumeratedAt,
+    heartbeats,
+    lastEnumerationError: err === null ? null : { at: err.at, message: err.message },
+  };
 }
 
 export interface EscalationRecord {

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
-import { PluginAttentionBridge } from "../../server/plugin/attention-bridge.ts";
+import { PluginAttentionBridge, projectScheduleForVisibility } from "../../server/plugin/attention-bridge.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
 import { DeskRuntime } from "../../server/plugin/desk-runtime.ts";
 // @ts-ignore Node strip-types requires .ts specifiers in this no-build workspace.
@@ -119,7 +119,7 @@ async function setup(t: Parameters<typeof makeTempWorkspace>[0], options: { room
     deskRuntime,
     roomRuntime: roomRuntime as never,
     clock,
-    autoStart: false, heartbeatEnumerator: async () => [],
+    autoStart: false, heartbeatEnumerator: async () => ({ ok: true as const, heartbeats: [] }),
   });
   const paseo = new FakePaseo(options.timelineText ?? "");
   return { cwd, bridge, paseo, advance, deskRuntime };
@@ -270,7 +270,7 @@ test("reconcile digest content is exact against a fixture ledger", async (t) => 
   });
   const roomRuntime = { findRoomForWorkspace: async () => roomState() };
   const { clock, advance } = makeMsClock();
-  const bridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false, heartbeatEnumerator: async () => [] });
+  const bridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false, heartbeatEnumerator: async () => ({ ok: true as const, heartbeats: [] }) });
   const paseo = new FakePaseo();
   const reconcile = (await bridge.gatherReconcileEvidence(cwd, "ws-1", paseo as never)) as unknown as {
     status: string;
@@ -393,7 +393,7 @@ test("WS4-01 reconcile digest carries per-seat pendingPermission counts from liv
   t.after(async () => deskRuntime.closeAll());
   const roomRuntime = { findRoomForWorkspace: async () => roomState() };
   const { clock, advance } = makeMsClock();
-  const bridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false, heartbeatEnumerator: async () => [] });
+  const bridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false, heartbeatEnumerator: async () => ({ ok: true as const, heartbeats: [] }) });
   const paseo = new FakePaseo();
   paseo.permissionCounts = { "agent-supervisor-1": 2, "agent-lead-1": 0, "agent-watcher-1": 5 };
   const reconcile = (await bridge.gatherReconcileEvidence(cwd, "ws-1", paseo as never)) as unknown as { status: string; pendingPermissions: Array<{ seat: string; agentId: string; count: number | null }>; notes: string[] };
@@ -423,7 +423,7 @@ test("WS4-01 permission probe failure is explicit unavailable, never an invented
   t.after(async () => deskRuntime.closeAll());
   const roomRuntime = { findRoomForWorkspace: async () => roomState() };
   const { clock, advance } = makeMsClock();
-  const bridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false, heartbeatEnumerator: async () => [] });
+  const bridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false, heartbeatEnumerator: async () => ({ ok: true as const, heartbeats: [] }) });
   const paseo = new FakePaseo();
   paseo.permissionCounts = { "agent-lead-1": 1 };
   paseo.permissionFailures = new Set(["agent-watcher-1"]);
@@ -456,7 +456,7 @@ test("WS4-01 digest in the delivered sweep carries non-terminal assignments and 
   });
   const roomRuntime = { findRoomForWorkspace: async () => roomState() };
   const { clock, advance } = makeMsClock();
-  const bridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false, heartbeatEnumerator: async () => [] });
+  const bridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false, heartbeatEnumerator: async () => ({ ok: true as const, heartbeats: [] }) });
   const paseo = new FakePaseo();
   const reconcile = (await bridge.gatherReconcileEvidence(cwd, "ws-1", paseo as never)) as unknown as { assignments: Array<{ id: string; status: string; ownerAgentId: string }> };
   const entry = reconcile.assignments.find((candidate) => candidate.id === assignment.id);
@@ -691,7 +691,7 @@ test("WS4-02a restart survival: durable dedup anchors survive bridge reinstantia
   // same completion. The durable completionNotifiedAt must suppress any dupe.
   const roomRuntime = { findRoomForWorkspace: async () => roomState() };
   const { clock } = makeMsClock();
-  const freshBridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false, heartbeatEnumerator: async () => [] });
+  const freshBridge = new PluginAttentionBridge({ deskRuntime, roomRuntime: roomRuntime as never, clock, autoStart: false, heartbeatEnumerator: async () => ({ ok: true as const, heartbeats: [] }) });
   t.after(async () => freshBridge.close());
   freshBridge.enqueueDoorbell(
     { event: "agent.turn.completed", workspaceId: "ws-1", agentId: "agent-peer-1", refs: ["agent:agent-peer-1", "turn:turn-7"] },
@@ -945,7 +945,8 @@ test("WS4-02b digest: a corrupt expectation store yields explicit null counts pl
 test("heartbeat fail-safe: enumeration failure consumes the last-known durable projection, never a fabricated empty", async (t) => {
   // Controllable enumerator: null means enumeration failure.
   let mode: "fail" | "empty" = "fail";
-  const enumerator = async () => (mode === "fail" ? null : []);
+  const enumerator = async () =>
+    mode === "fail" ? { ok: false as const, message: "injected enumeration failure" } : { ok: true as const, heartbeats: [] };
   const cwd = await makeTempWorkspace(t);
   const deskRuntime = new DeskRuntime({ clock: makeIsoClock() });
   t.after(async () => deskRuntime.closeAll());
@@ -966,7 +967,7 @@ test("heartbeat fail-safe: enumeration failure consumes the last-known durable p
   await writeFile(
     join(deskDir, "heartbeats.json"),
     JSON.stringify({
-      version: 1,
+      version: 2,
       enumeratedAt: 5_000,
       heartbeats: [
         {
@@ -974,11 +975,12 @@ test("heartbeat fail-safe: enumeration failure consumes the last-known durable p
           targetRole: "peer",
           cadence: "cron:*/15 * * * *",
           maxRuns: null,
-          runsConsumed: 2,
           expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-          armedBy: "slp-devin-peer",
+          status: "active",
+          lastRunAt: null,
         },
       ],
+      lastEnumerationError: null,
     }),
     "utf8",
   );
@@ -1005,17 +1007,20 @@ test("heartbeat fail-safe: enumeration failure consumes the last-known durable p
 });
 
 test("heartbeat visibility: a live unbounded heartbeat in the enumeration surfaces as an escalation in one pump", async (t) => {
-  const enumerator = async () => [
-    {
-      name: "hb-live-1",
-      targetRole: "peer",
-      cadence: "cron:*/15 * * * *",
-      maxRuns: null,
-      runsConsumed: 0,
-      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-      armedBy: "slp-devin-peer",
-    },
-  ];
+  const enumerator = async () => ({
+    ok: true as const,
+    heartbeats: [
+      {
+        name: "hb-live-1",
+        targetRole: "peer",
+        cadence: "cron:*/15 * * * *",
+        maxRuns: null,
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        status: "active",
+        lastRunAt: null,
+      },
+    ],
+  });
   const cwd = await makeTempWorkspace(t);
   const deskRuntime = new DeskRuntime({ clock: makeIsoClock() });
   t.after(async () => deskRuntime.closeAll());
@@ -1039,4 +1044,208 @@ test("heartbeat visibility: a live unbounded heartbeat in the enumeration surfac
   const record = ledger.records.find((r: { key: string; open?: boolean }) => r.key === "heartbeat-anomaly:unbounded:hb-live-1");
   assert.ok(record, "the unbounded heartbeat surfaces as a mechanical escalation");
   assert.equal(record.open, true);
+});
+
+// ---------------------------------------------------------------------------
+// FIX-heartbeat-projection R5: verbatim platform shapes, liveness window,
+// error-carrying bounded path, v1->v2 transition, absent-desk invariant.
+// ---------------------------------------------------------------------------
+
+test("R5 extraction: the verbatim production metronome record projects exactly - object cadence, nested target, absent createdBy", () => {
+  // Verbatim capture from the production diagnostic (diag-heartbeat-enumeration.md).
+  const verbatim = {
+    id: "9c57f22f",
+    name: "overnight-metronome",
+    prompt: "OVERNIGHT METRONOME wake",
+    cadence: { type: "cron", expression: "23 * * * *" },
+    target: { type: "agent", agentId: "d7bbd201-1336-4a85-b7cf-09c2dac452b7" },
+    status: "active",
+    createdAt: "2026-11-30T15:31:02.947Z",
+    updatedAt: "2026-11-30T19:25:22.204Z",
+    nextRunAt: "2026-11-30T20:23:00.000Z",
+    lastRunAt: "2026-11-30T19:25:22.204Z",
+    pausedAt: null,
+    expiresAt: "2026-12-01T02:31:02.939Z",
+    maxRuns: 10,
+  };
+  const seats = new Map([["supervisor", "d7bbd201-1336-4a85-b7cf-09c2dac452b7"]]);
+  const projection = projectScheduleForVisibility(verbatim, seats);
+  assert.ok(projection, "a room-targeting schedule projects");
+  assert.equal(projection?.name, "overnight-metronome");
+  assert.equal(projection?.targetRole, "supervisor");
+  assert.equal(projection?.cadence, "cron:23 * * * *", "object cadence renders type:expression verbatim");
+  assert.equal(projection?.maxRuns, 10);
+  assert.equal(projection?.expiresAt, "2026-12-01T02:31:02.939Z");
+  assert.equal(projection?.status, "active", "platform run state projects truthfully");
+  assert.equal(projection?.lastRunAt, "2026-11-30T19:25:22.204Z", "lastRunAt is the verbatim firing evidence");
+  assert.equal("runsConsumed" in (projection as object), false, "unmeasurable run counts never fabricate");
+  assert.equal("armedBy" in (projection as object), false, "absent arming identity never fabricates");
+  // Non-room target excludes, never guesses.
+  const foreign = projectScheduleForVisibility({ ...verbatim, target: { type: "agent", agentId: "00000000-0000-0000-0000-000000000000" } }, seats);
+  assert.equal(foreign, null, "a schedule targeting a non-room agent is not room-visible");
+});
+
+test("R5 liveness window: unchanged content skips rewrite inside the window and refreshes enumeratedAt after it", async (t) => {
+  const heartbeat = {
+    name: "hb-live-1",
+    targetRole: "peer",
+    cadence: "cron:23 * * * *",
+    maxRuns: 4,
+    expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    status: "active",
+    lastRunAt: null,
+  };
+  const enumerator = async () => ({ ok: true as const, heartbeats: [heartbeat] });
+  const cwd = await makeTempWorkspace(t);
+  const deskRuntime = new DeskRuntime({ clock: makeIsoClock() });
+  t.after(async () => deskRuntime.closeAll());
+  const roomRuntime = { findRoomForWorkspace: async () => roomState() };
+  const { clock, advance } = makeMsClock();
+  const bridge = new PluginAttentionBridge({
+    deskRuntime,
+    roomRuntime: roomRuntime as never,
+    clock,
+    autoStart: false,
+    heartbeatEnumerator: enumerator as never,
+  });
+  t.after(async () => bridge.close());
+  const paseo = new FakePaseo("");
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  await bridge.pump(paseo as never);
+  const deskDir = deskRuntime.deskDirFor(cwd);
+  const firstBytes = await readFile(join(deskDir, "heartbeats.json"), "utf8");
+  const first = JSON.parse(firstBytes);
+  assert.equal(first.version, 2);
+  // Inside the window: content-identical pump is a no-op, byte-for-byte.
+  advance(100_000);
+  await bridge.pump(paseo as never);
+  const insideBytes = await readFile(join(deskDir, "heartbeats.json"), "utf8");
+  assert.equal(insideBytes, firstBytes, "unchanged content inside the window never rewrites - no write amplification");
+  // Past the window: the liveness refresh rewrites with a fresh enumeratedAt.
+  advance(250_000);
+  await bridge.pump(paseo as never);
+  const refreshed = JSON.parse(await readFile(join(deskDir, "heartbeats.json"), "utf8"));
+  assert.ok(refreshed.enumeratedAt > first.enumeratedAt, "staleness beyond the window refreshes the liveness timestamp");
+  assert.equal(
+    JSON.stringify({ ...refreshed, enumeratedAt: 0 }),
+    JSON.stringify({ ...first, enumeratedAt: 0 }),
+    "the refresh changes only the timestamp - content stands verbatim",
+  );
+});
+
+test("R5 error-carrying: a repeated failure inside the window never amplifies writes; recovery clears the error", async (t) => {
+  let mode: "fail" | "ok" = "fail";
+  const enumerator = async () =>
+    mode === "fail" ? { ok: false as const, message: "injected enumeration failure" } : { ok: true as const, heartbeats: [] };
+  const cwd = await makeTempWorkspace(t);
+  const deskRuntime = new DeskRuntime({ clock: makeIsoClock() });
+  t.after(async () => deskRuntime.closeAll());
+  const roomRuntime = { findRoomForWorkspace: async () => roomState() };
+  const { clock, advance } = makeMsClock();
+  const bridge = new PluginAttentionBridge({
+    deskRuntime,
+    roomRuntime: roomRuntime as never,
+    clock,
+    autoStart: false,
+    heartbeatEnumerator: enumerator as never,
+  });
+  t.after(async () => bridge.close());
+  const paseo = new FakePaseo("");
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  await bridge.pump(paseo as never);
+  const deskDir = deskRuntime.deskDirFor(cwd);
+  // Failure with no prior projection DOES create the error-carrying file:
+  // visible failure, the exact inversion of silent failure.
+  const failBytes = await readFile(join(deskDir, "heartbeats.json"), "utf8");
+  const failLedger = JSON.parse(failBytes);
+  assert.equal(failLedger.lastEnumerationError?.message, "injected enumeration failure");
+  assert.equal(failLedger.enumeratedAt, 0, "never-succeeded is honest zero, not a fabricated success time");
+  // Same failure again within the window: no rewrite.
+  advance(100_000);
+  await bridge.pump(paseo as never);
+  assert.equal(await readFile(join(deskDir, "heartbeats.json"), "utf8"), failBytes, "repeated identical failure inside the window never amplifies");
+  // Recovery: success clears the error in the written projection.
+  mode = "ok";
+  await bridge.pump(paseo as never);
+  const recovered = JSON.parse(await readFile(join(deskDir, "heartbeats.json"), "utf8"));
+  assert.equal(recovered.lastEnumerationError, null, "recovery clears the error evidence");
+  assert.ok(recovered.enumeratedAt > 0, "success time honest after recovery");
+});
+
+test("R5 v1 transition: a pre-existing v1 projection is not read as valid and rewrites wholesale to v2 on success", async (t) => {
+  const heartbeat = {
+    name: "hb-live-1",
+    targetRole: "peer",
+    cadence: "cron:23 * * * *",
+    maxRuns: 4,
+    expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    status: "active",
+    lastRunAt: null,
+  };
+  const enumerator = async () => ({ ok: true as const, heartbeats: [heartbeat] });
+  const cwd = await makeTempWorkspace(t);
+  const deskRuntime = new DeskRuntime({ clock: makeIsoClock() });
+  t.after(async () => deskRuntime.closeAll());
+  const roomRuntime = { findRoomForWorkspace: async () => roomState() };
+  const { clock } = makeMsClock();
+  const bridge = new PluginAttentionBridge({
+    deskRuntime,
+    roomRuntime: roomRuntime as never,
+    clock,
+    autoStart: false,
+    heartbeatEnumerator: enumerator as never,
+  });
+  t.after(async () => bridge.close());
+  const paseo = new FakePaseo("");
+  const deskDir = deskRuntime.deskDirFor(cwd);
+  await mkdir(deskDir, { recursive: true });
+  // The exact v1 production shape, from the integrated diagnostic evidence.
+  await writeFile(
+    join(deskDir, "heartbeats.json"),
+    JSON.stringify({
+      version: 1,
+      enumeratedAt: 1796061361305,
+      heartbeats: [
+        {
+          name: "overnight-metronome",
+          targetRole: "supervisor",
+          cadence: "unknown",
+          maxRuns: 10,
+          runsConsumed: 0,
+          expiresAt: "2026-12-01T02:31:02.939Z",
+          armedBy: "unknown",
+        },
+      ],
+    }),
+    "utf8",
+  );
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  await bridge.pump(paseo as never);
+  const rewritten = JSON.parse(await readFile(join(deskDir, "heartbeats.json"), "utf8"));
+  assert.equal(rewritten.version, 2, "the v1 file rewrites wholesale to v2 on the first successful enumeration");
+  assert.equal(rewritten.heartbeats[0]?.name, "hb-live-1", "v1 content never contaminates the v2 projection");
+  assert.equal(rewritten.lastEnumerationError, null);
+});
+
+test("R5 absent-desk invariant: empty successful enumeration over an absent file creates no projection state", async (t) => {
+  const enumerator = async () => ({ ok: true as const, heartbeats: [] });
+  const cwd = await makeTempWorkspace(t);
+  const deskRuntime = new DeskRuntime({ clock: makeIsoClock() });
+  t.after(async () => deskRuntime.closeAll());
+  const roomRuntime = { findRoomForWorkspace: async () => roomState() };
+  const { clock } = makeMsClock();
+  const bridge = new PluginAttentionBridge({
+    deskRuntime,
+    roomRuntime: roomRuntime as never,
+    clock,
+    autoStart: false,
+    heartbeatEnumerator: enumerator as never,
+  });
+  t.after(async () => bridge.close());
+  const paseo = new FakePaseo("");
+  await bridge.refresh(cwd, "ws-1", paseo as never);
+  await bridge.pump(paseo as never);
+  const deskDir = deskRuntime.deskDirFor(cwd);
+  const exists = await readFile(join(deskDir, "heartbeats.json"), "utf8").then(() => true, () => false);
+  assert.equal(exists, false, "zero heartbeats over absent file is semantically identical to the absent file - never created");
 });
