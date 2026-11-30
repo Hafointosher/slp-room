@@ -80,7 +80,7 @@
         "duplicateRowsDropped": 6
       },
       "inferenceCount": 6,
-      "stderrTail": "Hook failed: powershell -NoProfile -ExecutionPolicy Bypass -File \"C:\\Users\\Hafo Creative\\AppD…: Command timed out after 10s\n",
+      "stderrTail": "Hook failed: powershell -NoProfile -ExecutionPolicy Bypass -File \"C:\\Users\\<operator-home>\\AppD…: Command timed out after 10s\n",
       "stdoutTail": "DONE\n"
     },
     {
