@@ -223,7 +223,7 @@ Bundled role definitions carry a separate vocabulary worth noting: `roles/implem
 - `grok inspect` is a read-only config-resolution probe (shows permission sources — in the real env it loads `.claude/settings.json` rules live: claude-compat is active by default).
 - `grok du` prints which home is active (`~/.grok` vs `$GROK_HOME`) — the canonical home-resolution probe.
 - Shipped docs in the role home are *the* authoritative grok documentation: `docs/user-guide/*.md` (29 files) + 113k README — documentation-first for grok questions should start there, not the web.
-- `grok` binary at `C:\Users\Hafo Creative\.grok\bin\grok.exe`, version 2.0.5.
+- `grok` binary at `~/.grok/bin/grok.exe` (operator user profile), version 2.0.5.
 
 ## 8. Evidence inventory
 
