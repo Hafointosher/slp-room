@@ -5,6 +5,7 @@
 - Tests: `npm test` (node --test, strip-types; no build step)
 - Typecheck: `npm run typecheck`
 - Source verification: `npm run verify:source` (typecheck + tests)
+- **Post-integration verification doctrine (ratified 2026-12-01, tuition: e8c2d19 guard-red lapse, second recurrence of the mechanism):** integrations that commit evidence artifacts into `.paseo-slp/` (or any previously-untracked surface) MUST re-run `npm run verify:source` on the final integrated tree before chain closure. Pre-integration verification is structurally blind: the repo-hygiene guard scans *tracked* files, and the integration act itself converts evidence files from guard-invisible to guard-scanned. Evidence artifacts must be written guard-clean from the start — scrub operator-profile paths to `~/` form in prose; verbatim captures containing them belong in untracked side channels (`C:\slp-tmp\`). Binding for all integrating seats.
 - Environment check: `npm run doctor`
 - Isolated smoke: `npm run smoke` (start + install + reload + slp_ping on a disposable daemon; never touches production)
 - Live read-only verification: `npm run verify:live -- --home <paseo-home> --host <host:port> --workspace <cwd>` (never apply, explicit target required)
