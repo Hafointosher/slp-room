@@ -74,6 +74,48 @@ Epoch A close-out, 2026-11-30. This file is THE consolidated register of platfor
 
 **Room-side workaround:** Human manual-allow fallback for wedged seats; the attention bridge's `agent.permission.before`/`.after` doorbell machinery as partial redundancy; WS6-02's conservative posture composition minimizing the pendent population.
 
+## GAP-6 — Daemon ACP client cannot thread provider-configurable session _meta
+
+**Desk record:** capability-gap-f3aedd27-d83a-45e1-8535-b4d81f5b47f3
+
+**Precise statement.** The daemon ACP client (the path all daemon-configured custom ACP providers — the room's entire seat class — resolve through) carries no `_meta` at all on `session/new`, `session/loadSession`, or `unstable_resumeSession`. The one meta-capable channel (`clientCapabilityMeta`) feeds the initialize handshake — the wrong message. This blocks grok's documented `_meta.yoloMode` zero-click lever for the room. The plugin-SDK ACP path does pass session `_meta` with a transformer seam — but serves plugin-contributed providers only.
+
+**Evidence citations:** `.paseo-slp/posture-resolution-v1.md` §1 (verbatim citations: `acp-agent.ts` L2071–2074 `initializeNewSession`, L1825–1828 probe path, L316–331 capability-meta channel; `connection.ts` L612–650 the plugin-SDK contrast); Lead-replicated grep — zero `yoloMode` hits anywhere in upstream `packages/`.
+
+**Docs-section citations:** grok `22-permissions-and-safety.md` L29/L77 (the documented `_meta.yoloMode` lever on session/new|load|resume). No paseo public-docs section covers session-meta — that absence is part of the question.
+
+**Upstream question as it should be asked:** thread a provider-configurable `sessionMeta: Record<string, unknown>` field into the daemon ACP client's three session-establishing messages — additive-only, breaks no contract, generic across vendors (enables grok's yoloMode today and any future agent-specific session meta without per-vendor code).
+
+**Room-side workaround:** L1 command-array embedding (`--always-approve`) plus L4 deny-rule hard limits — rule-mediated rather than judgment-mediated zero-click; or the plugin-contributed provider path if the room ever contributes its own provider plugin.
+
+## GAP-7 — No rotation-safe auth-sharing mechanism for grok role homes
+
+**Desk record:** capability-gap-95536a1a-cffe-4762-8a9f-6214f1985f6d
+
+**Precise statement.** Grok OIDC auth material copied into role homes dies completely within at most ~13 hours of copying (B3-phase-3 evidence: zero refresh writes in any home since the copy moment; both homes dead family-wide at probe time). Copy-on-activate — the operational fix in production — is DISQUALIFIED as the durable mechanism (supervisor-corrected constraint): refresh tokens are plausibly single-use rotating, and any copy sharing token lineage creates a race where whichever side refreshes first may invalidate the other. Re-copying after death is useless because nothing live exists to copy.
+
+**Evidence citations:** `.paseo-slp/grok-validation-evidence.md` §2 (mtime identity to the millisecond, expires_at arithmetic, interpretation boundary); `.paseo-slp/spike-b3-grok-native-posture.md` §3 (U1 analysis, hot-reload design evidence); Lead replication of the auth-death verbatim in both homes.
+
+**Docs-section citations:** grok `02-authentication.md` (silent OIDC refresh ~5 minutes before expiry; hot-reload of external auth.json changes) — shipped docs in the role home; no paseo-side docs cover auth durability for role homes at all.
+
+**Upstream question as it should be asked:** is concurrent independent interactive login per home supported (each its own refresh chain), or is an auth-delegation/gateway-keyed path the intended shape for multi-seat grok deployments?
+
+**Room-side workaround:** none durable. Epoch-C decision narrowed to shared-auth-home vs upstream auth-delegation; rotation-aware periodic re-copying priced as operational cost only. Current state: family auth-dead until interactive re-login (`human-needed-8e8b3990`).
+
+## GAP-8 — CLI JSON mode swallows agent-creation errors entirely
+
+**Desk record:** capability-gap-041d9faa-7f0c-4530-b4af-aa374f92f793
+
+**Precise statement.** `paseo run --json` swallows agent-creation errors: exit 0, output carries only the daemon version string, the failure never appears. The non-JSON path correctly exits 1 with the error verbatim. The machine-consumable path — the one automation relies on — is precisely where the error surface vanishes: the KI-15 silent-failure defect class in the platform's own tooling.
+
+**Evidence citations:** `.paseo-slp/grok-validation-evidence.md` §1 layer 1 (verbatim capture — `Error: Failed to create agent: Authentication required` in the non-JSON path, absent in `--json`).
+
+**Docs-section citations:** no docs section found specifying CLI `--json` error semantics — the absence is part of the question.
+
+**Upstream question as it should be asked:** creation errors in `--json` mode must propagate — nonzero exit plus a structured error object. Is the swallow intentional (and if so, what is the sanctioned error-detection path) or a defect?
+
+**Room-side workaround:** never trust exit 0 from CLI JSON creation paths — verify agent existence via ls/status after creation; prefer MCP-level creation in automation.
+
 ---
 
-*Registration tranche: assignment-aa60d444 (A4+A5), peer seat peer-seat-a7d424fd-54ad-4662-bae0-25a56950d2a8. Sources re-read before writing per acceptance: ws4-02 spike, lane2 shape, KI-17 recalibration bullet, KI-15 line-84 region. Nothing registered from memory alone.*
+*Registration tranche: assignment-aa60d444 (A4+A5), peer seat peer-seat-a7d424fd-54ad-4662-bae0-25a56950d2a8. Sources re-read before writing per acceptance: ws4-02 spike, lane2 shape, KI-17 recalibration bullet, KI-15 line-84 region. Nothing registered from memory alone. GAP-6/7/8 appended Lead-direct 2026-12-01 from integrated B-epoch evidence (posture-resolution-v1, grok-validation-evidence), each desk-recorded before consolidation.*
